@@ -168,15 +168,28 @@ function formatChatTime(createdAt: string): string {
   return new Date(createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
-interface RecordingUploadSignature {
-  apiKey: string;
-  alreadyFinalized?: boolean;
-  cloudName: string;
-  overwrite: string;
+interface RecordingUploadTicket {
+  alreadyUploadedStatus: number;
+  chunkSizeBytes: number;
+  fields: Record<string, string>;
+  fileFieldName: string;
+  headers: Record<string, string>;
+  method: string;
   publicId: string;
-  signature: string;
-  timestamp: string;
-  type: string;
+  response: { doneField: string; assetIdField: string };
+  url: string;
+}
+
+interface RecordingUploadSignature {
+  alreadyFinalized?: boolean;
+  upload?: RecordingUploadTicket;
+}
+
+const STORAGE_PROVIDER_UNAVAILABLE_NOTICE =
+  "Storage provider unavailable. Your recording is safe on this device and will upload automatically.";
+
+function isStorageProviderUploadError(error: unknown): boolean {
+  return error instanceof Error && error.name === "RecordingStorageProviderError";
 }
 
 const LIVE_DEBUG = process.env.NEXT_PUBLIC_LIVE_CLASS_DEBUG === "true";
@@ -676,11 +689,29 @@ export default function LiveClassRoom() {
         }
         return;
       }
+      const upload = signature.upload;
+      if (!upload ||
+          !upload.url ||
+          !upload.publicId ||
+          !upload.method ||
+          !Number.isInteger(upload.alreadyUploadedStatus) ||
+          !Number.isInteger(upload.chunkSizeBytes) ||
+          upload.chunkSizeBytes <= 0 ||
+          !upload.fileFieldName ||
+          !upload.fields ||
+          !upload.headers ||
+          !upload.response?.doneField ||
+          !upload.response?.assetIdField) {
+        throw new Error("Recording storage returned an invalid upload instruction.");
+      }
       const uploadId = session.uploadId || crypto.randomUUID();
       let uploadedBytes = Math.min(session.uploadedBytes || 0, file.size);
-      let uploadResult: { public_id?: string; done?: boolean } | null =
+      let uploadResult: Record<string, unknown> | null =
         session.uploadConfirmed && uploadedBytes === file.size
-          ? { public_id: signature.publicId, done: true }
+          ? {
+            [upload.response.assetIdField]: upload.publicId,
+            [upload.response.doneField]: true,
+          }
           : null;
       await updateRecordingQueueSession(sessionId, {
         uploadId,
@@ -688,7 +719,7 @@ export default function LiveClassRoom() {
         mimeType,
         uploadLeaseUntil: Date.now() + 900_000,
       });
-      const chunkSize = 6 * 1024 * 1024;
+      const chunkSize = upload.chunkSizeBytes;
       if (sessionId === info?.sessionId) {
         setRecordingState("uploading");
         setRecordingProgress(Math.round((uploadedBytes / file.size) * 100));
@@ -698,25 +729,26 @@ export default function LiveClassRoom() {
         const start = uploadedBytes;
         const end = Math.min(start + chunkSize, file.size);
         const form = new FormData();
-        form.append("file", file.slice(start, end, mimeType), mimeType.includes("mp4") ? "recording.mp4" : "recording.webm");
-        form.append("api_key", signature.apiKey);
-        form.append("timestamp", signature.timestamp);
-        form.append("public_id", signature.publicId);
-        form.append("overwrite", signature.overwrite);
-        form.append("type", signature.type);
-        form.append("signature", signature.signature);
-        const response = await fetch(
-          `https://api.cloudinary.com/v1_1/${encodeURIComponent(signature.cloudName)}/video/upload`,
-          {
-            method: "POST",
-            headers: {
-              "Content-Range": `bytes ${start}-${end - 1}/${file.size}`,
-              "X-Unique-Upload-Id": uploadId,
-            },
-            body: form,
-          },
+        form.append(upload.fileFieldName, file.slice(start, end, mimeType), mimeType.includes("mp4") ? "recording.mp4" : "recording.webm");
+        for (const [name, value] of Object.entries(upload.fields)) form.append(name, value);
+        const templateValues: Record<string, string> = {
+          start: String(start),
+          end: String(end - 1),
+          total: String(file.size),
+          uploadId,
+        };
+        const headers = Object.fromEntries(
+          Object.entries(upload.headers).map(([name, value]) => [
+            name,
+            value.replace(/\{(start|end|total|uploadId)\}/g, (_match, key: string) => templateValues[key]),
+          ]),
         );
-        if (response.status === 409) {
+        const response = await fetch(upload.url, {
+          method: upload.method,
+          headers,
+          body: form,
+        });
+        if (response.status === upload.alreadyUploadedStatus) {
           await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
             method: "POST",
           });
@@ -729,20 +761,43 @@ export default function LiveClassRoom() {
           }
           return;
         }
-        const result = await response.json() as { public_id?: string; done?: boolean; error?: { message?: string } };
-        if (!response.ok) throw new Error(result.error?.message || `Recording upload failed (${response.status}).`);
+        let result: Record<string, unknown> = {};
+        try {
+          result = await response.json() as Record<string, unknown>;
+        } catch {
+          if (response.ok) throw new Error("Recording storage returned an invalid upload response.");
+        }
+        if (!response.ok) {
+          const providerError = result.error &&
+              typeof result.error === "object" &&
+              "message" in result.error &&
+              typeof result.error.message === "string"
+            ? result.error.message
+            : null;
+          const error = new Error(
+            typeof providerError === "string" && providerError
+              ? providerError
+              : `Storage provider rejected the upload (${response.status}).`,
+          );
+          error.name = "RecordingStorageProviderError";
+          throw error;
+        }
         uploadResult = result;
         uploadedBytes = end;
         await updateRecordingQueueSession(sessionId, {
           uploadedBytes,
-          uploadConfirmed: result.done === true && result.public_id === signature.publicId,
+          uploadConfirmed:
+            result[upload.response.doneField] === true &&
+            result[upload.response.assetIdField] === upload.publicId,
           uploadLeaseUntil: Date.now() + 900_000,
         });
         if (sessionId === info?.sessionId) setRecordingProgress(Math.round((end / file.size) * 100));
         logLiveClass("recording upload chunk confirmed", { sessionId, start, end });
       }
 
-      if (!uploadResult?.done || uploadResult.public_id !== signature.publicId) {
+      if (!uploadResult ||
+          uploadResult[upload.response.doneField] !== true ||
+          uploadResult[upload.response.assetIdField] !== upload.publicId) {
         throw new Error("Recording storage did not confirm the completed upload.");
       }
       if (sessionId === info?.sessionId) {
@@ -777,7 +832,9 @@ export default function LiveClassRoom() {
       }
       if (sessionId === info?.sessionId) {
         setRecordingState("saved");
-        setNotice(`${reason} Upload will retry automatically when the connection is available.`);
+        setNotice(isStorageProviderUploadError(error)
+          ? STORAGE_PROVIDER_UNAVAILABLE_NOTICE
+          : `${reason} Upload will retry automatically when the connection is available.`);
       }
       logLiveClass("recording upload queued for retry", { sessionId, error: reason });
       void requestBackgroundRecordingSync();
@@ -815,6 +872,7 @@ export default function LiveClassRoom() {
       sessionId?: string;
       progress?: number;
       message?: string;
+      providerUnavailable?: boolean;
     }>) => {
       if (event.data?.sessionId !== info.sessionId) return;
       if (event.data.type === "recording-uploading") setRecordingState("uploading");
@@ -835,9 +893,9 @@ export default function LiveClassRoom() {
       }
       if (event.data.type === "recording-upload-failed") {
         setRecordingState("saved");
-        setNotice(
-          `${event.data.message || "The recording upload failed."} Local recording chunks have been kept. Use Retry upload when ready.`,
-        );
+        setNotice(event.data.providerUnavailable
+          ? STORAGE_PROVIDER_UNAVAILABLE_NOTICE
+          : `${event.data.message || "The recording upload failed."} Local recording chunks have been kept. Use Retry upload when ready.`);
       }
       if (event.data.type === "class-ended" || event.data.type === "class-cancelled") {
         setInfo((current) => current ? {

@@ -60,20 +60,36 @@ cover browsers without Background Sync; supported browsers can continue queued
 uploads through the service worker after the tab closes. Pending recordings
 resume on the next classroom load in the same browser profile.
 
-Uploads use ordered 6 MiB byte ranges for one Cloudinary asset, so they start
-after class end and are sent sequentially rather than in parallel. Reconnects
-retry immediately when the page receives the browser `online` event; other
-failures use exponential backoff. The tutor can also retry a queued upload from
-the class page. The recordings list marks ended uploads still stuck after 24
-hours as failed, without deleting their Cloudinary or local data. Orphaned
+Uploads use ordered 6 MiB byte ranges for one asset, so they start after class
+end and are sent sequentially rather than in parallel. The server provides the
+upload ticket; the page and service worker consume its provider-neutral URL,
+fields, chunk size, and headers. Recording authorization, asset verification,
+playback/Range handling, health checks, and deletion are centralized in
+`server/recording-storage.js`, so a storage provider can be replaced there
+without changing the recording UI or service worker. Reconnects retry
+immediately when the page receives the browser `online` event; other failures
+use exponential backoff. The tutor can also retry a queued upload from the
+class page. The recordings list marks ended uploads still stuck after 24 hours
+as failed, without deleting their provider-side or local data. Orphaned
 IndexedDB chunks without a queue-session record are restored into the upload
 queue when the tutor next opens a class page; the chunks are not deleted. The
-tutor can retry from the ended class page or the
-teacher's **My Live Classes** recording list in the same browser profile that
-holds the IndexedDB queue. Retry also asks the server to finalize an asset
-already in Cloudinary. Queued chunks are retained unless the server confirms
-the recording is ready; a Cloudinary upload conflict (HTTP 409) is only treated
-as success after that server-side verification.
+tutor can retry from the ended class page or the teacher's **My Live Classes**
+recording list in the same browser profile that holds the IndexedDB queue.
+Retry also asks the server to finalize an asset already stored by the
+provider. Queued chunks are retained unless the server confirms the recording
+is ready; an upload conflict (HTTP 409) is only treated as success after that
+server-side verification.
+
+The application has no configured maximum recording duration or total file
+size. Cloudinary documents chunked uploads for files over 100 MB, a minimum
+configurable chunk size of 5 MB, and `async=true` for uploads over 20 GB; this
+recording flow uses 6 MiB chunks but does not enable asynchronous uploads over
+20 GB. The actual per-file allowance depends on the Cloudinary account and plan.
+Check the product environment's **Cloudinary Console > Settings > Account >
+Usage limits** for its current maximum file size. Browser IndexedDB quota is a
+separate practical limit because local chunks are retained until confirmation.
+See Cloudinary's [chunked upload documentation](https://cloudinary.com/documentation/upload_images#chunked_asset_upload)
+and [usage limits guidance](https://cloudinary.com/documentation/developer_onboarding_faq_usage_limits).
 
 Playback requests return a processing/not-available message when no completed
 recording is attached, and report a sanitized Cloudinary error when the provider
@@ -111,8 +127,8 @@ running migrations. To apply migrations, run `npm run db:migrate` with
 `DATABASE_URL` set to that production database connection string. To run SQL
 manually, use the intended Neon project/branch's **SQL Editor**.
 
-The recording chunks are sent directly from the browser to Cloudinary; the
-application does not use a separate storage bucket or receive the chunk bodies.
+The recording chunks are sent directly from the browser to the configured
+recording provider; the application does not receive the chunk bodies.
 `CLOUDINARY_UPLOAD_PRESET` is not used by this signed recording flow. The
 application also requires `ADMIN_PASSWORD` and `SESSION_SECRET` for
 authentication. Never expose server credentials with `NEXT_PUBLIC_` prefixes.

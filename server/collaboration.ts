@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { v2 as cloudinary } from "cloudinary";
 import nodemailer from "nodemailer";
 import type { Pool, PoolClient, QueryResultRow } from "pg";
 import {
@@ -7,7 +6,10 @@ import {
   validateDashboardTheme,
   validateWeeklyTimetable,
 } from "./collaboration-validation.js";
-import { getCloudinaryErrorDetails } from "./cloudinary-error.js";
+import {
+  getRecordingStorageErrorDetails,
+  recordingStorage,
+} from "./recording-storage.js";
 import {
   authorizeLiveSessionJoin,
   isJoinWindowOpen,
@@ -1638,18 +1640,10 @@ async function removeTeacherRecordingMetadata(
       session.cloudinary_public_id || `tgfvp/recordings/${sessionId}`,
       ...parts.rows.map((part) => part.cloudinary_public_id),
     ].filter(Boolean))];
-    cloudinary.config({
-      cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "",
-      api_key: process.env.CLOUDINARY_API_KEY || "",
-      api_secret: process.env.CLOUDINARY_API_SECRET || "",
-      secure: true,
-    });
     for (const publicId of publicIds) {
       try {
-        await cloudinary.api.resource(publicId, {
-          resource_type: "video",
-          type: "authenticated",
-        });
+        const check = await recordingStorage.inspectAsset(publicId);
+        if (!check.exists) continue;
         await client.query("ROLLBACK");
         transactionOpen = false;
         return services.jsonResponse(409, {
@@ -1657,11 +1651,10 @@ async function removeTeacherRecordingMetadata(
         });
       } catch (error) {
         const details = getBrowserRecordingFailureDetails(error);
-        if (details.http_code === 404) continue;
         await client.query("ROLLBACK");
         transactionOpen = false;
         return services.jsonResponse(503, {
-          error: "Cloudinary could not confirm that the asset is missing. Nothing was removed.",
+          error: `${details.provider} could not confirm that the asset is missing. Nothing was removed.`,
           providerError: {
             name: details.name,
             http_code: details.http_code,
@@ -1855,23 +1848,8 @@ async function joinScheduledSession(
   });
 }
 
-const BROWSER_RECORDING_ENVIRONMENT_VARIABLES = [
-  "CLOUDINARY_CLOUD_NAME",
-  "CLOUDINARY_API_KEY",
-  "CLOUDINARY_API_SECRET",
-] as const;
-
-function getMissingBrowserRecordingConfiguration(): string[] {
-  return BROWSER_RECORDING_ENVIRONMENT_VARIABLES.filter((name) =>
-    !process.env[name]?.trim());
-}
-
 function getBrowserRecordingFailureDetails(error: unknown) {
-  return getCloudinaryErrorDetails(error, [
-    process.env.CLOUDINARY_API_SECRET,
-    process.env.CLOUDINARY_API_KEY,
-    process.env.DATABASE_URL,
-  ]);
+  return getRecordingStorageErrorDetails(error);
 }
 
 function logBrowserRecordingFailure(operation: string, error: unknown) {
@@ -1892,29 +1870,23 @@ async function checkCloudinaryHealth(
   if (account.role !== "administrator") {
     return services.jsonResponse(403, { error: "Administrator access is required." });
   }
-  const missingConfiguration = getMissingBrowserRecordingConfiguration();
+  const missingConfiguration = recordingStorage.getMissingConfiguration();
   if (missingConfiguration.length > 0) {
     return services.jsonResponse(503, {
       ok: false,
-      provider: "Cloudinary",
+      provider: recordingStorage.providerName,
       status: "not_configured",
       missing: missingConfiguration,
     });
   }
 
-  cloudinary.config({
-    cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "",
-    api_key: process.env.CLOUDINARY_API_KEY || "",
-    api_secret: process.env.CLOUDINARY_API_SECRET || "",
-    secure: true,
-  });
   try {
-    const result: unknown = await cloudinary.api.ping();
+    const result: unknown = await recordingStorage.healthCheck();
     const status = isRecord(result) && typeof result.status === "string" ? result.status : "ok";
     if (status !== "ok") {
       return services.jsonResponse(502, {
         ok: false,
-        provider: "Cloudinary",
+        provider: recordingStorage.providerName,
         status,
         error: {
           name: "CloudinaryHealthError",
@@ -1925,14 +1897,14 @@ async function checkCloudinaryHealth(
     }
     return services.jsonResponse(200, {
       ok: true,
-      provider: "Cloudinary",
+      provider: recordingStorage.providerName,
       status,
     });
   } catch (error) {
     const details = logBrowserRecordingFailure("Cloudinary health check", error);
     return services.jsonResponse(502, {
       ok: false,
-      provider: "Cloudinary",
+      provider: recordingStorage.providerName,
       status: "error",
       error: {
         name: details.name,
@@ -1951,7 +1923,7 @@ async function previewRecordingCleanup(
   if (account.role !== "administrator") {
     return services.jsonResponse(403, { error: "Administrator access is required." });
   }
-  const missingConfiguration = getMissingBrowserRecordingConfiguration();
+  const missingConfiguration = recordingStorage.getMissingConfiguration();
   if (missingConfiguration.length > 0) {
     return services.jsonResponse(503, {
       error: "Recording storage is not configured.",
@@ -1960,12 +1932,6 @@ async function previewRecordingCleanup(
       deleted: 0,
     });
   }
-  cloudinary.config({
-    cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "",
-    api_key: process.env.CLOUDINARY_API_KEY || "",
-    api_secret: process.env.CLOUDINARY_API_SECRET || "",
-    secure: true,
-  });
   const result = await services.pool.query<{
     session_id: string;
     recording_status: string;
@@ -2016,11 +1982,7 @@ async function previewRecordingCleanup(
     const assetChecks = [];
     for (const publicId of publicIds) {
       try {
-        await cloudinary.api.resource(publicId, {
-          resource_type: "video",
-          type: "authenticated",
-        });
-        assetChecks.push({ exists: true, providerStatus: 200, message: "Asset found." });
+        assetChecks.push(await recordingStorage.inspectAsset(publicId));
       } catch (error) {
         const details = getBrowserRecordingFailureDetails(error);
         assetChecks.push({
@@ -2623,12 +2585,12 @@ async function startLiveSession(
     if (recordingAvailable && recordingStatus !== "recording") {
       const recording = await services.pool.query(
         `UPDATE tgf_live_sessions
-         SET recording_status = 'recording', recording_provider = 'cloudinary',
+         SET recording_status = 'recording', recording_provider = $3,
              recording_storage_key = '', recording_error = '', updated_at = NOW()
          WHERE id = $1 AND teacher_id = $2 AND class_status = 'live'
            AND ended_at IS NULL AND recording_status IN ('pending', 'failed')
          RETURNING id`,
-        [sessionId, account.id],
+        [sessionId, account.id, recordingStorage.providerId],
       );
       if (recording.rowCount) {
         recordingStatus = "recording";
@@ -2690,7 +2652,7 @@ async function startLiveSession(
     `UPDATE tgf_live_sessions
      SET started_at = NOW(), class_status = 'live',
          recording_status = CASE WHEN $2 THEN 'recording' ELSE 'pending' END,
-         recording_provider = 'cloudinary',
+         recording_provider = $3,
          recording_storage_key = '',
          egress_id = '',
          recording_error = '',
@@ -2698,7 +2660,7 @@ async function startLiveSession(
      WHERE id = $1 AND class_status = 'scheduled'
        AND ended_at IS NULL AND started_at IS NULL AND egress_id = ''
      RETURNING started_at`,
-    [sessionId, recordingAvailable],
+    [sessionId, recordingAvailable, recordingStorage.providerId],
   );
   if (!started.rowCount || !started.rows[0]) {
     return services.jsonResponse(409, { error: "This class could not be started. Refresh and try again." });
@@ -3687,33 +3649,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function parsePrivateCloudinaryRecording(
-  value: unknown,
-  expectedPublicId: string,
-): { secureUrl: string; format: "mp4" | "webm" } | null {
-  if (!isRecord(value)) return null;
-  const format = typeof value.format === "string" ? value.format.toLowerCase() : "";
-  if (value.public_id !== expectedPublicId ||
-      value.resource_type !== "video" ||
-      value.type !== "authenticated" ||
-      typeof value.secure_url !== "string" ||
-      typeof value.bytes !== "number" ||
-      value.bytes <= 0 ||
-      (format !== "mp4" && format !== "webm")) {
-    return null;
-  }
-  try {
-    const secureUrl = new URL(value.secure_url);
-    if (secureUrl.protocol !== "https:") return null;
-  } catch {
-    return null;
-  }
-  return {
-    secureUrl: value.secure_url,
-    format,
-  };
-}
-
 async function createBrowserRecordingSignature(
   sessionId: string,
   account: CollaborationAccount,
@@ -3753,7 +3688,7 @@ async function createBrowserRecordingSignature(
   if ((!liveRecording && !postClassUpload) || row.recording_purge_started_at) {
     return services.jsonResponse(409, { error: "This class is not ready to accept a browser recording." });
   }
-  const missingConfiguration = getMissingBrowserRecordingConfiguration();
+  const missingConfiguration = recordingStorage.getMissingConfiguration();
   if (missingConfiguration.length > 0) {
     console.error("[browser-recording] signing unavailable: missing configuration", {
       missing: missingConfiguration,
@@ -3762,9 +3697,16 @@ async function createBrowserRecordingSignature(
       error: `Recording storage is not configured. Missing: ${missingConfiguration.join(", ")}.`,
     });
   }
-  const cloudName = process.env.CLOUDINARY_CLOUD_NAME || "";
-  const apiKey = process.env.CLOUDINARY_API_KEY || "";
-  const apiSecret = process.env.CLOUDINARY_API_SECRET || "";
+  let uploadTicket;
+  try {
+    uploadTicket = recordingStorage.createUploadTicket(publicId);
+  } catch (error) {
+    const details = logBrowserRecordingFailure("Recording upload authorization", error);
+    return services.jsonResponse(503, {
+      error: details.message,
+      code: details.code,
+    });
+  }
   const storedAsset = await services.pool.query(
     `UPDATE tgf_live_sessions
      SET cloudinary_public_id = $3, updated_at = NOW()
@@ -3779,22 +3721,7 @@ async function createBrowserRecordingSignature(
   if (!storedAsset.rowCount) {
     return services.jsonResponse(409, { error: "This class is not ready to accept a browser recording." });
   }
-  const timestamp = String(Math.floor(Date.now() / 1000));
-  const parameters = {
-    overwrite: "true",
-    public_id: publicId,
-    timestamp,
-    type: "authenticated",
-  };
-  return services.jsonResponse(200, {
-    apiKey,
-    cloudName,
-    overwrite: parameters.overwrite,
-    publicId,
-    signature: services.cloudinaryParameterSignature(parameters),
-    timestamp,
-    type: parameters.type,
-  });
+  return services.jsonResponse(200, { upload: uploadTicket });
 }
 
 async function completeBrowserRecording(
@@ -3843,7 +3770,7 @@ async function completeBrowserRecording(
       !["uploading", "failed", "ready"].includes(session.recording_status)) {
     return services.jsonResponse(409, { error: "This class is not ready to complete a browser recording." });
   }
-  const missingConfiguration = getMissingBrowserRecordingConfiguration();
+  const missingConfiguration = recordingStorage.getMissingConfiguration();
   if (missingConfiguration.length > 0) {
     console.error("[browser-recording] finalization unavailable: missing configuration", {
       missing: missingConfiguration,
@@ -3853,21 +3780,13 @@ async function completeBrowserRecording(
     });
   }
 
-  const cloudName = process.env.CLOUDINARY_CLOUD_NAME || "";
-  const apiKey = process.env.CLOUDINARY_API_KEY || "";
-  const apiSecret = process.env.CLOUDINARY_API_SECRET || "";
-  cloudinary.config({ cloud_name: cloudName, api_key: apiKey, api_secret: apiSecret, secure: true });
   let uploaded: { secureUrl: string; format: "mp4" | "webm" } | null;
   try {
-    const asset: unknown = await cloudinary.api.resource(publicId, {
-      resource_type: "video",
-      type: "authenticated",
-    });
-    uploaded = parsePrivateCloudinaryRecording(asset, publicId);
+    uploaded = await recordingStorage.verifyAsset(publicId);
   } catch (error) {
     const details = logBrowserRecordingFailure("Cloudinary asset verification", error);
     return services.jsonResponse(503, {
-      error: `Cloudinary asset verification failed: ${details.message}`,
+      error: `${details.provider} asset verification failed: ${details.message}`,
       code: details.code,
       providerError: {
         name: details.name,
@@ -4010,26 +3929,7 @@ async function servePeerAttachment(
   return new Response(upstream.body, { status: upstream.status, headers: responseHeaders });
 }
 
-async function cloudinaryPlaybackErrorDetails(response: Response) {
-  let providerError: unknown;
-  try {
-    const body: unknown = await response.json();
-    providerError = isRecord(body) && "error" in body ? body.error : body;
-  } catch {
-    providerError = response.statusText || "Cloudinary rejected the playback request.";
-  }
-  const details = getCloudinaryErrorDetails(providerError, [
-    process.env.CLOUDINARY_API_SECRET,
-    process.env.CLOUDINARY_API_KEY,
-    process.env.DATABASE_URL,
-  ]);
-  return {
-    ...details,
-    http_code: details.http_code ?? response.status,
-  };
-}
-
-async function serveCloudinaryRecordingAsset(
+async function serveRecordingAsset(
   request: Request,
   publicId: string,
   format: string,
@@ -4038,45 +3938,23 @@ async function serveCloudinaryRecordingAsset(
   if (format !== "mp4" && format !== "webm") {
     return services.jsonResponse(503, { error: "This recording format is not supported." });
   }
-  const cloudName = process.env.CLOUDINARY_CLOUD_NAME || "";
-  const apiKey = process.env.CLOUDINARY_API_KEY || "";
-  if (!cloudName || !apiKey || !process.env.CLOUDINARY_API_SECRET) {
-    return services.jsonResponse(503, { error: "Recording storage is not configured." });
-  }
-  const timestamp = String(Math.floor(Date.now() / 1000));
-  const parameters = {
-    public_id: publicId,
-    format,
-    type: "authenticated",
-    timestamp,
-    expires_at: String(Math.floor(Date.now() / 1000) + 60),
-  };
-  const query = new URLSearchParams({
-    ...parameters,
-    api_key: apiKey,
-    signature: services.cloudinaryParameterSignature(parameters),
-  });
-  const headers = new Headers();
-  const range = request.headers.get("range");
-  if (range) headers.set("Range", range);
-  const upstream = await fetch(
-    `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/video/download?${query}`,
-    { headers, signal: AbortSignal.timeout(30000), redirect: "follow" },
-  );
-  if (!upstream.ok) {
-    const details = await cloudinaryPlaybackErrorDetails(upstream);
+  try {
+    return await recordingStorage.getPlaybackResponse(request, publicId, format);
+  } catch (error) {
+    const details = getBrowserRecordingFailureDetails(error);
     console.error(`[browser-recording] Cloudinary playback failed ${JSON.stringify({
       name: details.name,
       http_code: details.http_code,
       message: details.message,
     })}`);
-    const missingAsset = upstream.status === 404;
-    return services.jsonResponse(missingAsset ? 404 : 502, {
+    const missingAsset = details.http_code === 404;
+    const status = missingAsset ? 404 : details.http_code === 503 ? 503 : 502;
+    return services.jsonResponse(status, {
       error: missingAsset
         ? `Recording file not found in storage: ${details.message}`
-        : `Cloudinary playback failed: ${details.message}`,
+        : `${details.provider} playback failed: ${details.message}`,
       code: missingAsset ? "RECORDING_ASSET_NOT_FOUND" : "CLOUDINARY_PLAYBACK_FAILED",
-      providerStatus: upstream.status,
+      providerStatus: details.http_code,
       providerError: {
         name: details.name,
         http_code: details.http_code,
@@ -4084,23 +3962,6 @@ async function serveCloudinaryRecordingAsset(
       },
     });
   }
-  if (!upstream.body) {
-    services.safeLogFailure("Class recording playback", new Error("Cloudinary returned no playback data."));
-    return services.jsonResponse(502, {
-      error: "Cloudinary returned no playable video data.",
-      code: "CLOUDINARY_EMPTY_PLAYBACK_RESPONSE",
-    });
-  }
-  const responseHeaders = new Headers({
-    "Cache-Control": "private, no-store",
-    "Content-Type": format === "webm" ? "video/webm" : "video/mp4",
-    "X-Content-Type-Options": "nosniff",
-  });
-  for (const name of ["content-length", "content-range", "accept-ranges"]) {
-    const value = upstream.headers.get(name);
-    if (value) responseHeaders.set(name, value);
-  }
-  return new Response(upstream.body, { status: upstream.status, headers: responseHeaders });
 }
 
 async function serveRecording(
@@ -4163,7 +4024,7 @@ async function serveRecording(
       code: "RECORDING_NOT_AVAILABLE",
     });
   }
-  return serveCloudinaryRecordingAsset(request, recording.public_id, recording.format, services);
+  return serveRecordingAsset(request, recording.public_id, recording.format, services);
 }
 
 async function serveRecordingPart(
@@ -4203,7 +4064,7 @@ async function serveRecordingPart(
   if (!recordingPart) {
     return services.jsonResponse(404, { error: "This recording part is unavailable for your account." });
   }
-  return serveCloudinaryRecordingAsset(request, recordingPart.public_id, "webm", services);
+  return serveRecordingAsset(request, recordingPart.public_id, "webm", services);
 }
 
 async function listNotifications(

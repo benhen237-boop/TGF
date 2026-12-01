@@ -250,38 +250,57 @@ async function uploadSession(sessionId, force = false) {
       await notifyClients("recording-uploaded", sessionId);
       return;
     }
+    const upload = signature.upload;
+    if (!upload ||
+        !upload.url ||
+        !upload.publicId ||
+        !upload.method ||
+        !Number.isInteger(upload.alreadyUploadedStatus) ||
+        !Number.isInteger(upload.chunkSizeBytes) ||
+        upload.chunkSizeBytes <= 0 ||
+        !upload.fileFieldName ||
+        !upload.fields ||
+        !upload.headers ||
+        !upload.response?.doneField ||
+        !upload.response?.assetIdField) {
+      throw new Error("Recording storage returned an invalid upload instruction.");
+    }
     const uploadId = session.uploadId || crypto.randomUUID();
     let uploadedBytes = Math.min(session.uploadedBytes || 0, file.size);
     let uploadResult = session.uploadConfirmed && uploadedBytes === file.size
-      ? { public_id: signature.publicId, done: true }
+      ? {
+        [upload.response.assetIdField]: upload.publicId,
+        [upload.response.doneField]: true,
+      }
       : null;
     await updateSession(sessionId, { uploadId, uploadedBytes, mimeType, uploadLeaseUntil: Date.now() + 900_000 });
-    const chunkSize = 6 * 1024 * 1024;
+    const chunkSize = upload.chunkSizeBytes;
     await notifyClients("recording-progress", sessionId, { progress: Math.round((uploadedBytes / file.size) * 100) });
 
     while (uploadedBytes < file.size) {
       const start = uploadedBytes;
       const end = Math.min(start + chunkSize, file.size);
       const form = new FormData();
-      form.append("file", file.slice(start, end, mimeType), mimeType.includes("mp4") ? "recording.mp4" : "recording.webm");
-      form.append("api_key", signature.apiKey);
-      form.append("timestamp", signature.timestamp);
-      form.append("public_id", signature.publicId);
-      form.append("overwrite", signature.overwrite);
-      form.append("type", signature.type);
-      form.append("signature", signature.signature);
-      const response = await fetch(
-        `https://api.cloudinary.com/v1_1/${encodeURIComponent(signature.cloudName)}/video/upload`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Range": `bytes ${start}-${end - 1}/${file.size}`,
-            "X-Unique-Upload-Id": uploadId,
-          },
-          body: form,
-        },
+      form.append(upload.fileFieldName, file.slice(start, end, mimeType), mimeType.includes("mp4") ? "recording.mp4" : "recording.webm");
+      for (const [name, value] of Object.entries(upload.fields)) form.append(name, value);
+      const templateValues = {
+        start: String(start),
+        end: String(end - 1),
+        total: String(file.size),
+        uploadId,
+      };
+      const headers = Object.fromEntries(
+        Object.entries(upload.headers).map(([name, value]) => [
+          name,
+          value.replace(/\{(start|end|total|uploadId)\}/g, (_match, key) => templateValues[key]),
+        ]),
       );
-      if (response.status === 409) {
+      const response = await fetch(upload.url, {
+        method: upload.method,
+        headers,
+        body: form,
+      });
+      if (response.status === upload.alreadyUploadedStatus) {
         await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
           method: "POST",
         });
@@ -289,19 +308,42 @@ async function uploadSession(sessionId, force = false) {
         await notifyClients("recording-uploaded", sessionId);
         return;
       }
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error?.message || `Recording upload failed (${response.status}).`);
+      let result = {};
+      try {
+        result = await response.json();
+      } catch {
+        if (response.ok) throw new Error("Recording storage returned an invalid upload response.");
+      }
+      if (!response.ok) {
+        const providerError = result.error &&
+            typeof result.error === "object" &&
+            "message" in result.error &&
+            typeof result.error.message === "string"
+          ? result.error.message
+          : null;
+        const error = new Error(
+          typeof providerError === "string" && providerError
+            ? providerError
+            : `Storage provider rejected the upload (${response.status}).`,
+        );
+        error.name = "RecordingStorageProviderError";
+        throw error;
+      }
       uploadResult = result;
       uploadedBytes = end;
       await updateSession(sessionId, {
         uploadedBytes,
-        uploadConfirmed: result.done === true && result.public_id === signature.publicId,
+        uploadConfirmed:
+          result[upload.response.doneField] === true &&
+          result[upload.response.assetIdField] === upload.publicId,
         uploadLeaseUntil: Date.now() + 900_000,
       });
       await notifyClients("recording-progress", sessionId, { progress: Math.round((uploadedBytes / file.size) * 100) });
     }
 
-    if (!uploadResult?.done || uploadResult.public_id !== signature.publicId) {
+    if (!uploadResult ||
+        uploadResult[upload.response.doneField] !== true ||
+        uploadResult[upload.response.assetIdField] !== upload.publicId) {
       throw new Error("Recording storage did not confirm the completed upload.");
     }
     await notifyClients("recording-processing", sessionId);
@@ -313,6 +355,7 @@ async function uploadSession(sessionId, force = false) {
   } catch (error) {
     const session = await getSession(sessionId).catch(() => null);
     const message = error instanceof Error ? error.message : "The recording upload failed.";
+    const providerUnavailable = error?.name === "RecordingStorageProviderError";
     let retryAt = 0;
     if (session) {
       const retryCount = (session.retryCount || 0) + 1;
@@ -324,7 +367,11 @@ async function uploadSession(sessionId, force = false) {
         uploadLeaseUntil: 0,
       }).catch(() => undefined);
     }
-    await notifyClients("recording-upload-failed", sessionId, { message, retryAt });
+    await notifyClients("recording-upload-failed", sessionId, {
+      message,
+      providerUnavailable,
+      retryAt,
+    });
     throw error;
   } finally {
     await updateSession(sessionId, { uploadLeaseUntil: 0 }).catch(() => undefined);

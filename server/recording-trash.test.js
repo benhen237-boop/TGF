@@ -9,38 +9,20 @@ import {
 
 const sessionId = "bb77777d-4c1a-4a2d-b0e6-107b686c275d";
 
-test("deletes each unique authenticated video asset and accepts already-removed assets", async () => {
+test("passes unique recording assets to the configured storage provider", async () => {
   const deleted = [];
-  const configured = [];
-  const client = {
-    config: (options) => configured.push(options),
-    uploader: {
-      destroy: async (publicId, options) => {
-        deleted.push({ publicId, options });
-        return { result: publicId === "missing-part" ? "not found" : "ok" };
-      },
-    },
-  };
-
   await deletePrivateRecordingAssets(
     ["legacy-video", "part-one", "part-one", "missing-part"],
     {
-      client,
-      cloudName: "test-cloud",
-      apiKey: "test-key",
-      apiSecret: "test-secret",
+      deleteAssets: async (publicIds) => deleted.push(...publicIds),
     },
   );
 
-  assert.equal(configured.length, 1);
-  assert.deepEqual(deleted.map((asset) => asset.publicId), [
+  assert.deepEqual(deleted, [
     "legacy-video",
     "part-one",
     "missing-part",
   ]);
-  assert.ok(deleted.every(({ options }) =>
-    options.resource_type === "video" && options.type === "authenticated" && options.invalidate,
-  ));
 });
 
 test("permanent deletion removes video metadata but preserves the class session", async () => {

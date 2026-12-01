@@ -1,4 +1,4 @@
-import { v2 as cloudinary } from "cloudinary";
+import { recordingStorage } from "./recording-storage.js";
 
 const EXPIRED_RECORDING_BATCH_SIZE = 50;
 
@@ -41,29 +41,12 @@ export async function restoreRecordingFromTrash(pool, sessionId) {
 export async function deletePrivateRecordingAssets(
   publicIds,
   {
-    client = cloudinary,
-    cloudName = process.env.CLOUDINARY_CLOUD_NAME,
-    apiKey = process.env.CLOUDINARY_API_KEY,
-    apiSecret = process.env.CLOUDINARY_API_SECRET,
+    deleteAssets = (ids) => recordingStorage.deleteAssets(ids),
   } = {},
 ) {
   const uniquePublicIds = [...new Set(publicIds.filter((publicId) => typeof publicId === "string" && publicId))];
   if (!uniquePublicIds.length) return;
-  if (!cloudName || !apiKey || !apiSecret) {
-    throw new Error("Recording storage is not configured for permanent deletion.");
-  }
-
-  client.config({ cloud_name: cloudName, api_key: apiKey, api_secret: apiSecret, secure: true });
-  for (const publicId of uniquePublicIds) {
-    const result = await client.uploader.destroy(publicId, {
-      resource_type: "video",
-      type: "authenticated",
-      invalidate: true,
-    });
-    if (result?.result !== "ok" && result?.result !== "not found") {
-      throw new Error("A recording video could not be permanently deleted.");
-    }
-  }
+  await deleteAssets(uniquePublicIds);
 }
 
 export async function permanentlyDeleteRecordingFromTrash(
