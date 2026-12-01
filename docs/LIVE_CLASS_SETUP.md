@@ -131,6 +131,12 @@ request and returns the sanitized provider status/error. A successful ping
 confirms Admin API connectivity, but does not confirm video upload or playback
 permissions.
 
+An active administrator can also run the read-only recording inventory with
+`GET /api/collaboration/admin/recording-cleanup-preview`. It reports recording
+status, Cloudinary asset checks, and video-route status, and marks possible
+database cleanup candidates. This endpoint is always dry-run and never deletes
+database rows, Cloudinary files, or browser chunks.
+
 Recording requires a secure context, camera/microphone permission, and browser support for
 `MediaRecorder`, canvas capture, and Web Audio. Offline recording data uses
 browser-managed IndexedDB quota, so long classes need sufficient local storage.

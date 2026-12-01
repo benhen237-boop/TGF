@@ -1807,6 +1807,164 @@ async function checkCloudinaryHealth(
   }
 }
 
+async function previewRecordingCleanup(
+  account: CollaborationAccount,
+  services: CollaborationServices,
+): Promise<Response> {
+  if (account.role !== "administrator") {
+    return services.jsonResponse(403, { error: "Administrator access is required." });
+  }
+  const missingConfiguration = getMissingBrowserRecordingConfiguration();
+  if (missingConfiguration.length > 0) {
+    return services.jsonResponse(503, {
+      error: "Recording storage is not configured.",
+      missing: missingConfiguration,
+      dryRun: true,
+      deleted: 0,
+    });
+  }
+  cloudinary.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "",
+    api_key: process.env.CLOUDINARY_API_KEY || "",
+    api_secret: process.env.CLOUDINARY_API_SECRET || "",
+    secure: true,
+  });
+  const result = await services.pool.query<{
+    session_id: string;
+    recording_status: string;
+    ended_at: Date | null;
+    recording_url: string;
+    cloudinary_public_id: string;
+    recording_format: string | null;
+    recording_deleted_at: Date | null;
+    recording_purge_started_at: Date | null;
+    recording_id: string | null;
+    upload_status: string | null;
+    parts: Array<{ publicId: string; status: string }> | null;
+  }>(
+    `SELECT session.id::text AS session_id, session.recording_status,
+            session.ended_at, session.recording_url, session.cloudinary_public_id,
+            session.recording_format, session.recording_deleted_at,
+            session.recording_purge_started_at, recording.id::text AS recording_id,
+            recording.upload_status,
+            COALESCE((
+              SELECT json_agg(json_build_object(
+                'publicId', NULLIF(part.cloudinary_public_id, ''),
+                'status', part.upload_status
+              ) ORDER BY part.part_number)
+              FROM tgf_live_recording_parts part
+              WHERE part.recording_id = recording.id
+            ), '[]'::json) AS parts
+     FROM tgf_live_sessions session
+     LEFT JOIN tgf_live_recordings recording ON recording.session_id = session.id
+     ORDER BY session.created_at, session.id`,
+  );
+  const recordings = [];
+  for (const row of result.rows) {
+    const partAssets = Array.isArray(row.parts)
+      ? row.parts.filter((part) => typeof part.publicId === "string" && part.publicId)
+      : [];
+    const publicIds = [...new Set([
+      row.cloudinary_public_id,
+      ...partAssets.map((part) => part.publicId),
+    ].filter(Boolean))];
+    if (publicIds.length === 0) {
+      publicIds.push(`tgfvp/recordings/${row.session_id}`);
+    }
+
+    const assetChecks = [];
+    for (const publicId of publicIds) {
+      try {
+        await cloudinary.api.resource(publicId, {
+          resource_type: "video",
+          type: "authenticated",
+        });
+        assetChecks.push({ exists: true, providerStatus: 200, message: "Asset found." });
+      } catch (error) {
+        const details = getBrowserRecordingFailureDetails(error);
+        assetChecks.push({
+          exists: details.http_code === 404 ? false : null,
+          providerStatus: details.http_code,
+          message: details.message,
+        });
+      }
+    }
+    const assetExists = assetChecks.some((check) => check.exists === true)
+      ? true
+      : assetChecks.every((check) => check.exists === false)
+        ? false
+        : null;
+    const assetStatus = assetExists === true
+      ? assetChecks.some((check) => check.exists === false) ? "partial" : "exists"
+      : assetExists === false ? "missing" : "unknown";
+
+    let videoRoute: { works: boolean; status: number; providerStatus?: number | null; message: string };
+    try {
+      const request = new Request(
+        `https://localhost/api/collaboration/sessions/${encodeURIComponent(row.session_id)}/video`,
+        { headers: { Range: "bytes=0-0" } },
+      );
+      const response = await serveRecording(request, row.session_id, account, services);
+      let message = response.ok ? "The video route returned playable video data." : `The video route returned HTTP ${response.status}.`;
+      let providerStatus: number | null | undefined;
+      if ((response.headers.get("content-type") || "").includes("application/json")) {
+        const body: unknown = await response.json();
+        if (isRecord(body)) {
+          if (typeof body.error === "string") message = body.error;
+          if (typeof body.providerStatus === "number") providerStatus = body.providerStatus;
+        }
+      } else if (response.body) {
+        await response.body.cancel();
+      }
+      videoRoute = {
+        works: response.status === 200 || response.status === 206,
+        status: response.status,
+        ...(providerStatus === undefined ? {} : { providerStatus }),
+        message,
+      };
+    } catch (error) {
+      const details = getBrowserRecordingFailureDetails(error);
+      videoRoute = {
+        works: false,
+        status: 503,
+        message: details.message,
+      };
+    }
+
+    const hasSafeStatus = ["pending", "uploading", "failed", "ready"].includes(row.recording_status);
+    const cleanupCandidate = Boolean(
+      row.ended_at &&
+      !row.recording_deleted_at &&
+      !row.recording_purge_started_at &&
+      hasSafeStatus &&
+      assetExists === false,
+    );
+    recordings.push({
+      sessionId: row.session_id,
+      status: row.recording_status,
+      ended: Boolean(row.ended_at),
+      inTrash: Boolean(row.recording_deleted_at),
+      assetExists,
+      assetStatus,
+      assetChecks,
+      videoRoute,
+      cleanupCandidate,
+      hasRecordingRow: Boolean(row.recording_id),
+      recordingUploadStatus: row.upload_status,
+      recordingPartCount: partAssets.length,
+    });
+  }
+  return services.jsonResponse(200, {
+    dryRun: true,
+    deleted: 0,
+    count: recordings.length,
+    recordings,
+    cleanupCandidateSessionIds: recordings
+      .filter((recording) => recording.cleanupCandidate)
+      .map((recording) => recording.sessionId),
+  }, { "Cache-Control": "no-store" });
+}
+
 async function listTeacherLiveGroups(
   programmeId: string,
   account: CollaborationAccount,
@@ -4024,6 +4182,10 @@ export async function handleCollaborationRequest(
     if (pathname === "/api/collaboration/admin/cloudinary-health") {
       if (request.method !== "GET") return services.jsonResponse(405, { error: "Method not allowed." });
       return await checkCloudinaryHealth(account, services);
+    }
+    if (pathname === "/api/collaboration/admin/recording-cleanup-preview") {
+      if (request.method !== "GET") return services.jsonResponse(405, { error: "Method not allowed." });
+      return await previewRecordingCleanup(account, services);
     }
     if (pathname === "/api/collaboration/events" && request.method === "GET") {
       return openRealtimeStream(request, account, services);
