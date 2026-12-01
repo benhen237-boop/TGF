@@ -1247,15 +1247,25 @@
   function createRecordingVideo(url, label) {
     const video = element("video", "collaboration-recording-video");
     const playbackMessage = element("p", "admin-message is-error");
+    const retryButton = element("button", "small-action", "Retry playback");
     let checkingPlayback = false;
     video.src = url;
     video.controls = true;
     video.preload = "none";
+    retryButton.type = "button";
+    retryButton.hidden = true;
     video.setAttribute("aria-label", label);
     playbackMessage.hidden = true;
     playbackMessage.setAttribute("role", "status");
     video.addEventListener("loadedmetadata", () => {
       playbackMessage.hidden = true;
+      retryButton.hidden = true;
+    });
+    retryButton.addEventListener("click", () => {
+      retryButton.hidden = true;
+      playbackMessage.hidden = false;
+      playbackMessage.textContent = "Retrying video playback…";
+      video.load();
     });
     video.addEventListener("error", async () => {
       if (checkingPlayback) return;
@@ -1271,22 +1281,29 @@
         if (response.ok) {
           await response.body?.cancel();
           playbackMessage.textContent = "This video could not be decoded. Try a current browser.";
+          retryButton.hidden = false;
           return;
         }
         const contentType = response.headers.get("content-type") || "";
         let message = `Video playback is unavailable (HTTP ${response.status}).`;
         if (contentType.includes("application/json")) {
           const result = await response.json();
-          if (typeof result.error === "string") message = result.error;
+          if (result.code === "CLOUDINARY_PLAYBACK_FAILED") {
+            message = "Video temporarily unavailable. Our team is fixing a storage issue";
+          } else if (typeof result.error === "string") {
+            message = result.error;
+          }
         }
         playbackMessage.textContent = message;
+        retryButton.hidden = false;
       } catch {
         playbackMessage.textContent = "Video playback is temporarily unavailable. Try again later.";
+        retryButton.hidden = false;
       } finally {
         checkingPlayback = false;
       }
     });
-    return { video, playbackMessage };
+    return { video, playbackMessage, retryButton };
   }
 
   function renderRecording(item, canDismiss = false) {
@@ -1309,14 +1326,14 @@
             part.playbackUrl,
             `${item.programmeTitle} class recording from ${item.classDate}, part ${part.partNumber}`,
           );
-          card.append(player.video, player.playbackMessage);
+          card.append(player.video, player.playbackMessage, player.retryButton);
         }
       } else {
         const player = createRecordingVideo(
           item.playbackUrl,
           `${item.programmeTitle} class recording from ${item.classDate}`,
         );
-        card.append(player.video, player.playbackMessage);
+        card.append(player.video, player.playbackMessage, player.retryButton);
       }
       if (canDismiss && state.account?.role === "administrator") {
         const deleteButton = element("button", "small-action small-action-danger", "Move video to trash");

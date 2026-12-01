@@ -7,6 +7,7 @@ import {
   validateDashboardTheme,
   validateWeeklyTimetable,
 } from "./collaboration-validation.js";
+import { getCloudinaryErrorDetails } from "./cloudinary-error.js";
 import {
   authorizeLiveSessionJoin,
   isJoinWindowOpen,
@@ -1728,33 +1729,82 @@ function getMissingBrowserRecordingConfiguration(): string[] {
     !process.env[name]?.trim());
 }
 
-function getBrowserRecordingFailureDetails(error: unknown): { code: string; message: string } {
-  const record = error && typeof error === "object"
-    ? error as { code?: unknown; http_code?: unknown; message?: unknown }
-    : null;
-  const codeValue = record?.code ?? record?.http_code;
-  let message = error instanceof Error
-    ? error.message
-    : typeof record?.message === "string"
-      ? record.message
-      : String(error);
-  for (const secret of [
+function getBrowserRecordingFailureDetails(error: unknown) {
+  return getCloudinaryErrorDetails(error, [
     process.env.CLOUDINARY_API_SECRET,
     process.env.CLOUDINARY_API_KEY,
     process.env.DATABASE_URL,
-  ]) {
-    if (secret) message = message.split(secret).join("[redacted]");
-  }
-  return {
-    code: codeValue === undefined || codeValue === null ? "unknown" : String(codeValue),
-    message: message.slice(0, 500) || "An unknown recording service error occurred.",
-  };
+  ]);
 }
 
 function logBrowserRecordingFailure(operation: string, error: unknown) {
   const details = getBrowserRecordingFailureDetails(error);
-  console.error(`[browser-recording] ${operation} failed`, details);
+  console.error(`[browser-recording] ${operation} failed ${JSON.stringify({
+    name: details.name,
+    http_code: details.http_code,
+    code: details.code,
+    message: details.message,
+  })}`);
   return details;
+}
+
+async function checkCloudinaryHealth(
+  account: CollaborationAccount,
+  services: CollaborationServices,
+): Promise<Response> {
+  if (account.role !== "administrator") {
+    return services.jsonResponse(403, { error: "Administrator access is required." });
+  }
+  const missingConfiguration = getMissingBrowserRecordingConfiguration();
+  if (missingConfiguration.length > 0) {
+    return services.jsonResponse(503, {
+      ok: false,
+      provider: "Cloudinary",
+      status: "not_configured",
+      missing: missingConfiguration,
+    });
+  }
+
+  cloudinary.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "",
+    api_key: process.env.CLOUDINARY_API_KEY || "",
+    api_secret: process.env.CLOUDINARY_API_SECRET || "",
+    secure: true,
+  });
+  try {
+    const result: unknown = await cloudinary.api.ping();
+    const status = isRecord(result) && typeof result.status === "string" ? result.status : "ok";
+    if (status !== "ok") {
+      return services.jsonResponse(502, {
+        ok: false,
+        provider: "Cloudinary",
+        status,
+        error: {
+          name: "CloudinaryHealthError",
+          http_code: null,
+          message: "Cloudinary ping returned an unexpected status.",
+        },
+      });
+    }
+    return services.jsonResponse(200, {
+      ok: true,
+      provider: "Cloudinary",
+      status,
+    });
+  } catch (error) {
+    const details = logBrowserRecordingFailure("Cloudinary health check", error);
+    return services.jsonResponse(502, {
+      ok: false,
+      provider: "Cloudinary",
+      status: "error",
+      error: {
+        name: details.name,
+        http_code: details.http_code,
+        code: details.code,
+        message: details.message,
+      },
+    });
+  }
 }
 
 async function listTeacherLiveGroups(
@@ -3516,6 +3566,11 @@ async function completeBrowserRecording(
     return services.jsonResponse(503, {
       error: `Cloudinary asset verification failed: ${details.message}`,
       code: details.code,
+      providerError: {
+        name: details.name,
+        http_code: details.http_code,
+        message: details.message,
+      },
     });
   }
   if (!uploaded) {
@@ -3652,27 +3707,23 @@ async function servePeerAttachment(
   return new Response(upstream.body, { status: upstream.status, headers: responseHeaders });
 }
 
-async function cloudinaryPlaybackErrorMessage(response: Response): Promise<string> {
-  let message = "";
+async function cloudinaryPlaybackErrorDetails(response: Response) {
+  let providerError: unknown;
   try {
     const body: unknown = await response.json();
-    if (body && typeof body === "object" && "error" in body) {
-      const error = body.error;
-      if (error && typeof error === "object" && "message" in error &&
-          typeof error.message === "string") {
-        message = error.message;
-      }
-    }
+    providerError = isRecord(body) && "error" in body ? body.error : body;
   } catch {
-    // The provider may return a non-JSON error body.
+    providerError = response.statusText || "Cloudinary rejected the playback request.";
   }
-  return message
-    .replace(/https?:\/\/[^\s"'<>]+/gi, "[provider URL]")
-    .replace(/\b(api_key|api_secret|signature|token|expires_at|authorization)=([^\s&]+)/gi, "$1=[redacted]")
-    .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
-    .replace(/[\r\n\t]+/g, " ")
-    .trim()
-    .slice(0, 240);
+  const details = getCloudinaryErrorDetails(providerError, [
+    process.env.CLOUDINARY_API_SECRET,
+    process.env.CLOUDINARY_API_KEY,
+    process.env.DATABASE_URL,
+  ]);
+  return {
+    ...details,
+    http_code: details.http_code ?? response.status,
+  };
 }
 
 async function serveCloudinaryRecordingAsset(
@@ -3710,18 +3761,24 @@ async function serveCloudinaryRecordingAsset(
     { headers, signal: AbortSignal.timeout(30000), redirect: "follow" },
   );
   if (!upstream.ok) {
-    const providerMessage = await cloudinaryPlaybackErrorMessage(upstream);
-    services.safeLogFailure(
-      "Class recording playback",
-      new Error(`Cloudinary returned ${upstream.status}${providerMessage ? `: ${providerMessage}` : ""}`),
-    );
+    const details = await cloudinaryPlaybackErrorDetails(upstream);
+    console.error(`[browser-recording] Cloudinary playback failed ${JSON.stringify({
+      name: details.name,
+      http_code: details.http_code,
+      message: details.message,
+    })}`);
     const missingAsset = upstream.status === 404;
     return services.jsonResponse(missingAsset ? 404 : 502, {
       error: missingAsset
-        ? `Recording file not found in storage${providerMessage ? `: ${providerMessage}` : "."}`
-        : `Cloudinary playback failed${providerMessage ? `: ${providerMessage}` : ` (HTTP ${upstream.status}).`}`,
+        ? `Recording file not found in storage: ${details.message}`
+        : `Cloudinary playback failed: ${details.message}`,
       code: missingAsset ? "RECORDING_ASSET_NOT_FOUND" : "CLOUDINARY_PLAYBACK_FAILED",
       providerStatus: upstream.status,
+      providerError: {
+        name: details.name,
+        http_code: details.http_code,
+        message: details.message,
+      },
     });
   }
   if (!upstream.body) {
@@ -3964,6 +4021,10 @@ export async function handleCollaborationRequest(
       return services.jsonResponse(401, { error: "Sign in with an active account to continue." });
     }
 
+    if (pathname === "/api/collaboration/admin/cloudinary-health") {
+      if (request.method !== "GET") return services.jsonResponse(405, { error: "Method not allowed." });
+      return await checkCloudinaryHealth(account, services);
+    }
     if (pathname === "/api/collaboration/events" && request.method === "GET") {
       return openRealtimeStream(request, account, services);
     }

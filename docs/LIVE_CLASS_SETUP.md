@@ -116,6 +116,21 @@ application does not use a separate storage bucket or receive the chunk bodies.
 `CLOUDINARY_UPLOAD_PRESET` is not used by this signed recording flow. The
 application also requires `ADMIN_PASSWORD` and `SESSION_SECRET` for
 authentication. Never expose server credentials with `NEXT_PUBLIC_` prefixes.
+Recording uploads use signed requests to Cloudinary's video upload API with
+`type=authenticated`; finalization checks the asset through the Admin API, and
+playback uses a signed authenticated video download request. The recording flow
+does not request strict transformations or use an upload preset. If Cloudinary
+returns `action is disabled`, no self-service dashboard switch has been
+confirmed for this cloud. Ask Cloudinary Support to enable video uploads and
+authenticated video delivery/download for the `dlpc2ainn` product environment.
+Do not change the upload preset to address this recording error.
+
+An active administrator can test Cloudinary's Admin API credentials with
+`GET /api/collaboration/admin/cloudinary-health`. It makes one harmless ping
+request and returns the sanitized provider status/error. A successful ping
+confirms Admin API connectivity, but does not confirm video upload or playback
+permissions.
+
 Recording requires a secure context, camera/microphone permission, and browser support for
 `MediaRecorder`, canvas capture, and Web Audio. Offline recording data uses
 browser-managed IndexedDB quota, so long classes need sufficient local storage.
