@@ -71,6 +71,7 @@ interface PeerSignal {
 }
 
 interface PeerMediaResponse {
+  ended?: boolean;
   participants: Participant[];
   signals: PeerSignal[];
   cursor: number;
@@ -2407,6 +2408,23 @@ export default function LiveMediaRoom({
         const query = new URLSearchParams({ participantId, after: String(cursor) });
         const result = await requestMediaJson<PeerMediaResponse>(`${mediaUrl}?${query.toString()}`);
         if (!active) return;
+        if (result.ended) {
+          active = false;
+          if (pollTimer !== undefined) window.clearTimeout(pollTimer);
+          if (heartbeatTimer !== undefined) window.clearInterval(heartbeatTimer);
+          if (visibilityHandler) document.removeEventListener("visibilitychange", visibilityHandler);
+          heartbeatRef.current = null;
+          for (const peer of [...peerConnectionsRef.current.values()]) {
+            closePeer(peer.participantId, peer.direction);
+          }
+          peerConnectionsRef.current.clear();
+          peerProfilesRef.current.clear();
+          setParticipants([]);
+          setRemoteMedia([]);
+          setMediaState("waiting");
+          setError("This class has ended.");
+          return;
+        }
         iceServersRef.current = result.iceServers;
         if (!iceConfigurationLogged) {
           const hasTurnRelay = result.turnConfigured ?? result.iceServers.some((server) =>

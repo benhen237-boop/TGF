@@ -89,6 +89,15 @@ CLOUDINARY_API_KEY=<api-key>
 CLOUDINARY_API_SECRET=<api-secret>
 ```
 
+The application connects to PostgreSQL through `DATABASE_URL` using the `pg`
+driver. The configured database in this checkout is Neon; Vercel is the
+deployment host, not the database provider. In production, verify the
+`DATABASE_URL` value under **Vercel Project Settings > Environment Variables**
+and confirm it points to the intended Neon production project/branch before
+running migrations. To apply migrations, run `npm run db:migrate` with
+`DATABASE_URL` set to that production database connection string. To run SQL
+manually, use the intended Neon project/branch's **SQL Editor**.
+
 The recording chunks are sent directly from the browser to Cloudinary; the
 application does not use a separate storage bucket or receive the chunk bodies.
 `CLOUDINARY_UPLOAD_PRESET` is not used by this signed recording flow. The

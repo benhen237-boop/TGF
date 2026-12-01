@@ -2766,14 +2766,27 @@ async function getPeerMediaAccess(
   sessionId: string,
   account: CollaborationAccount,
   services: CollaborationServices,
-): Promise<{ session?: { programme_id: string; teacher_id: string }; response?: Response }> {
+): Promise<{
+  session?: {
+    programme_id: string;
+    teacher_id: string;
+    class_status: string;
+    ended_at: Date | null;
+  };
+  response?: Response;
+}> {
   if (!isUuid(sessionId)) {
     return { response: services.jsonResponse(404, { error: "This live class was not found." }) };
   }
   if (account.role !== "teacher" && account.role !== "learner") {
     return { response: services.jsonResponse(403, { error: "Only the assigned tutor and enrolled students can join this class." }) };
   }
-  const result = await services.pool.query<{ programme_id: string; teacher_id: string; class_status: string; ended_at: Date | null }>(
+  const result = await services.pool.query<{
+    programme_id: string;
+    teacher_id: string;
+    class_status: string;
+    ended_at: Date | null;
+  }>(
     `SELECT programme_id, teacher_id, class_status, ended_at
      FROM tgf_live_sessions WHERE id = $1`,
     [sessionId],
@@ -2796,7 +2809,8 @@ async function getPeerMediaAccess(
       return { response: services.jsonResponse(403, { error: "You must be enrolled in this course to join." }) };
     }
   }
-  if (session.class_status !== "live" || session.ended_at) {
+  if (session.class_status !== "live" && !session.ended_at &&
+      session.class_status !== "ended" && session.class_status !== "cancelled") {
     return { response: services.jsonResponse(409, { error: "This class is not live." }) };
   }
   return { session };
@@ -2810,6 +2824,29 @@ async function handlePeerMediaRequest(
 ): Promise<Response> {
   const access = await getPeerMediaAccess(sessionId, account, services);
   if (access.response) return access.response;
+  const sessionEnded = Boolean(access.session?.ended_at) ||
+    access.session?.class_status === "ended" ||
+    access.session?.class_status === "cancelled";
+  if (sessionEnded) {
+    if (request.method === "GET") {
+      const url = new URL(request.url);
+      const participantId = url.searchParams.get("participantId") || "";
+      const afterValue = url.searchParams.get("after") || "0";
+      const after = Number(afterValue);
+      if (!isPeerMediaUuid(participantId) || !Number.isSafeInteger(after) || after < 0) {
+        return services.jsonResponse(400, { error: "The live media connection is invalid." });
+      }
+      return services.jsonResponse(200, {
+        ended: true,
+        participants: [],
+        signals: [],
+        cursor: after,
+        iceServers: [],
+        turnConfigured: false,
+      });
+    }
+    return services.jsonResponse(200, { updated: false, ended: true });
+  }
 
   if (request.method === "GET") {
     const liveClassIceConfiguration = getLiveClassIceConfiguration();
@@ -4058,6 +4095,20 @@ export async function handleCollaborationRequest(
     const fallback = liveClassRequest
       ? "The classroom service is temporarily unavailable. Retry once; if the issue continues, ask an administrator to check database migrations and recording storage configuration."
       : "The collaboration service is temporarily unavailable. Retry once; if the issue continues, contact an administrator.";
+    const isRecordingRoute = segments[2] === "recordings" ||
+      (segments[2] === "sessions" &&
+        ["recording-signature", "recording-complete", "recording-failed", "recording-parts", "video"]
+          .includes(segments[4] || ""));
+    const databaseErrorCode = error && typeof error === "object" && "code" in error
+      ? String((error as { code: unknown }).code)
+      : "";
+    if (isRecordingRoute && ["42703", "42P01", "42704"].includes(databaseErrorCode)) {
+      logBrowserRecordingFailure(`${request.method} ${segments[4] || "recordings"} schema check`, error);
+      return services.jsonResponse(503, {
+        error: "The recording database schema is out of date. Apply the pending database migrations to the production PostgreSQL database, then retry.",
+        code: "recording_schema_out_of_date",
+      });
+    }
     if (segments[2] === "sessions" &&
         (segments[4] === "recording-signature" || segments[4] === "recording-complete")) {
       const details = logBrowserRecordingFailure(`${request.method} ${segments[4]}`, error);
