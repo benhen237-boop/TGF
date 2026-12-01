@@ -1423,14 +1423,12 @@
         card.append(retryStatus, retryButton);
       }
       if (item.recordingStatus === "failed") {
-        if (canDismiss) {
+        if (canDismiss && state.account?.role === "administrator") {
           const deleteButton = element("button", "small-action small-action-danger", "Delete failed entry");
           deleteButton.type = "button";
           deleteButton.addEventListener("click", async () => {
             if (!window.confirm(
-              state.account?.role === "teacher"
-                ? "Permanently delete this failed recording and its uploaded files? Class history and attendance will be kept."
-                : "Permanently delete this failed recording and its uploaded files from both dashboards? Class history and attendance will be kept.",
+              "Permanently delete this failed recording and its uploaded files from both dashboards? Class history and attendance will be kept.",
             )) return;
             deleteButton.disabled = true;
             try {
@@ -1447,6 +1445,27 @@
           card.append(deleteButton);
         }
       }
+    }
+    if (state.account?.role === "teacher") {
+      const deleteButton = element("button", "small-action small-action-danger", "Delete recording");
+      deleteButton.type = "button";
+      deleteButton.addEventListener("click", async () => {
+        if (!window.confirm(
+          "Remove this recording from your dashboard? The server will refuse if a Cloudinary asset exists or cannot be checked. Cloudinary files and local browser chunks are never deleted by this action.",
+        )) return;
+        deleteButton.disabled = true;
+        try {
+          await request(`/api/collaboration/recordings/${encodeURIComponent(item.sessionId)}`, {
+            method: "DELETE",
+            body: JSON.stringify({}),
+          });
+          await loadRecordings();
+        } catch (error) {
+          card.append(element("p", "admin-message is-error", error.message));
+          deleteButton.disabled = false;
+        }
+      });
+      card.append(deleteButton);
     }
     return card;
   }

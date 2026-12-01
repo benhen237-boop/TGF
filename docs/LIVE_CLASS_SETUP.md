@@ -137,6 +137,11 @@ status, Cloudinary asset checks, and video-route status, and marks possible
 database cleanup candidates. This endpoint is always dry-run and never deletes
 database rows, Cloudinary files, or browser chunks.
 
+Tutors can remove a recording from their dashboard only if the server verifies
+that its Cloudinary asset is missing. If the asset exists or cannot be checked,
+the request is refused without deleting data. The action never deletes
+Cloudinary files or local browser chunks and keeps the class session history.
+
 Recording requires a secure context, camera/microphone permission, and browser support for
 `MediaRecorder`, canvas capture, and Web Audio. Offline recording data uses
 browser-managed IndexedDB quota, so long classes need sufficient local storage.

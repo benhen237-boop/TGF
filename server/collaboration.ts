@@ -1572,6 +1572,140 @@ async function dismissFailedRecording(
   return services.jsonResponse(200, { deleted: true });
 }
 
+async function removeTeacherRecordingMetadata(
+  sessionId: string,
+  account: CollaborationAccount,
+  services: CollaborationServices,
+): Promise<Response> {
+  if (account.role !== "teacher") {
+    return services.jsonResponse(403, { error: "Only a tutor can remove this recording from their dashboard." });
+  }
+  const client = await services.pool.connect();
+  let transactionOpen = false;
+  try {
+    await client.query("BEGIN");
+    transactionOpen = true;
+    const existing = await client.query<{
+      teacher_id: string;
+      ended_at: Date | null;
+      recording_status: string;
+      recording_url: string;
+      cloudinary_public_id: string;
+      recording_deleted_at: Date | null;
+      recording_purge_started_at: Date | null;
+    }>(
+      `SELECT teacher_id, ended_at, recording_status, recording_url,
+              cloudinary_public_id, recording_deleted_at, recording_purge_started_at
+       FROM tgf_live_sessions WHERE id = $1 FOR UPDATE`,
+      [sessionId],
+    );
+    const session = existing.rows[0];
+    if (!session) {
+      await client.query("ROLLBACK");
+      transactionOpen = false;
+      return services.jsonResponse(404, { error: "This class recording was not found." });
+    }
+    if (session.teacher_id !== account.id) {
+      await client.query("ROLLBACK");
+      transactionOpen = false;
+      return services.jsonResponse(403, { error: "Only the assigned tutor can remove this recording." });
+    }
+    if (!session.ended_at || session.recording_deleted_at || session.recording_purge_started_at ||
+        !["pending", "uploading", "ready", "failed"].includes(session.recording_status)) {
+      await client.query("ROLLBACK");
+      transactionOpen = false;
+      return services.jsonResponse(409, { error: "This recording cannot be removed while the class is active or being purged." });
+    }
+
+    const parts = await client.query<{ cloudinary_public_id: string; secure_url: string }>(
+      `SELECT part.cloudinary_public_id, part.secure_url
+       FROM tgf_live_recordings recording
+       JOIN tgf_live_recording_parts part ON part.recording_id = recording.id
+       WHERE recording.session_id = $1
+       FOR UPDATE OF recording, part`,
+      [sessionId],
+    );
+    if ((session.recording_url && !session.cloudinary_public_id) ||
+        parts.rows.some((part) => part.secure_url && !part.cloudinary_public_id)) {
+      await client.query("ROLLBACK");
+      transactionOpen = false;
+      return services.jsonResponse(409, {
+        error: "A storage asset cannot be verified because its Cloudinary identifier is missing. Nothing was removed.",
+      });
+    }
+
+    const publicIds = [...new Set([
+      session.cloudinary_public_id || `tgfvp/recordings/${sessionId}`,
+      ...parts.rows.map((part) => part.cloudinary_public_id),
+    ].filter(Boolean))];
+    cloudinary.config({
+      cloud_name: process.env.CLOUDINARY_CLOUD_NAME || "",
+      api_key: process.env.CLOUDINARY_API_KEY || "",
+      api_secret: process.env.CLOUDINARY_API_SECRET || "",
+      secure: true,
+    });
+    for (const publicId of publicIds) {
+      try {
+        await cloudinary.api.resource(publicId, {
+          resource_type: "video",
+          type: "authenticated",
+        });
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        return services.jsonResponse(409, {
+          error: "A Cloudinary asset exists for this recording. Nothing was removed.",
+        });
+      } catch (error) {
+        const details = getBrowserRecordingFailureDetails(error);
+        if (details.http_code === 404) continue;
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        return services.jsonResponse(503, {
+          error: "Cloudinary could not confirm that the asset is missing. Nothing was removed.",
+          providerError: {
+            name: details.name,
+            http_code: details.http_code,
+            message: details.message,
+          },
+        });
+      }
+    }
+
+    await client.query("DELETE FROM tgf_live_recordings WHERE session_id = $1", [sessionId]);
+    const removed = await client.query(
+      `UPDATE tgf_live_sessions
+       SET recording_status = 'failed', recording_url = '', cloudinary_public_id = '',
+           recording_error = 'Recording metadata removed by the assigned tutor.',
+           recording_hidden_from_teacher_at = NOW(), updated_at = NOW()
+       WHERE id = $1 AND teacher_id = $2 AND ended_at IS NOT NULL
+         AND recording_deleted_at IS NULL AND recording_purge_started_at IS NULL
+       RETURNING id`,
+      [sessionId, account.id],
+    );
+    if (!removed.rowCount) {
+      await client.query("ROLLBACK");
+      transactionOpen = false;
+      return services.jsonResponse(409, { error: "The recording changed before it could be removed. Nothing was removed." });
+    }
+    await client.query("COMMIT");
+    transactionOpen = false;
+    await Promise.all([
+      publishCollaborationEvent(services.pool, "administrator", "recording-dismissed", sessionId),
+      publishCollaborationEvent(services.pool, account.id, "recording-dismissed", sessionId),
+    ]);
+    return services.jsonResponse(200, {
+      deleted: true,
+      cloudinaryFilesDeleted: 0,
+      browserChunksTouched: false,
+    });
+  } catch (error) {
+    if (transactionOpen) await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 async function removeRecordingFromList(
   sessionId: string,
   account: CollaborationAccount,
@@ -1601,6 +1735,9 @@ async function removeRecordingFromList(
     if (existing.rows[0].recording_status !== "failed") {
       return services.jsonResponse(409, { error: "Only an uploaded class recording can be moved to Trash." });
     }
+  }
+  if (account.role === "teacher") {
+    return await removeTeacherRecordingMetadata(sessionId, account, services);
   }
   return dismissFailedRecording(sessionId, account, services);
 }
@@ -1838,6 +1975,8 @@ async function previewRecordingCleanup(
     recording_format: string | null;
     recording_deleted_at: Date | null;
     recording_purge_started_at: Date | null;
+    recording_hidden_from_teacher_at: Date | null;
+    recording_hidden_from_admin_at: Date | null;
     recording_id: string | null;
     upload_status: string | null;
     parts: Array<{ publicId: string; status: string }> | null;
@@ -1845,7 +1984,9 @@ async function previewRecordingCleanup(
     `SELECT session.id::text AS session_id, session.recording_status,
             session.ended_at, session.recording_url, session.cloudinary_public_id,
             session.recording_format, session.recording_deleted_at,
-            session.recording_purge_started_at, recording.id::text AS recording_id,
+            session.recording_purge_started_at,
+            session.recording_hidden_from_teacher_at, session.recording_hidden_from_admin_at,
+            recording.id::text AS recording_id,
             recording.upload_status,
             COALESCE((
               SELECT json_agg(json_build_object(
@@ -1936,6 +2077,8 @@ async function previewRecordingCleanup(
       row.ended_at &&
       !row.recording_deleted_at &&
       !row.recording_purge_started_at &&
+      !row.recording_hidden_from_teacher_at &&
+      !row.recording_hidden_from_admin_at &&
       hasSafeStatus &&
       assetExists === false,
     );
@@ -1944,6 +2087,8 @@ async function previewRecordingCleanup(
       status: row.recording_status,
       ended: Boolean(row.ended_at),
       inTrash: Boolean(row.recording_deleted_at),
+      hiddenFromTeacher: Boolean(row.recording_hidden_from_teacher_at),
+      hiddenFromAdministrator: Boolean(row.recording_hidden_from_admin_at),
       assetExists,
       assetStatus,
       assetChecks,
