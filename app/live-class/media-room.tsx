@@ -531,6 +531,9 @@ function ParticipantTile({
             <ControlIcon name="camera-off" /> Camera off
           </span>
         )}
+      </div>
+      <div className={styles.participantMeta}>
+        <strong>{participant.name}{isSelf ? " (you)" : ""}</strong>
         <span
           className={styles.participantMic}
           aria-label={microphoneStatus === "on" ? "Microphone track active" : microphoneStatus === "connecting" ? "Microphone connecting" : "Microphone muted"}
@@ -538,9 +541,6 @@ function ParticipantTile({
           <ControlIcon name={microphoneStatus === "on" ? "microphone" : "microphone-off"} />
           {microphoneStatus === "on" ? "Mic on" : microphoneStatus === "connecting" ? "Mic connecting" : "Muted"}
         </span>
-      </div>
-      <div className={styles.participantMeta}>
-        <strong>{participant.name}{isSelf ? " (you)" : ""}</strong>
         {canManageMicrophone && participant.role === "student" && (
           <button type="button" onClick={onToggleMicrophone}>
             {participant.micAllowed ? "Mute" : "Unmute"}

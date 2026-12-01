@@ -780,20 +780,20 @@ export default function LiveClassRoom() {
         setStatus("failed");
       }
     };
-    const retryPendingRecordings = async () => {
+    const retryPendingRecordings = async (force = false) => {
       if (!navigator.onLine || !active) return;
       try {
         const sessions = (await getRecordingQueueSessions()).sort((left, right) => left.startedAt - right.startedAt);
         for (const session of sessions) {
           if (!active || !session.finalizePending ||
-              (session.nextRetryAt || 0) > Date.now()) continue;
+              (!force && (session.nextRetryAt || 0) > Date.now())) continue;
           await uploadRecordingRef.current?.(session.sessionId);
         }
       } catch (error) {
         logLiveClass("pending recording scan failed", { error: String(error) });
       }
     };
-    const onOnline = () => void retryPendingRecordings();
+    const onOnline = () => void retryPendingRecordings(true);
     const retryTimer = window.setInterval(() => void retryPendingRecordings(), 30_000);
     window.addEventListener("online", onOnline);
     navigator.serviceWorker?.addEventListener("message", onServiceWorkerMessage);
