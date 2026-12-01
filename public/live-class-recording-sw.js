@@ -4,6 +4,14 @@ const CHUNKS_STORE = "chunks";
 const SESSIONS_STORE = "sessions";
 const SYNC_TAG = "tgf-live-recording-upload";
 
+self.addEventListener("install", (event) => {
+  event.waitUntil(self.skipWaiting());
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(self.clients.claim());
+});
+
 function openDatabase() {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
@@ -118,6 +126,38 @@ async function getChunks(sessionId) {
   }
 }
 
+async function restoreSessionFromChunks(sessionId, chunks) {
+  if (!chunks.length) return null;
+  const database = await openDatabase();
+  try {
+    return await new Promise((resolve, reject) => {
+      const transaction = database.transaction(SESSIONS_STORE, "readwrite");
+      const store = transaction.objectStore(SESSIONS_STORE);
+      let session = null;
+      const request = store.get(sessionId);
+      request.onsuccess = () => {
+        session = request.result || {
+          sessionId,
+          lastChunkNumber: chunks.reduce((latest, chunk) => Math.max(latest, chunk.chunkNumber), 0),
+          lastElapsedSeconds: chunks.reduce((latest, chunk) => Math.max(latest, chunk.elapsedSeconds), 0),
+          startedAt: Date.now(),
+          finalizePending: true,
+          mimeType: chunks.find((chunk) => chunk.blob.type)?.blob.type || "video/webm",
+          endClassPending: true,
+          cancelClassPending: false,
+          classWasLive: true,
+        };
+        if (!request.result) store.put(session);
+      };
+      transaction.oncomplete = () => resolve(session);
+      transaction.onerror = () => reject(transaction.error || new Error("The orphaned recording could not be restored."));
+      transaction.onabort = () => reject(transaction.error || new Error("The orphaned recording could not be restored."));
+    });
+  } finally {
+    database.close();
+  }
+}
+
 async function clearSession(sessionId) {
   const database = await openDatabase();
   try {
@@ -162,12 +202,13 @@ async function requestJson(url, init = {}) {
   return result;
 }
 
-async function uploadSession(sessionId) {
+async function uploadSession(sessionId, force = false) {
   if (!(await claimSession(sessionId))) return;
   try {
     let session = await getSession(sessionId);
     if (!session) return;
     if (!session.finalizePending) return;
+    if (!force && (session.nextRetryAt || 0) > Date.now()) return;
     const chunks = await getChunks(sessionId);
     const endAction = session.cancelClassPending ? "cancel" : session.endClassPending ? "end" : null;
     if (endAction) {
@@ -182,9 +223,16 @@ async function uploadSession(sessionId) {
       session = await updateSession(sessionId, { endClassPending: false, cancelClassPending: false });
       await notifyClients(endAction === "cancel" ? "class-cancelled" : "class-ended", sessionId);
     }
-    if ((session.nextRetryAt || 0) > Date.now()) return;
     await notifyClients("recording-uploading", sessionId);
     if (chunks.length === 0) {
+      if (session.lastChunkNumber > 0) {
+        await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
+          method: "POST",
+        });
+        await clearSession(sessionId);
+        await notifyClients("recording-uploaded", sessionId);
+        return;
+      }
       await clearSession(sessionId);
       return;
     }
@@ -233,6 +281,14 @@ async function uploadSession(sessionId) {
           body: form,
         },
       );
+      if (response.status === 409) {
+        await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
+          method: "POST",
+        });
+        await clearSession(sessionId);
+        await notifyClients("recording-uploaded", sessionId);
+        return;
+      }
       const result = await response.json();
       if (!response.ok) throw new Error(result.error?.message || `Recording upload failed (${response.status}).`);
       uploadResult = result;
@@ -256,15 +312,19 @@ async function uploadSession(sessionId) {
     await notifyClients("recording-uploaded", sessionId);
   } catch (error) {
     const session = await getSession(sessionId).catch(() => null);
+    const message = error instanceof Error ? error.message : "The recording upload failed.";
+    let retryAt = 0;
     if (session) {
       const retryCount = (session.retryCount || 0) + 1;
       const delay = Math.min(30_000 * (2 ** Math.min(retryCount - 1, 7)), 60 * 60 * 1000);
+      retryAt = Date.now() + delay;
       await updateSession(sessionId, {
         retryCount,
-        nextRetryAt: Date.now() + delay,
+        nextRetryAt: retryAt,
         uploadLeaseUntil: 0,
       }).catch(() => undefined);
     }
+    await notifyClients("recording-upload-failed", sessionId, { message, retryAt });
     throw error;
   } finally {
     await updateSession(sessionId, { uploadLeaseUntil: 0 }).catch(() => undefined);
@@ -275,16 +335,51 @@ self.addEventListener("sync", (event) => {
   if (event.tag !== SYNC_TAG) return;
   event.waitUntil((async () => {
     const sessions = (await getSessions()).sort((left, right) => left.startedAt - right.startedAt);
-    let failed = false;
     for (const session of sessions) {
       if (!session.finalizePending) continue;
       try {
         await uploadSession(session.sessionId);
       } catch (error) {
-        failed = true;
         console.warn("[live-class-recording] background upload will retry", session.sessionId, error);
       }
     }
-    if (failed) throw new Error("One or more class recordings remain queued.");
+  })());
+});
+
+self.addEventListener("message", (event) => {
+  const message = event.data;
+  if (message?.type !== "retry-recording" ||
+      typeof message.sessionId !== "string" ||
+      message.sessionId.length > 80) return;
+  event.waitUntil((async () => {
+    let uploadStarted = false;
+    try {
+      let session = await getSession(message.sessionId);
+      if (!session) {
+        session = await restoreSessionFromChunks(message.sessionId, await getChunks(message.sessionId));
+      }
+      if (!session) {
+        try {
+          await requestJson(
+            `/api/collaboration/sessions/${encodeURIComponent(message.sessionId)}/recording-complete`,
+            { method: "POST" },
+          );
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : "Server finalization failed.";
+          throw new Error(`No local recording chunks are queued in this browser. Server finalization failed: ${detail}`);
+        }
+        await notifyClients("recording-uploaded", message.sessionId);
+        return;
+      }
+      await updateSession(message.sessionId, { finalizePending: true, nextRetryAt: 0 });
+      uploadStarted = true;
+      await uploadSession(message.sessionId, true);
+    } catch (error) {
+      if (!uploadStarted) {
+        const detail = error instanceof Error ? error.message : "The recording could not be retried.";
+        await notifyClients("recording-upload-failed", message.sessionId, { message: detail, retryAt: 0 });
+      }
+      console.error("[live-class-recording] manual retry failed", message.sessionId, error);
+    }
   })());
 });

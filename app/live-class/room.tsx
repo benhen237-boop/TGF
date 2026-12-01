@@ -5,13 +5,13 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import {
   claimRecordingQueueUpload,
   clearRecordingQueueSession,
-  cleanupOrphanedRecordingChunks,
   ensureRecordingQueueSession,
   getQueuedRecordingChunks,
   getRecordingQueueSession,
   getRecordingQueueSessions,
   markRecordingQueueFinalizing,
   queueRecordingChunk,
+  restoreOrphanedRecordingSessions,
   updateRecordingQueueSession,
 } from "./recording-queue";
 import LiveMediaRoom, { ParticipantAvatar } from "./media-room";
@@ -640,6 +640,18 @@ export default function LiveClassRoom() {
       }
       if (!session.finalizePending) return;
       if (chunks.length === 0) {
+        if (session.lastChunkNumber > 0) {
+          await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
+            method: "POST",
+          });
+          await clearRecordingQueueSession(sessionId);
+          if (sessionId === info?.sessionId) {
+            setRecordingState("ready");
+            setRecordingProgress(100);
+            setNotice("Recording uploaded and confirmed.");
+          }
+          return;
+        }
         await clearRecordingQueueSession(sessionId);
         if (sessionId === info?.sessionId) setRecordingState("idle");
         return;
@@ -704,6 +716,19 @@ export default function LiveClassRoom() {
             body: form,
           },
         );
+        if (response.status === 409) {
+          await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
+            method: "POST",
+          });
+          await clearRecordingQueueSession(sessionId);
+          if (sessionId === info?.sessionId) {
+            setRecordingState("ready");
+            setRecordedChunkCount(0);
+            setRecordingProgress(100);
+            setNotice("Recording uploaded and confirmed.");
+          }
+          return;
+        }
         const result = await response.json() as { public_id?: string; done?: boolean; error?: { message?: string } };
         if (!response.ok) throw new Error(result.error?.message || `Recording upload failed (${response.status}).`);
         uploadResult = result;
@@ -785,7 +810,12 @@ export default function LiveClassRoom() {
   useEffect(() => {
     if (!info || info.role !== "teacher") return;
     let active = true;
-    const onServiceWorkerMessage = (event: MessageEvent<{ type?: string; sessionId?: string; progress?: number }>) => {
+    const onServiceWorkerMessage = (event: MessageEvent<{
+      type?: string;
+      sessionId?: string;
+      progress?: number;
+      message?: string;
+    }>) => {
       if (event.data?.sessionId !== info.sessionId) return;
       if (event.data.type === "recording-uploading") setRecordingState("uploading");
       if (event.data.type === "recording-progress") {
@@ -802,6 +832,12 @@ export default function LiveClassRoom() {
         setRecordingState("ready");
         setRecordedChunkCount(0);
         setNotice("Recording uploaded and confirmed.");
+      }
+      if (event.data.type === "recording-upload-failed") {
+        setRecordingState("saved");
+        setNotice(
+          `${event.data.message || "The recording upload failed."} Local recording chunks have been kept. Use Retry upload when ready.`,
+        );
       }
       if (event.data.type === "class-ended" || event.data.type === "class-cancelled") {
         setInfo((current) => current ? {
@@ -837,13 +873,15 @@ export default function LiveClassRoom() {
       .then(() => requestBackgroundRecordingSync())
       .catch((error: unknown) => logLiveClass("recording service worker unavailable", { error: String(error) }));
     setIsOnline(navigator.onLine);
-    void cleanupOrphanedRecordingChunks()
-      .then((removedChunks) => {
-        if (removedChunks > 0) logLiveClass("orphaned recording chunks cleaned", { removedChunks });
+    void restoreOrphanedRecordingSessions()
+      .then((restoredSessions) => {
+        if (restoredSessions > 0) {
+          logLiveClass("orphaned recording sessions restored", { restoredSessions });
+        }
         return retryPendingRecordings(true);
       })
       .catch((error: unknown) => {
-        logLiveClass("orphaned recording cleanup failed", { error: String(error) });
+        logLiveClass("orphaned recording restore failed", { error: String(error) });
         void retryPendingRecordings(true);
       });
     return () => {

@@ -3396,7 +3396,7 @@ async function createBrowserRecordingSignature(
     return services.jsonResponse(200, { alreadyFinalized: true });
   }
   const liveRecording = row.class_status === "live" && !row.ended_at && row.recording_status === "recording";
-  const postClassUpload = Boolean(row.ended_at) && ["uploading", "failed"].includes(row.recording_status);
+  const postClassUpload = Boolean(row.ended_at) && ["uploading", "failed", "ready"].includes(row.recording_status);
   if ((!liveRecording && !postClassUpload) || row.recording_purge_started_at) {
     return services.jsonResponse(409, { error: "This class is not ready to accept a browser recording." });
   }
@@ -3417,7 +3417,7 @@ async function createBrowserRecordingSignature(
      SET cloudinary_public_id = $3, updated_at = NOW()
     WHERE id = $1 AND teacher_id = $2 AND (
       (class_status = 'live' AND ended_at IS NULL AND recording_status = 'recording') OR
-      (ended_at IS NOT NULL AND recording_status IN ('uploading', 'failed'))
+      (ended_at IS NOT NULL AND recording_status IN ('uploading', 'failed', 'ready'))
     )
        AND recording_purge_started_at IS NULL
      RETURNING id`,
@@ -3652,6 +3652,29 @@ async function servePeerAttachment(
   return new Response(upstream.body, { status: upstream.status, headers: responseHeaders });
 }
 
+async function cloudinaryPlaybackErrorMessage(response: Response): Promise<string> {
+  let message = "";
+  try {
+    const body: unknown = await response.json();
+    if (body && typeof body === "object" && "error" in body) {
+      const error = body.error;
+      if (error && typeof error === "object" && "message" in error &&
+          typeof error.message === "string") {
+        message = error.message;
+      }
+    }
+  } catch {
+    // The provider may return a non-JSON error body.
+  }
+  return message
+    .replace(/https?:\/\/[^\s"'<>]+/gi, "[provider URL]")
+    .replace(/\b(api_key|api_secret|signature|token|expires_at|authorization)=([^\s&]+)/gi, "$1=[redacted]")
+    .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(/[\r\n\t]+/g, " ")
+    .trim()
+    .slice(0, 240);
+}
+
 async function serveCloudinaryRecordingAsset(
   request: Request,
   publicId: string,
@@ -3686,9 +3709,27 @@ async function serveCloudinaryRecordingAsset(
     `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/video/download?${query}`,
     { headers, signal: AbortSignal.timeout(30000), redirect: "follow" },
   );
-  if (!upstream.ok || !upstream.body) {
-    services.safeLogFailure("Class recording playback", new Error(`Storage returned ${upstream.status}`));
-    return services.jsonResponse(503, { error: "This recording is temporarily unavailable." });
+  if (!upstream.ok) {
+    const providerMessage = await cloudinaryPlaybackErrorMessage(upstream);
+    services.safeLogFailure(
+      "Class recording playback",
+      new Error(`Cloudinary returned ${upstream.status}${providerMessage ? `: ${providerMessage}` : ""}`),
+    );
+    const missingAsset = upstream.status === 404;
+    return services.jsonResponse(missingAsset ? 404 : 502, {
+      error: missingAsset
+        ? `Recording file not found in storage${providerMessage ? `: ${providerMessage}` : "."}`
+        : `Cloudinary playback failed${providerMessage ? `: ${providerMessage}` : ` (HTTP ${upstream.status}).`}`,
+      code: missingAsset ? "RECORDING_ASSET_NOT_FOUND" : "CLOUDINARY_PLAYBACK_FAILED",
+      providerStatus: upstream.status,
+    });
+  }
+  if (!upstream.body) {
+    services.safeLogFailure("Class recording playback", new Error("Cloudinary returned no playback data."));
+    return services.jsonResponse(502, {
+      error: "Cloudinary returned no playable video data.",
+      code: "CLOUDINARY_EMPTY_PLAYBACK_RESPONSE",
+    });
   }
   const responseHeaders = new Headers({
     "Cache-Control": "private, no-store",
@@ -3713,6 +3754,8 @@ async function serveRecording(
   const access = await services.pool.query<{
     public_id: string;
     format: string;
+    recording_status: string;
+    recording_url: string;
     provider: string;
     storage_key: string;
     programme_id: string;
@@ -3720,13 +3763,14 @@ async function serveRecording(
   }>(
     `SELECT session.cloudinary_public_id AS public_id,
             session.recording_format AS format,
+            session.recording_status,
+            session.recording_url,
             session.recording_provider AS provider,
             session.recording_storage_key AS storage_key,
             session.programme_id, session.teacher_id
      FROM tgf_live_sessions session
-     WHERE session.id = $1 AND session.recording_status = 'ready'
+     WHERE session.id = $1
        AND session.recording_deleted_at IS NULL
-       AND session.recording_url <> ''
        AND (
          $3 = 'administrator' OR
          ($3 = 'teacher' AND session.teacher_id = $2) OR
@@ -3740,6 +3784,25 @@ async function serveRecording(
   );
   const recording = access.rows[0];
   if (!recording) return services.jsonResponse(404, { error: "This recording is unavailable for your account." });
+  if (["pending", "recording", "uploading"].includes(recording.recording_status)) {
+    return services.jsonResponse(202, {
+      error: "Recording is still processing or was never uploaded.",
+      recordingStatus: recording.recording_status,
+    }, { "Retry-After": "30" });
+  }
+  if (recording.recording_status === "failed") {
+    return services.jsonResponse(404, {
+      error: "Recording upload failed. The teacher can retry the upload.",
+      code: "RECORDING_UPLOAD_FAILED",
+    });
+  }
+  if (recording.recording_status !== "ready" || !recording.recording_url ||
+      !recording.public_id || !recording.format) {
+    return services.jsonResponse(404, {
+      error: "A completed recording file was not found for this class.",
+      code: "RECORDING_NOT_AVAILABLE",
+    });
+  }
   return serveCloudinaryRecordingAsset(request, recording.public_id, recording.format, services);
 }
 

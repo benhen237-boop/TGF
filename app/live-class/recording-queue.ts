@@ -228,31 +228,55 @@ export async function getRecordingQueueSessions(): Promise<RecordingQueueSession
   }
 }
 
-export async function cleanupOrphanedRecordingChunks(): Promise<number> {
+export async function restoreOrphanedRecordingSessions(): Promise<number> {
   const database = await openDatabase();
   try {
     return await new Promise((resolve, reject) => {
       const transaction = database.transaction([CHUNKS_STORE, SESSIONS_STORE], "readwrite");
       const chunkStore = transaction.objectStore(CHUNKS_STORE);
-      const sessionKeysRequest = transaction.objectStore(SESSIONS_STORE).getAllKeys();
-      let removedChunks = 0;
+      const sessionStore = transaction.objectStore(SESSIONS_STORE);
+      const sessionKeysRequest = sessionStore.getAllKeys();
+      const orphanedSessions = new Map<string, {
+        lastChunkNumber: number;
+        lastElapsedSeconds: number;
+        mimeType: string;
+      }>();
+      let restoredSessions = 0;
       sessionKeysRequest.onsuccess = () => {
         const sessionIds = new Set(sessionKeysRequest.result.map(String));
         const cursorRequest = chunkStore.openCursor();
         cursorRequest.onsuccess = () => {
           const cursor = cursorRequest.result;
-          if (!cursor) return;
+          if (!cursor) {
+            for (const [sessionId, summary] of orphanedSessions) {
+              sessionStore.add({
+                sessionId,
+                ...summary,
+                startedAt: Date.now(),
+                finalizePending: true,
+                endClassPending: true,
+                cancelClassPending: false,
+                classWasLive: true,
+              } satisfies RecordingQueueSession);
+              restoredSessions += 1;
+            }
+            return;
+          }
           const chunk = cursor.value as QueuedRecordingChunk;
           if (!sessionIds.has(chunk.sessionId)) {
-            cursor.delete();
-            removedChunks += 1;
+            const existing = orphanedSessions.get(chunk.sessionId);
+            orphanedSessions.set(chunk.sessionId, {
+              lastChunkNumber: Math.max(existing?.lastChunkNumber || 0, chunk.chunkNumber),
+              lastElapsedSeconds: Math.max(existing?.lastElapsedSeconds || 0, chunk.elapsedSeconds),
+              mimeType: existing?.mimeType || chunk.blob.type || "video/webm",
+            });
           }
           cursor.continue();
         };
       };
-      transaction.oncomplete = () => resolve(removedChunks);
-      transaction.onerror = () => reject(transaction.error || new Error("Orphaned recording chunks could not be cleaned up."));
-      transaction.onabort = () => reject(transaction.error || new Error("Orphaned recording chunks could not be cleaned up."));
+      transaction.oncomplete = () => resolve(restoredSessions);
+      transaction.onerror = () => reject(transaction.error || new Error("Orphaned recording sessions could not be restored."));
+      transaction.onabort = () => reject(transaction.error || new Error("Orphaned recording sessions could not be restored."));
     });
   } finally {
     database.close();

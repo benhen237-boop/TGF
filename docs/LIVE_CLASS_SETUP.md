@@ -66,8 +66,21 @@ retry immediately when the page receives the browser `online` event; other
 failures use exponential backoff. The tutor can also retry a queued upload from
 the class page. The recordings list marks ended uploads still stuck after 24
 hours as failed, without deleting their Cloudinary or local data. Orphaned
-IndexedDB chunks without a queue-session record are cleaned when the tutor next
-opens a class page.
+IndexedDB chunks without a queue-session record are restored into the upload
+queue when the tutor next opens a class page; the chunks are not deleted. The
+tutor can retry from the ended class page or the
+teacher's **My Live Classes** recording list in the same browser profile that
+holds the IndexedDB queue. Retry also asks the server to finalize an asset
+already in Cloudinary. Queued chunks are retained unless the server confirms
+the recording is ready; a Cloudinary upload conflict (HTTP 409) is only treated
+as success after that server-side verification.
+
+Playback requests return a processing/not-available message when no completed
+recording is attached, and report a sanitized Cloudinary error when the provider
+rejects playback. If Cloudinary reports that an action is disabled for the cloud
+environment, contact Cloudinary Support to have the upload or authenticated
+video delivery action re-enabled; changing the signed-upload preset is not
+required.
 
 Mobile student cameras request 1280-by-960 with no fixed aspect ratio; browsers
 may select a lower supported resolution, with 640-by-480 used for adaptive

@@ -1244,6 +1244,51 @@
     return grid;
   }
 
+  function createRecordingVideo(url, label) {
+    const video = element("video", "collaboration-recording-video");
+    const playbackMessage = element("p", "admin-message is-error");
+    let checkingPlayback = false;
+    video.src = url;
+    video.controls = true;
+    video.preload = "none";
+    video.setAttribute("aria-label", label);
+    playbackMessage.hidden = true;
+    playbackMessage.setAttribute("role", "status");
+    video.addEventListener("loadedmetadata", () => {
+      playbackMessage.hidden = true;
+    });
+    video.addEventListener("error", async () => {
+      if (checkingPlayback) return;
+      checkingPlayback = true;
+      playbackMessage.hidden = false;
+      playbackMessage.textContent = "Playback is unavailable. Checking the recording status…";
+      try {
+        const response = await fetch(url, {
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: { Range: "bytes=0-0" },
+        });
+        if (response.ok) {
+          await response.body?.cancel();
+          playbackMessage.textContent = "This video could not be decoded. Try a current browser.";
+          return;
+        }
+        const contentType = response.headers.get("content-type") || "";
+        let message = `Video playback is unavailable (HTTP ${response.status}).`;
+        if (contentType.includes("application/json")) {
+          const result = await response.json();
+          if (typeof result.error === "string") message = result.error;
+        }
+        playbackMessage.textContent = message;
+      } catch {
+        playbackMessage.textContent = "Video playback is temporarily unavailable. Try again later.";
+      } finally {
+        checkingPlayback = false;
+      }
+    });
+    return { video, playbackMessage };
+  }
+
   function renderRecording(item, canDismiss = false) {
     const card = element("article", "collaboration-recording-card");
     card.append(
@@ -1253,26 +1298,25 @@
     if (item.durationSeconds > 0) {
       card.append(element("p", "admin-location-subtitle", `Recording duration: ${formatRecordingDuration(item.durationSeconds)}`));
     }
-    if (item.recordingStatus === "ready") {
+    const hasPlayback = Boolean(item.recordingParts?.length || item.playbackUrl);
+    if (item.recordingStatus === "ready" && hasPlayback) {
       if (item.recordingParts?.length) {
         for (const part of item.recordingParts) {
           if (item.recordingParts.length > 1) {
             card.append(element("p", "admin-location-subtitle", part.title || `Part ${part.partNumber}`));
           }
-          const video = element("video", "collaboration-recording-video");
-          video.src = part.playbackUrl;
-          video.controls = true;
-          video.preload = "none";
-          video.setAttribute("aria-label", `${item.programmeTitle} class recording from ${item.classDate}, part ${part.partNumber}`);
-          card.append(video);
+          const player = createRecordingVideo(
+            part.playbackUrl,
+            `${item.programmeTitle} class recording from ${item.classDate}, part ${part.partNumber}`,
+          );
+          card.append(player.video, player.playbackMessage);
         }
       } else {
-        const video = element("video", "collaboration-recording-video");
-        video.src = item.playbackUrl;
-        video.controls = true;
-        video.preload = "none";
-        video.setAttribute("aria-label", `${item.programmeTitle} class recording from ${item.classDate}`);
-        card.append(video);
+        const player = createRecordingVideo(
+          item.playbackUrl,
+          `${item.programmeTitle} class recording from ${item.classDate}`,
+        );
+        card.append(player.video, player.playbackMessage);
       }
       if (canDismiss && state.account?.role === "administrator") {
         const deleteButton = element("button", "small-action small-action-danger", "Move video to trash");
@@ -1296,10 +1340,72 @@
         card.append(deleteButton);
       }
     } else {
-      card.append(element("span", `visibility-badge${item.recordingStatus === "failed" ? " is-hidden" : ""}`, item.recordingStatus));
+      const statusText = {
+        pending: "Processing",
+        recording: "Recording in progress",
+        uploading: "Upload pending",
+        failed: "Upload failed - Retry",
+        ready: state.account?.role === "teacher" ? "Recording unavailable - Retry" : "Recording unavailable",
+      }[item.recordingStatus] || item.recordingStatus;
+      card.append(element("span", `visibility-badge${item.recordingStatus === "failed" ? " is-hidden" : ""}`, statusText));
       if (item.recordingError) card.append(element("p", "admin-message is-error", item.recordingError));
+      if (item.recordingStatus === "ready" && !hasPlayback) {
+        card.append(element("p", "admin-location-subtitle", "The recording has no playable file yet."));
+      } else if (["uploading", "failed"].includes(item.recordingStatus)) {
+        card.append(element(
+          "p",
+          "admin-location-subtitle",
+          item.recordingStatus === "failed"
+            ? "Retry checks for saved chunks in this browser and for a completed recording in storage."
+            : "The upload is pending or still processing.",
+        ));
+      }
+      if (state.account?.role === "teacher" &&
+            (["uploading", "failed"].includes(item.recordingStatus) ||
+             (item.recordingStatus === "ready" && !hasPlayback))) {
+        const retryStatus = element("p", "admin-message");
+        retryStatus.dataset.recordingRetryStatus = item.sessionId;
+        retryStatus.setAttribute("role", "status");
+        retryStatus.hidden = true;
+        const retryButton = element("button", "small-action", "Retry upload");
+        retryButton.type = "button";
+        retryButton.addEventListener("click", async () => {
+          retryButton.disabled = true;
+          retryStatus.hidden = false;
+          retryStatus.textContent = "Checking for a saved recording in this browser and in storage…";
+          try {
+            if (!("serviceWorker" in navigator)) {
+              throw new Error("Background recording recovery is unavailable in this browser.");
+            }
+            const registration = await navigator.serviceWorker.register("/live-class-recording-sw.js", { scope: "/" });
+            await registration.update();
+            const worker = registration.installing || registration.waiting ||
+              registration.active || navigator.serviceWorker.controller;
+            if (!worker) throw new Error("The recording recovery worker is not ready. Refresh and retry.");
+            if (worker.state !== "activated") {
+              await new Promise((resolve, reject) => {
+                const onStateChange = () => {
+                  if (worker.state === "activated") {
+                    worker.removeEventListener("statechange", onStateChange);
+                    resolve();
+                  } else if (worker.state === "redundant") {
+                    worker.removeEventListener("statechange", onStateChange);
+                    reject(new Error("The recording recovery worker could not be updated. Refresh and retry."));
+                  }
+                };
+                worker.addEventListener("statechange", onStateChange);
+                onStateChange();
+              });
+            }
+            worker.postMessage({ type: "retry-recording", sessionId: item.sessionId });
+          } catch (error) {
+            retryStatus.textContent = error instanceof Error ? error.message : "The recording could not be retried.";
+            retryButton.disabled = false;
+          }
+        });
+        card.append(retryStatus, retryButton);
+      }
       if (item.recordingStatus === "failed") {
-        card.append(element("p", "admin-location-subtitle", "The tutor can retry the upload from the live-class page while that page remains open."));
         if (canDismiss) {
           const deleteButton = element("button", "small-action small-action-danger", "Delete failed entry");
           deleteButton.type = "button";
@@ -1565,6 +1671,37 @@
   }
 
   function initialize() {
+    navigator.serviceWorker?.addEventListener("message", (event) => {
+      const message = event.data;
+      if (typeof message?.sessionId !== "string" ||
+          !["recording-uploading", "recording-progress", "recording-processing",
+            "recording-uploaded", "recording-upload-failed"].includes(message.type)) return;
+      const statuses = Array.from(document.querySelectorAll("[data-recording-retry-status]"))
+        .filter((status) => status.dataset.recordingRetryStatus === message.sessionId);
+      for (const status of statuses) {
+        const card = status.closest(".collaboration-recording-card");
+        const retryButton = card?.querySelector("button.small-action:not(.small-action-danger)");
+        if (message.type === "recording-uploading") {
+          status.textContent = "Upload started.";
+          if (retryButton) retryButton.disabled = true;
+        } else if (message.type === "recording-progress") {
+          status.textContent = `Uploading ${Math.max(0, Math.min(100, Number(message.progress) || 0))}%.`;
+          if (retryButton) retryButton.disabled = true;
+        } else if (message.type === "recording-processing") {
+          status.textContent = "Upload complete. Verifying the stored recording…";
+          if (retryButton) retryButton.disabled = true;
+        } else if (message.type === "recording-upload-failed") {
+          const reason = typeof message.message === "string" ? message.message : "The recording upload failed.";
+          status.textContent = `Upload failed: ${reason} Saved chunks are retained in this browser.`;
+          if (retryButton) retryButton.disabled = false;
+        } else {
+          status.textContent = "Upload confirmed.";
+          if (retryButton) retryButton.disabled = true;
+          void loadRecordings();
+        }
+        status.hidden = false;
+      }
+    });
     document.querySelectorAll("[data-collab-refresh]").forEach((button) => {
       button.addEventListener("click", () => {
         const type = button.dataset.collabRefresh;
