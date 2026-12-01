@@ -880,6 +880,23 @@
   font-size: 0.9rem;
 }
 
+.room .recovery button {
+  min-height: 38px;
+  padding: 0 14px;
+  border: 1px solid var(--room-line);
+  border-radius: 9px;
+  background: var(--room-paper);
+  color: var(--room-ink);
+  cursor: pointer;
+  font: inherit;
+  font-weight: 650;
+}
+
+.room .recovery button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
 .room.errorRoom {
   min-height: calc(100vh - 180px);
   align-content: center;

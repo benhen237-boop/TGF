@@ -141,9 +141,9 @@ async function clearSession(sessionId) {
   }
 }
 
-async function notifyClients(type, sessionId) {
+async function notifyClients(type, sessionId, details = {}) {
   const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-  for (const client of windows) client.postMessage({ type, sessionId });
+  for (const client of windows) client.postMessage({ type, sessionId, ...details });
 }
 
 async function requestJson(url, init = {}) {
@@ -201,6 +201,7 @@ async function uploadSession(sessionId) {
       : null;
     await updateSession(sessionId, { uploadId, uploadedBytes, mimeType, uploadLeaseUntil: Date.now() + 900_000 });
     const chunkSize = 6 * 1024 * 1024;
+    await notifyClients("recording-progress", sessionId, { progress: Math.round((uploadedBytes / file.size) * 100) });
 
     while (uploadedBytes < file.size) {
       const start = uploadedBytes;
@@ -233,11 +234,13 @@ async function uploadSession(sessionId) {
         uploadConfirmed: result.done === true && result.public_id === signature.publicId,
         uploadLeaseUntil: Date.now() + 900_000,
       });
+      await notifyClients("recording-progress", sessionId, { progress: Math.round((uploadedBytes / file.size) * 100) });
     }
 
     if (!uploadResult?.done || uploadResult.public_id !== signature.publicId) {
       throw new Error("Recording storage did not confirm the completed upload.");
     }
+    await notifyClients("recording-processing", sessionId);
     await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
       method: "POST",
     });

@@ -228,6 +228,37 @@ export async function getRecordingQueueSessions(): Promise<RecordingQueueSession
   }
 }
 
+export async function cleanupOrphanedRecordingChunks(): Promise<number> {
+  const database = await openDatabase();
+  try {
+    return await new Promise((resolve, reject) => {
+      const transaction = database.transaction([CHUNKS_STORE, SESSIONS_STORE], "readwrite");
+      const chunkStore = transaction.objectStore(CHUNKS_STORE);
+      const sessionKeysRequest = transaction.objectStore(SESSIONS_STORE).getAllKeys();
+      let removedChunks = 0;
+      sessionKeysRequest.onsuccess = () => {
+        const sessionIds = new Set(sessionKeysRequest.result.map(String));
+        const cursorRequest = chunkStore.openCursor();
+        cursorRequest.onsuccess = () => {
+          const cursor = cursorRequest.result;
+          if (!cursor) return;
+          const chunk = cursor.value as QueuedRecordingChunk;
+          if (!sessionIds.has(chunk.sessionId)) {
+            cursor.delete();
+            removedChunks += 1;
+          }
+          cursor.continue();
+        };
+      };
+      transaction.oncomplete = () => resolve(removedChunks);
+      transaction.onerror = () => reject(transaction.error || new Error("Orphaned recording chunks could not be cleaned up."));
+      transaction.onabort = () => reject(transaction.error || new Error("Orphaned recording chunks could not be cleaned up."));
+    });
+  } finally {
+    database.close();
+  }
+}
+
 export async function updateRecordingQueueSession(
   sessionId: string,
   updates: Partial<Omit<RecordingQueueSession, "sessionId">>,

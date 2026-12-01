@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import {
   claimRecordingQueueUpload,
   clearRecordingQueueSession,
+  cleanupOrphanedRecordingChunks,
   ensureRecordingQueueSession,
   getQueuedRecordingChunks,
   getRecordingQueueSession,
@@ -258,9 +259,10 @@ export default function LiveClassRoom() {
   const [hasNewMessages, setHasNewMessages] = useState(false);
   const [isSendingChatMessage, setIsSendingChatMessage] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [recordingState, setRecordingState] = useState<"idle" | "recording" | "saved" | "uploading" | "ready" | "failed">("idle");
+  const [recordingState, setRecordingState] = useState<"idle" | "recording" | "saved" | "uploading" | "processing" | "ready" | "failed">("idle");
   const [recordingProgress, setRecordingProgress] = useState(0);
   const [recordedChunkCount, setRecordedChunkCount] = useState(0);
+  const [isOnline, setIsOnline] = useState(true);
   const [recordingStream, setRecordingStream] = useState<MediaStream | null>(null);
   const [recordingDuration, setRecordingDuration] = useState(0);
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -704,6 +706,11 @@ export default function LiveClassRoom() {
       if (!uploadResult?.done || uploadResult.public_id !== signature.publicId) {
         throw new Error("Recording storage did not confirm the completed upload.");
       }
+      if (sessionId === info?.sessionId) {
+        setRecordingState("processing");
+        setRecordingProgress(100);
+        setNotice("Upload complete. Processing and attaching the recording to this class…");
+      }
       await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
         method: "POST",
       });
@@ -764,9 +771,19 @@ export default function LiveClassRoom() {
   useEffect(() => {
     if (!info || info.role !== "teacher") return;
     let active = true;
-    const onServiceWorkerMessage = (event: MessageEvent<{ type?: string; sessionId?: string }>) => {
+    const onServiceWorkerMessage = (event: MessageEvent<{ type?: string; sessionId?: string; progress?: number }>) => {
       if (event.data?.sessionId !== info.sessionId) return;
       if (event.data.type === "recording-uploading") setRecordingState("uploading");
+      if (event.data.type === "recording-progress") {
+        setRecordingState("uploading");
+        if (typeof event.data.progress === "number") {
+          setRecordingProgress(Math.max(0, Math.min(100, event.data.progress)));
+        }
+      }
+      if (event.data.type === "recording-processing") {
+        setRecordingState("processing");
+        setRecordingProgress(100);
+      }
       if (event.data.type === "recording-uploaded") {
         setRecordingState("ready");
         setRecordedChunkCount(0);
@@ -793,18 +810,33 @@ export default function LiveClassRoom() {
         logLiveClass("pending recording scan failed", { error: String(error) });
       }
     };
-    const onOnline = () => void retryPendingRecordings(true);
+    const onOnline = () => {
+      setIsOnline(true);
+      void retryPendingRecordings(true);
+    };
+    const onOffline = () => setIsOnline(false);
     const retryTimer = window.setInterval(() => void retryPendingRecordings(), 30_000);
     window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
     navigator.serviceWorker?.addEventListener("message", onServiceWorkerMessage);
     void navigator.serviceWorker?.register("/live-class-recording-sw.js", { scope: "/" })
       .then(() => requestBackgroundRecordingSync())
       .catch((error: unknown) => logLiveClass("recording service worker unavailable", { error: String(error) }));
-    void retryPendingRecordings();
+    setIsOnline(navigator.onLine);
+    void cleanupOrphanedRecordingChunks()
+      .then((removedChunks) => {
+        if (removedChunks > 0) logLiveClass("orphaned recording chunks cleaned", { removedChunks });
+        return retryPendingRecordings(true);
+      })
+      .catch((error: unknown) => {
+        logLiveClass("orphaned recording cleanup failed", { error: String(error) });
+        void retryPendingRecordings(true);
+      });
     return () => {
       active = false;
       window.clearInterval(retryTimer);
       window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
       navigator.serviceWorker?.removeEventListener("message", onServiceWorkerMessage);
     };
   }, [info?.role]);
@@ -1092,13 +1124,15 @@ export default function LiveClassRoom() {
             {isTeacher && (recordingState !== "idle" || info.recordingStatus === "recording" || info.recordingStatus === "ready") && (
               <span className={`${styles.recordingIndicator} livekit-recording-indicator`} role="status">
                 {recordingState === "uploading"
-                  ? "Uploading"
+                  ? `Uploading ${recordingProgress}%`
+                  : recordingState === "processing"
+                    ? "Processing"
                   : recordingState === "ready"
-                    ? "Uploaded"
+                    ? "Done"
                     : info.recordingStatus === "ready"
-                      ? "Uploaded"
+                      ? "Done"
                     : recordingState === "saved"
-                      ? "Saved locally"
+                      ? isOnline ? "Saved locally" : "Waiting for connection"
                     : recordingState === "failed"
                       ? "Recording unavailable"
                       : "Recording"}
@@ -1107,12 +1141,19 @@ export default function LiveClassRoom() {
             )}
             {isTeacher && info.classStatus === "live" && recordingState !== "recording" && (
               <div className={`${styles.recordingControls} livekit-recording-controls`}>
-                {recordingState === "saved" && <p role="status">Saved locally. Upload retries automatically.</p>}
-                {recordingState === "ready" && <p role="status">Recording uploaded and confirmed.</p>}
+                {recordingState === "saved" && (
+                  <>
+                    <p role="status">{isOnline ? "Saved locally. Upload retries automatically." : "Waiting for connection… will resume automatically."}</p>
+                    <progress value={recordingProgress} max={100} aria-label="Recording upload progress" />
+                    <button type="button" onClick={() => void uploadRecordingRef.current?.(info.sessionId)} disabled={!isOnline}>Retry upload</button>
+                  </>
+                )}
+                {recordingState === "processing" && <p role="status">Processing and attaching recording…</p>}
+                {recordingState === "ready" && <p role="status">Done. Recording uploaded and confirmed.</p>}
                 {recordingState === "failed" && <p role="status">Recording could not start. Previously saved chunks remain queued.</p>}
                 {recordingState === "uploading" && (
                   <>
-                    <p role="status">Uploading recording… {recordingProgress}%</p>
+                    <p role="status">Uploading {recordingProgress}%</p>
                     <progress value={recordingProgress} max={100} aria-label="Recording upload progress" />
                   </>
                 )}
@@ -1321,15 +1362,30 @@ export default function LiveClassRoom() {
         </div>
       )}
       {isTeacher && (info.classStatus === "ended" || info.classStatus === "cancelled") &&
-        recordedChunkCount > 0 && recordingState !== "ready" && (
+        ["saved", "uploading", "processing", "ready"].includes(recordingState) && (
         <div className={`${styles.recovery} livekit-recording-recovery`}>
-          <p role="status">{recordingState === "uploading" ? "Uploading saved recording…" : `Saved locally (${recordedChunkCount} chunks). Upload retries automatically.`}</p>
-          {recordingState === "uploading"
-            ? <div className="livekit-recording-upload-progress">
-              <p>Uploading… {recordingProgress}%</p>
+          <p role="status">
+            {recordingState === "uploading"
+              ? `Uploading ${recordingProgress}%`
+              : recordingState === "processing"
+                ? "Processing and attaching recording…"
+                : recordingState === "ready"
+                  ? "Done. Recording uploaded and attached to this class."
+                  : isOnline
+                    ? `Saved locally (${recordedChunkCount} chunks). Upload retries automatically.`
+                    : "Waiting for connection… will resume automatically."}
+          </p>
+          {(recordingState === "saved" || recordingState === "uploading" || recordingState === "processing") && (
+            <div className="livekit-recording-upload-progress">
+              {recordingState === "processing" && <p>Processing recording…</p>}
               <progress value={recordingProgress} max={100} aria-label="Recording upload progress" />
             </div>
-            : null}
+          )}
+          {recordingState === "saved" && (
+            <button type="button" onClick={() => void uploadRecordingRef.current?.(info.sessionId)} disabled={!isOnline}>
+              Retry upload
+            </button>
+          )}
         </div>
       )}
       </section>

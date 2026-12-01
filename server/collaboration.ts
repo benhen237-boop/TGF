@@ -1439,6 +1439,20 @@ async function listRecordings(
   account: CollaborationAccount,
   services: CollaborationServices,
 ): Promise<Response> {
+  await services.pool.query(
+    `UPDATE tgf_live_sessions
+     SET recording_status = 'failed',
+         recording_error = CASE
+           WHEN recording_error = '' THEN 'The recording upload stalled. Retry it from the tutor live-class page.'
+           ELSE recording_error
+         END,
+         updated_at = NOW()
+     WHERE ended_at IS NOT NULL
+       AND recording_status = 'uploading'
+       AND updated_at < NOW() - INTERVAL '24 hours'
+       AND recording_deleted_at IS NULL
+       AND recording_purge_started_at IS NULL`,
+  );
   const userId = account.role === "administrator" ? null : account.id;
   const result = await services.pool.query<{
     id: string;

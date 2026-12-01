@@ -673,7 +673,7 @@ export default function LiveMediaRoom({
     const capture = navigator.mediaDevices.getUserMedia({
       video: {
         width: { ideal: isTeacher ? 1280 : 640, max: 1280 },
-        height: { ideal: isTeacher ? 720 : 360, max: 720 },
+        height: { ideal: isTeacher ? 720 : 480, max: isTeacher ? 720 : 1280 },
         frameRate: { ideal: isTeacher ? 30 : 20, max: 30 },
         facingMode: "user",
       },
@@ -708,12 +708,12 @@ export default function LiveMediaRoom({
     const constraints: MediaTrackConstraints = reduced
       ? {
         width: { ideal: 320, max: 640 },
-        height: { ideal: 180, max: 360 },
+        height: { ideal: 240, max: 1280 },
         frameRate: { ideal: 15, max: 20 },
       }
       : {
         width: { ideal: 640, max: 1280 },
-        height: { ideal: 360, max: 720 },
+        height: { ideal: 480, max: 1280 },
         frameRate: { ideal: 20, max: 30 },
       };
     const transition = track.applyConstraints(constraints)

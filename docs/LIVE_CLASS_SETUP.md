@@ -60,6 +60,20 @@ cover browsers without Background Sync; supported browsers can continue queued
 uploads through the service worker after the tab closes. Pending recordings
 resume on the next classroom load in the same browser profile.
 
+Uploads use ordered 6 MiB byte ranges for one Cloudinary asset, so they start
+after class end and are sent sequentially rather than in parallel. Reconnects
+retry immediately when the page receives the browser `online` event; other
+failures use exponential backoff. The tutor can also retry a queued upload from
+the class page. The recordings list marks ended uploads still stuck after 24
+hours as failed, without deleting their Cloudinary or local data. Orphaned
+IndexedDB chunks without a queue-session record are cleaned when the tutor next
+opens a class page.
+
+Student camera capture has no fixed aspect-ratio or zoom constraint. Its
+640-by-480 ideal is only a request; the browser can retain the phone camera's
+native portrait dimensions. Remote tiles contain portrait video rather than
+cropping it, while landscape tile fitting remains unchanged.
+
 Configure the recording-storage credentials in the server environment:
 
 ```text
