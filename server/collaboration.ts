@@ -1717,12 +1717,44 @@ async function joinScheduledSession(
   });
 }
 
-function isBrowserRecordingConfigured(): boolean {
-  return Boolean(
-    process.env.CLOUDINARY_CLOUD_NAME &&
-    process.env.CLOUDINARY_API_KEY &&
+const BROWSER_RECORDING_ENVIRONMENT_VARIABLES = [
+  "CLOUDINARY_CLOUD_NAME",
+  "CLOUDINARY_API_KEY",
+  "CLOUDINARY_API_SECRET",
+] as const;
+
+function getMissingBrowserRecordingConfiguration(): string[] {
+  return BROWSER_RECORDING_ENVIRONMENT_VARIABLES.filter((name) =>
+    !process.env[name]?.trim());
+}
+
+function getBrowserRecordingFailureDetails(error: unknown): { code: string; message: string } {
+  const record = error && typeof error === "object"
+    ? error as { code?: unknown; http_code?: unknown; message?: unknown }
+    : null;
+  const codeValue = record?.code ?? record?.http_code;
+  let message = error instanceof Error
+    ? error.message
+    : typeof record?.message === "string"
+      ? record.message
+      : String(error);
+  for (const secret of [
     process.env.CLOUDINARY_API_SECRET,
-  );
+    process.env.CLOUDINARY_API_KEY,
+    process.env.DATABASE_URL,
+  ]) {
+    if (secret) message = message.split(secret).join("[redacted]");
+  }
+  return {
+    code: codeValue === undefined || codeValue === null ? "unknown" : String(codeValue),
+    message: message.slice(0, 500) || "An unknown recording service error occurred.",
+  };
+}
+
+function logBrowserRecordingFailure(operation: string, error: unknown) {
+  const details = getBrowserRecordingFailureDetails(error);
+  console.error(`[browser-recording] ${operation} failed`, details);
+  return details;
 }
 
 async function listTeacherLiveGroups(
@@ -3305,11 +3337,13 @@ async function createBrowserRecordingSignature(
     class_status: string;
     ended_at: Date | null;
     recording_status: string;
+    recording_url: string | null;
+    cloudinary_public_id: string | null;
     recording_provider: string;
     recording_purge_started_at: Date | null;
   }>(
     `SELECT teacher_id, class_status, ended_at, recording_status, recording_provider,
-            recording_purge_started_at
+            recording_url, cloudinary_public_id, recording_purge_started_at
      FROM tgf_live_sessions WHERE id = $1`,
     [sessionId],
   );
@@ -3318,18 +3352,29 @@ async function createBrowserRecordingSignature(
   if (row.teacher_id !== account.id) {
     return services.jsonResponse(403, { error: "Only the assigned tutor can upload this recording." });
   }
+  const publicId = `tgfvp/recordings/${sessionId}`;
+  if (row.ended_at && row.recording_status === "ready" &&
+      row.recording_url && row.cloudinary_public_id === publicId &&
+      !row.recording_purge_started_at) {
+    return services.jsonResponse(200, { alreadyFinalized: true });
+  }
   const liveRecording = row.class_status === "live" && !row.ended_at && row.recording_status === "recording";
   const postClassUpload = Boolean(row.ended_at) && ["uploading", "failed"].includes(row.recording_status);
   if ((!liveRecording && !postClassUpload) || row.recording_purge_started_at) {
     return services.jsonResponse(409, { error: "This class is not ready to accept a browser recording." });
   }
-  if (!isBrowserRecordingConfigured()) {
-    return services.jsonResponse(503, { error: "Recording storage is not configured." });
+  const missingConfiguration = getMissingBrowserRecordingConfiguration();
+  if (missingConfiguration.length > 0) {
+    console.error("[browser-recording] signing unavailable: missing configuration", {
+      missing: missingConfiguration,
+    });
+    return services.jsonResponse(503, {
+      error: `Recording storage is not configured. Missing: ${missingConfiguration.join(", ")}.`,
+    });
   }
   const cloudName = process.env.CLOUDINARY_CLOUD_NAME || "";
   const apiKey = process.env.CLOUDINARY_API_KEY || "";
   const apiSecret = process.env.CLOUDINARY_API_SECRET || "";
-  const publicId = `tgfvp/recordings/${sessionId}`;
   const storedAsset = await services.pool.query(
     `UPDATE tgf_live_sessions
      SET cloudinary_public_id = $3, updated_at = NOW()
@@ -3376,13 +3421,16 @@ async function completeBrowserRecording(
     programme_title: string;
     teacher_name: string;
     recording_status: string;
+    recording_url: string | null;
+    cloudinary_public_id: string | null;
     ended_at: Date | null;
     recording_provider: string;
     recording_purge_started_at: Date | null;
   }>(
     `SELECT session.programme_id, session.teacher_id,
             programme.title AS programme_title, teacher.full_name AS teacher_name,
-            session.recording_status, session.ended_at, session.recording_provider,
+            session.recording_status, session.recording_url, session.cloudinary_public_id,
+            session.ended_at, session.recording_provider,
             session.recording_purge_started_at
      FROM tgf_live_sessions session
      JOIN tgf_programmes programme ON programme.id = session.programme_id
@@ -3395,18 +3443,29 @@ async function completeBrowserRecording(
   if (session.teacher_id !== account.id) {
     return services.jsonResponse(403, { error: "Only the assigned tutor can complete this recording." });
   }
+  const publicId = `tgfvp/recordings/${sessionId}`;
+  if (session.ended_at && session.recording_status === "ready" &&
+      session.recording_url && session.cloudinary_public_id === publicId &&
+      !session.recording_purge_started_at) {
+    return services.jsonResponse(200, { ready: true, alreadyFinalized: true });
+  }
   if (!session.ended_at || session.recording_purge_started_at ||
       !["uploading", "failed", "ready"].includes(session.recording_status)) {
     return services.jsonResponse(409, { error: "This class is not ready to complete a browser recording." });
   }
-  if (!isBrowserRecordingConfigured()) {
-    return services.jsonResponse(503, { error: "Recording storage is not configured." });
+  const missingConfiguration = getMissingBrowserRecordingConfiguration();
+  if (missingConfiguration.length > 0) {
+    console.error("[browser-recording] finalization unavailable: missing configuration", {
+      missing: missingConfiguration,
+    });
+    return services.jsonResponse(503, {
+      error: `Recording storage is not configured. Missing: ${missingConfiguration.join(", ")}.`,
+    });
   }
 
   const cloudName = process.env.CLOUDINARY_CLOUD_NAME || "";
   const apiKey = process.env.CLOUDINARY_API_KEY || "";
   const apiSecret = process.env.CLOUDINARY_API_SECRET || "";
-  const publicId = `tgfvp/recordings/${sessionId}`;
   cloudinary.config({ cloud_name: cloudName, api_key: apiKey, api_secret: apiSecret, secure: true });
   let uploaded: { secureUrl: string; format: "mp4" | "webm" } | null;
   try {
@@ -3416,8 +3475,11 @@ async function completeBrowserRecording(
     });
     uploaded = parsePrivateCloudinaryRecording(asset, publicId);
   } catch (error) {
-    services.safeLogFailure("Browser recording verification", error);
-    return services.jsonResponse(503, { error: "The uploaded recording could not be verified. Retry the upload." });
+    const details = logBrowserRecordingFailure("Cloudinary asset verification", error);
+    return services.jsonResponse(503, {
+      error: `Cloudinary asset verification failed: ${details.message}`,
+      code: details.code,
+    });
   }
   if (!uploaded) {
     return services.jsonResponse(422, { error: "The storage service did not return a valid class recording." });
@@ -3996,6 +4058,15 @@ export async function handleCollaborationRequest(
     const fallback = liveClassRequest
       ? "The classroom service is temporarily unavailable. Retry once; if the issue continues, ask an administrator to check database migrations and recording storage configuration."
       : "The collaboration service is temporarily unavailable. Retry once; if the issue continues, contact an administrator.";
+    if (segments[2] === "sessions" &&
+        (segments[4] === "recording-signature" || segments[4] === "recording-complete")) {
+      const details = logBrowserRecordingFailure(`${request.method} ${segments[4]}`, error);
+      const statusValue = error && typeof error === "object" && "status" in error
+        ? Number((error as { status: unknown }).status)
+        : NaN;
+      const status = statusValue >= 400 && statusValue <= 599 ? statusValue : 503;
+      return services.jsonResponse(status, { error: details.message, code: details.code });
+    }
     return errorResponse(
       services,
       `Collaboration API ${request.method} ${segments.slice(0, 4).join("/")}`,

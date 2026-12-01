@@ -194,6 +194,14 @@ async function uploadSession(sessionId) {
       `/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-signature`,
       { method: "POST" },
     );
+    if (signature.alreadyFinalized) {
+      await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
+        method: "POST",
+      });
+      await clearSession(sessionId);
+      await notifyClients("recording-uploaded", sessionId);
+      return;
+    }
     const uploadId = session.uploadId || crypto.randomUUID();
     let uploadedBytes = Math.min(session.uploadedBytes || 0, file.size);
     let uploadResult = session.uploadConfirmed && uploadedBytes === file.size

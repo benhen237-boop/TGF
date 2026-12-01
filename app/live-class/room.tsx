@@ -170,6 +170,7 @@ function formatChatTime(createdAt: string): string {
 
 interface RecordingUploadSignature {
   apiKey: string;
+  alreadyFinalized?: boolean;
   cloudName: string;
   overwrite: string;
   publicId: string;
@@ -650,6 +651,19 @@ export default function LiveClassRoom() {
         `/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-signature`,
         { method: "POST" },
       );
+      if (signature.alreadyFinalized) {
+        await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
+          method: "POST",
+        });
+        await clearRecordingQueueSession(sessionId);
+        if (sessionId === info?.sessionId) {
+          setRecordingState("ready");
+          setRecordedChunkCount(0);
+          setRecordingProgress(100);
+          setNotice("Recording uploaded and confirmed.");
+        }
+        return;
+      }
       const uploadId = session.uploadId || crypto.randomUUID();
       let uploadedBytes = Math.min(session.uploadedBytes || 0, file.size);
       let uploadResult: { public_id?: string; done?: boolean } | null =
@@ -738,7 +752,7 @@ export default function LiveClassRoom() {
       }
       if (sessionId === info?.sessionId) {
         setRecordingState("saved");
-        setNotice("Recording is saved locally. Upload will retry automatically when the connection is available.");
+        setNotice(`${reason} Upload will retry automatically when the connection is available.`);
       }
       logLiveClass("recording upload queued for retry", { sessionId, error: reason });
       void requestBackgroundRecordingSync();

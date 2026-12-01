@@ -80,16 +80,21 @@ frame within its recording cell rather than stretching or cropping it. Camera
 hardware may not expose zoom controls, and a camera's physical field of view
 still limits how wide a scene can appear.
 
-Configure the recording-storage credentials in the server environment:
+Configure these server environment variables in Vercel for recordings:
 
 ```text
+DATABASE_URL=<postgres-connection-string>
 CLOUDINARY_CLOUD_NAME=<account-name>
 CLOUDINARY_API_KEY=<api-key>
 CLOUDINARY_API_SECRET=<api-secret>
 ```
 
-Do not expose these values with `NEXT_PUBLIC_` prefixes. Recording requires a
-secure context, camera/microphone permission, and browser support for
+The recording chunks are sent directly from the browser to Cloudinary; the
+application does not use a separate storage bucket or receive the chunk bodies.
+`CLOUDINARY_UPLOAD_PRESET` is not used by this signed recording flow. The
+application also requires `ADMIN_PASSWORD` and `SESSION_SECRET` for
+authentication. Never expose server credentials with `NEXT_PUBLIC_` prefixes.
+Recording requires a secure context, camera/microphone permission, and browser support for
 `MediaRecorder`, canvas capture, and Web Audio. Offline recording data uses
 browser-managed IndexedDB quota, so long classes need sufficient local storage.
 Background Sync support varies by browser; the page retry remains the fallback.
