@@ -1622,6 +1622,29 @@
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
 
+.room .strip_bottom {
+  grid-template-rows: auto minmax(0, 1fr) minmax(270px, 42%) auto;
+}
+
+.room .stage:has(.strip_bottom) {
+  min-height: 600px;
+}
+
+.room .strip_bottom .participantList {
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.room .strip_bottom .participantCard {
+  min-width: 224px;
+  flex: 0 0 224px;
+  flex-shrink: 0;
+}
+
+.room .strip_bottom .participantVideo {
+  aspect-ratio: 4 / 3;
+}
+
 .room .participantCard {
   flex: 0 0 184px;
   overflow: hidden;
@@ -1747,6 +1770,19 @@
 @media (max-width: 680px) {
   .room .mediaClassroom {
     grid-template-rows: auto minmax(0, 1fr) minmax(92px, 24%) auto;
+  }
+
+  .room .strip_bottom {
+    grid-template-rows: auto minmax(0, 1fr) minmax(210px, 42%) auto;
+  }
+
+  .room .stage:has(.strip_bottom) {
+    min-height: max(430px, 68vh);
+  }
+
+  .room .strip_bottom .participantCard {
+    min-width: 152px;
+    flex-basis: 152px;
   }
 
   .room .viewControls {

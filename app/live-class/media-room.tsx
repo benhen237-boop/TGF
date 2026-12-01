@@ -548,6 +548,7 @@ function ParticipantTile({
   connectionStatus,
   isSelf,
   isSpeaker,
+  fixedAspectRatio,
   canManageMicrophone,
   onToggleMicrophone,
 }: {
@@ -557,15 +558,18 @@ function ParticipantTile({
   connectionStatus: "connecting" | "reconnecting" | "connected";
   isSelf: boolean;
   isSpeaker: boolean;
+  fixedAspectRatio?: number;
   canManageMicrophone: boolean;
   onToggleMicrophone: () => void;
 }) {
   const classes = [styles.participantCard, isSpeaker ? styles.activeSpeaker : ""].filter(Boolean).join(" ");
   const [aspectRatioState, setAspectRatioState] = useState<{ streamId: string; ratio: number } | null>(null);
   const streamId = stream?.id;
-  const aspectRatio = aspectRatioState && aspectRatioState.streamId === streamId
-    ? aspectRatioState.ratio
-    : undefined;
+  const aspectRatio = fixedAspectRatio || (
+    aspectRatioState && aspectRatioState.streamId === streamId
+      ? aspectRatioState.ratio
+      : undefined
+  );
   const onAspectRatioChange = useCallback((ratio: number) => {
     if (!streamId) return;
     setAspectRatioState((current) =>
@@ -2951,6 +2955,7 @@ export default function LiveMediaRoom({
                   connectionStatus={connectionStatusFor(participant.id)}
                   isSelf={participant.id === participantIdRef.current}
                   isSpeaker={activeSpeakerId ? activeSpeakerId === participant.id : participant.role === "teacher"}
+                  fixedAspectRatio={stripPosition === "bottom" ? 4 / 3 : undefined}
                   canManageMicrophone={isTeacher && classStatus === "live"}
                   onToggleMicrophone={() => void controlStudentMicrophone(participant.id, !participant.micAllowed)}
                 />
