@@ -27,6 +27,18 @@ interface PendingPeerCandidate {
   peerConnectionId?: string;
 }
 
+interface ZoomTrackCapabilities extends MediaTrackCapabilities {
+  zoom?: {
+    min: number;
+    max: number;
+    step?: number;
+  };
+}
+
+interface ZoomTrackConstraintSet extends MediaTrackConstraintSet {
+  zoom: number;
+}
+
 const VIEW_PREFERENCES_KEY = "tgf-live-class-view-preferences";
 
 interface Participant {
@@ -228,6 +240,32 @@ function describeTrack(track: MediaStreamTrack | null) {
   } : null;
 }
 
+function isMobileDevice(): boolean {
+  return /Android|iPhone|iPad|iPod|Mobile|Windows Phone/i.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+}
+
+function drawVideoContained(
+  context: CanvasRenderingContext2D,
+  video: HTMLVideoElement,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): void {
+  if (!video.videoWidth || !video.videoHeight) return;
+  const scale = Math.min(width / video.videoWidth, height / video.videoHeight);
+  const drawWidth = video.videoWidth * scale;
+  const drawHeight = video.videoHeight * scale;
+  context.drawImage(
+    video,
+    x + (width - drawWidth) / 2,
+    y + (height - drawHeight) / 2,
+    drawWidth,
+    drawHeight,
+  );
+}
+
 interface CandidatePairSummary {
   localType: string;
   remoteType: string;
@@ -362,12 +400,14 @@ function VideoView({
   className,
   muted = true,
   playPrompt = "Tap to join audio/video",
+  onAspectRatioChange,
 }: {
   stream: MediaStream;
   label: string;
   className: string;
   muted?: boolean;
   playPrompt?: string;
+  onAspectRatioChange?: (aspectRatio: number) => void;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [needsGesture, setNeedsGesture] = useState(false);
@@ -375,6 +415,11 @@ function VideoView({
     const video = videoRef.current;
     if (!video) return;
     video.srcObject = stream;
+    const reportAspectRatio = () => {
+      if (video.videoWidth && video.videoHeight) {
+        onAspectRatioChange?.(video.videoWidth / video.videoHeight);
+      }
+    };
     logMedia("video track attached", {
       label,
       streamId: stream.id,
@@ -393,6 +438,7 @@ function VideoView({
     };
     const onPlaying = () => {
       setNeedsGesture(false);
+      reportAspectRatio();
       logMedia("video playback started", {
         label,
         width: video.videoWidth,
@@ -407,16 +453,20 @@ function VideoView({
     tracks.forEach((track) => track.addEventListener("unmute", playVideo));
     video.addEventListener("loadedmetadata", playVideo);
     video.addEventListener("loadeddata", playVideo);
+    video.addEventListener("loadedmetadata", reportAspectRatio);
+    video.addEventListener("resize", reportAspectRatio);
     video.addEventListener("playing", onPlaying);
     playVideo();
     return () => {
       tracks.forEach((track) => track.removeEventListener("unmute", playVideo));
       video.removeEventListener("loadedmetadata", playVideo);
       video.removeEventListener("loadeddata", playVideo);
+      video.removeEventListener("loadedmetadata", reportAspectRatio);
+      video.removeEventListener("resize", reportAspectRatio);
       video.removeEventListener("playing", onPlaying);
       video.srcObject = null;
     };
-  }, [label, stream]);
+  }, [label, onAspectRatioChange, stream]);
   return (
     <>
       <video ref={videoRef} className={className} autoPlay muted={muted} playsInline aria-label={label} />
@@ -511,11 +561,30 @@ function ParticipantTile({
   onToggleMicrophone: () => void;
 }) {
   const classes = [styles.participantCard, isSpeaker ? styles.activeSpeaker : ""].filter(Boolean).join(" ");
+  const [aspectRatioState, setAspectRatioState] = useState<{ streamId: string; ratio: number } | null>(null);
+  const streamId = stream?.id;
+  const aspectRatio = aspectRatioState && aspectRatioState.streamId === streamId
+    ? aspectRatioState.ratio
+    : undefined;
+  const onAspectRatioChange = useCallback((ratio: number) => {
+    if (!streamId) return;
+    setAspectRatioState((current) =>
+      current?.streamId === streamId && Math.abs(current.ratio - ratio) < 0.01
+        ? current
+        : { streamId, ratio },
+    );
+  }, [streamId]);
   return (
     <article className={classes} key={participant.id}>
-      <div className={styles.participantVideo}>
+      <div className={styles.participantVideo} style={aspectRatio ? { aspectRatio } : undefined}>
         {stream
-          ? <VideoView stream={stream} label={`${participant.name}'s camera`} className={styles.participantVideoElement} muted />
+          ? <VideoView
+            stream={stream}
+            label={`${participant.name}'s camera`}
+            className={styles.participantVideoElement}
+            muted
+            onAspectRatioChange={onAspectRatioChange}
+          />
           : <ParticipantAvatar name={participant.name} photoUrl={participant.profilePhotoUrl} gender={participant.gender} />}
         {participant.cameraOn && !stream && (
           <span className={styles.cameraOffIndicator}>
@@ -670,10 +739,11 @@ export default function LiveMediaRoom({
       logMedia("getUserMedia video failure", { error: error.message });
       throw error;
     }
+    const mobileStudent = !isTeacher && isMobileDevice();
     const capture = navigator.mediaDevices.getUserMedia({
       video: {
-        width: { ideal: isTeacher ? 1280 : 640, max: 1280 },
-        height: { ideal: isTeacher ? 720 : 480, max: isTeacher ? 720 : 1280 },
+        width: { ideal: isTeacher ? 1280 : mobileStudent ? 1280 : 640, max: 1280 },
+        height: { ideal: isTeacher ? 720 : mobileStudent ? 960 : 480, max: isTeacher ? 720 : 1280 },
         frameRate: { ideal: isTeacher ? 30 : 20, max: 30 },
         facingMode: "user",
       },
@@ -682,7 +752,16 @@ export default function LiveMediaRoom({
     cameraCapturePromiseRef.current = capture;
     try {
       const stream = await capture;
-      if (!stream.getVideoTracks().length) throw new Error("The browser returned no camera track.");
+      const track = stream.getVideoTracks()[0];
+      if (!track) throw new Error("The browser returned no camera track.");
+      if (mobileStudent && typeof track.getCapabilities === "function" && typeof track.applyConstraints === "function") {
+        try {
+          const zoom = (track.getCapabilities() as ZoomTrackCapabilities).zoom;
+          if (zoom && typeof zoom.min === "number") {
+            await track.applyConstraints({ advanced: [{ zoom: zoom.min } as ZoomTrackConstraintSet] });
+          }
+        } catch {}
+      }
       cameraStreamRef.current = stream;
       cameraQualityRef.current = "normal";
       cameraOnRef.current = true;
@@ -707,13 +786,13 @@ export default function LiveMediaRoom({
     if (!track || track.readyState !== "live" || typeof track.applyConstraints !== "function") return;
     const constraints: MediaTrackConstraints = reduced
       ? {
-        width: { ideal: 320, max: 640 },
-        height: { ideal: 240, max: 1280 },
+        width: { ideal: isMobileDevice() ? 640 : 320, max: 640 },
+        height: { ideal: isMobileDevice() ? 480 : 240, max: 1280 },
         frameRate: { ideal: 15, max: 20 },
       }
       : {
-        width: { ideal: 640, max: 1280 },
-        height: { ideal: 480, max: 1280 },
+        width: { ideal: isMobileDevice() ? 1280 : 640, max: 1280 },
+        height: { ideal: isMobileDevice() ? 960 : 480, max: 1280 },
         frameRate: { ideal: 20, max: 30 },
       };
     const transition = track.applyConstraints(constraints)
@@ -936,7 +1015,7 @@ export default function LiveMediaRoom({
         const x = (index % columns) * tileWidth;
         const y = Math.floor(index / columns) * tileHeight;
         if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-          context.drawImage(video, x, y, tileWidth, tileHeight);
+          drawVideoContained(context, video, x, y, tileWidth, tileHeight);
         }
         context.fillStyle = "rgba(0, 0, 0, 0.62)";
         context.fillRect(x + 12, y + tileHeight - 42, Math.min(tileWidth - 24, 260), 30);

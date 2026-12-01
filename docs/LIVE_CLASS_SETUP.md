@@ -69,10 +69,16 @@ hours as failed, without deleting their Cloudinary or local data. Orphaned
 IndexedDB chunks without a queue-session record are cleaned when the tutor next
 opens a class page.
 
-Student camera capture has no fixed aspect-ratio or zoom constraint. Its
-640-by-480 ideal is only a request; the browser can retain the phone camera's
-native portrait dimensions. Remote tiles contain portrait video rather than
-cropping it, while landscape tile fitting remains unchanged.
+Mobile student cameras request 1280-by-960 with no fixed aspect ratio; browsers
+may select a lower supported resolution, with 640-by-480 used for adaptive
+reduced quality. If the camera exposes a zoom capability, capture requests its
+minimum zoom. Desktop student and teacher capture constraints are unchanged.
+Participant tiles follow the video track's actual aspect ratio and use
+`object-fit: contain`; orientation changes update the displayed ratio without
+changing camera constraints. The canvas recording also contains each camera
+frame within its recording cell rather than stretching or cropping it. Camera
+hardware may not expose zoom controls, and a camera's physical field of view
+still limits how wide a scene can appear.
 
 Configure the recording-storage credentials in the server environment:
 
