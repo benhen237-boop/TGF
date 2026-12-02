@@ -257,6 +257,8 @@
                 <button class="small-action" type="button" data-collab-refresh="recordings">Refresh</button>
               </div>
               <p class="admin-intro">Recordings of classes you have taught will appear here when processing is complete.</p>
+              <h3>Weekly course attendance</h3>
+              <div class="collaboration-attendance-summary" data-collab-weekly-attendance aria-live="polite"></div>
               <h3>Upcoming classes</h3>
               <div class="collaboration-schedule-list" data-collab-live-classes aria-live="polite"></div>
               <h3>Recordings</h3>
@@ -328,7 +330,7 @@
                 <textarea id="material-description" maxlength="1000" rows="2"></textarea>
                 <label for="material-file">Document, image or video</label>
                 <input id="material-file" type="file" accept=".pdf,.jpg,.jpeg,.png,.webp,.gif,.doc,.docx,.mp4,.mov,.webm" required>
-                <p class="admin-field-hint">PDF, JPG, PNG, WebP, GIF, DOC, DOCX, MP4, MOV or WebM · up to 10 MB. Files are stored securely in Cloudinary. Your assigned course is selected automatically; an administrator assigns approved resources to a module and weekly block.</p>
+                <p class="admin-field-hint">PDF, JPG, PNG, WebP, GIF, DOC, DOCX, MP4, MOV or WebM · up to 10 MB. Your assigned course is selected automatically; an administrator assigns approved resources to a module and weekly block.</p>
                 <p class="admin-message" id="teacher-material-message" role="status" aria-live="polite"></p>
                 <button class="button button-orange" type="submit">Submit for review <span aria-hidden="true">↗</span></button>
               </form>

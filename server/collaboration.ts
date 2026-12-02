@@ -13,7 +13,6 @@ import {
 } from "./recording-storage.js";
 import {
   authorizeLiveSessionJoin,
-  isJoinWindowOpen,
   transitionLiveSessionStatus,
 } from "./live-session-validation.js";
 import {
@@ -22,6 +21,8 @@ import {
   permanentlyDeleteFailedRecording,
   permanentlyDeleteRecordingFromTrash,
 } from "./recording-trash.js";
+import { validateRecordingTitle } from "./recording-title.js";
+import { listWeeklyLiveAttendance } from "./weekly-live-attendance.js";
 import {
   listLiveSessionAttendees,
   markLiveSessionParticipantJoined,
@@ -122,6 +123,7 @@ interface LiveClassChatMessageRow extends QueryResultRow {
   full_name: string;
   email: string;
   profile_photo_url: string;
+  teacher_profile_visible: boolean;
   gender: string;
   role: string;
 }
@@ -173,7 +175,11 @@ function liveClassChatMessageForViewer(
       senderId: row.sender_user_id,
       showAllEmails,
     }) ? row.email : "",
-    profilePhotoUrl: row.profile_photo_url,
+    profilePhotoUrl: row.role === "teacher"
+      ? (row.teacher_profile_visible
+          ? `/api/teacher-profiles/${encodeURIComponent(row.sender_user_id)}/photo`
+          : "")
+      : "",
     gender: row.gender,
     role: row.role === "teacher" || row.role === "administrator" ? row.role : "learner",
     body: row.body,
@@ -196,6 +202,7 @@ async function readLiveClassChatMessages(
               ''
             ) AS profile_photo_url,
             COALESCE(to_jsonb(sender)->>'gender', 'unspecified') AS gender,
+            COALESCE(sender.teacher_profile_visible, FALSE) AS teacher_profile_visible,
             sender.role
      FROM tgf_live_session_chat_messages message
      JOIN tgf_users sender ON sender.id = message.sender_user_id
@@ -1528,6 +1535,7 @@ async function listRecordings(
     recording_status: string;
     recording_error: string;
     started_at: Date | null;
+    recording_title: string;
     recording_url: string;
     recording_duration_seconds: number | string | null;
     parts_upload_status: string | null;
@@ -1548,6 +1556,7 @@ async function listRecordings(
   }>(
     `SELECT session.id, session.class_date, session.recording_status,
             session.recording_error, session.started_at, session.recording_url,
+            session.recording_title,
             COALESCE(recording.duration_seconds, 0) AS recording_duration_seconds,
             recording.upload_status AS parts_upload_status,
             recording.last_error AS parts_upload_error,
@@ -1602,6 +1611,7 @@ async function listRecordings(
         sessionId: row.id,
         classDate: String(row.class_date).slice(0, 10),
         recordingStatus: partsReady ? "ready" : row.recording_status,
+        title: row.recording_title || `${row.programme_title} · ${String(row.class_date).slice(0, 10)}`,
         recordingError: /\bcloud(?:inary)?\b/i.test(recordingError)
           ? "The recording could not be saved. Retry the upload."
           : recordingError,
@@ -1637,6 +1647,39 @@ async function listRecordings(
           : {}),
       };
     }),
+  });
+}
+
+async function renameRecording(
+  request: Request,
+  sessionId: string,
+  account: CollaborationAccount,
+  services: CollaborationServices,
+): Promise<Response> {
+  if (account.role !== "administrator" && account.role !== "teacher") {
+    return services.jsonResponse(403, { error: "Teacher or administrator access is required." });
+  }
+  const body = await readJson(request);
+  const validation = validateRecordingTitle(body.title);
+  if (validation.error || !validation.title) {
+    return services.jsonResponse(400, { error: validation.error || "Enter a valid recording title." });
+  }
+  const result = await services.pool.query(
+    `UPDATE tgf_live_sessions
+     SET recording_title = $2, updated_at = NOW()
+     WHERE id = $1 AND recording_status = 'ready'
+       AND recording_deleted_at IS NULL
+       AND ($3 = 'administrator' OR ($3 = 'teacher' AND teacher_id = $4))
+     RETURNING id`,
+    [sessionId, validation.title, account.role, account.id],
+  );
+  if (!result.rowCount) {
+    return services.jsonResponse(404, { error: "This recording is unavailable for your account." });
+  }
+  await publishRecordingListsChanged(services.pool, sessionId);
+  return services.jsonResponse(200, {
+    renamed: true,
+    title: validation.title,
   });
 }
 
@@ -1864,6 +1907,36 @@ async function removeRecordingFromList(
   return dismissFailedRecording(sessionId, account, services);
 }
 
+async function resolveScheduledClassDate(
+  slotId: string,
+  dateLabel: string,
+  services: CollaborationServices,
+): Promise<string | null> {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dateLabel)) return dateLabel;
+  if (!/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{2}$/.test(dateLabel)) {
+    return null;
+  }
+  const result = await services.pool.query<{ class_date: string | Date }>(
+    `SELECT calendar.class_date::date AS class_date
+     FROM tgf_course_timetable_slots slot
+     JOIN tgf_course_timetables timetable ON timetable.id = slot.timetable_id
+     CROSS JOIN LATERAL generate_series(
+       (NOW() AT TIME ZONE timetable.timezone)::date,
+       (NOW() AT TIME ZONE timetable.timezone)::date + 370,
+       INTERVAL '1 day'
+     ) AS calendar(class_date)
+     WHERE slot.id = $1
+       AND slot.weekday = EXTRACT(ISODOW FROM calendar.class_date)::smallint
+       AND to_char(calendar.class_date, 'Dy Mon DD') = $2
+     ORDER BY calendar.class_date
+     LIMIT 1`,
+    [slotId, dateLabel],
+  );
+  const classDate = result.rows[0]?.class_date;
+  if (!classDate) return null;
+  return classDate instanceof Date ? classDate.toISOString().slice(0, 10) : String(classDate).slice(0, 10);
+}
+
 async function joinScheduledSession(
   request: Request,
   slotId: string,
@@ -1871,8 +1944,9 @@ async function joinScheduledSession(
   services: CollaborationServices,
 ): Promise<Response> {
   const body = await readJson(request);
-  const classDate = typeof body.classDate === "string" ? body.classDate : "";
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(classDate)) {
+  const requestedDate = typeof body.classDate === "string" ? body.classDate.trim() : "";
+  const classDate = await resolveScheduledClassDate(slotId, requestedDate, services);
+  if (!classDate) {
     return services.jsonResponse(400, { error: "Choose a valid class date." });
   }
   const schedule = await services.pool.query<{
@@ -1932,12 +2006,11 @@ async function joinScheduledSession(
   if (authorization.role === "administrator") {
     return services.jsonResponse(403, { error: "Only the assigned tutor and enrolled students can join this class." });
   }
-  if (!isJoinWindowOpen(
-    slot.server_now.getTime(),
-    slot.starts_at.getTime(),
-    slot.ends_at.getTime(),
-  )) {
-    return services.jsonResponse(403, { error: "This class can be joined 15 minutes before it starts and until it ends." });
+  if (slot.server_now.getTime() < slot.starts_at.getTime() - 15 * 60 * 1000) {
+    return services.jsonResponse(403, { error: "This class opens 15 minutes before it starts." });
+  }
+  if (slot.server_now.getTime() > slot.ends_at.getTime()) {
+    return services.jsonResponse(403, { error: "This class has ended." });
   }
 
   const roomName = `tgf-live-${randomUUID()}`;
@@ -1958,6 +2031,9 @@ async function joinScheduledSession(
     [slotId, classDate, roomName, slot.programme_id, slot.teacher_id],
   );
   let session = sessionResult.rows[0];
+  if (session.class_status === "cancelled") {
+    return services.jsonResponse(409, { error: "This class was cancelled." });
+  }
   return services.jsonResponse(200, {
     transport: "browser-recording",
     role: authorization.role,
@@ -2895,6 +2971,14 @@ async function startLiveSession(
   if (!started.rowCount || !started.rows[0]) {
     return services.jsonResponse(409, { error: "This class could not be started. Refresh and try again." });
   }
+  await services.pool.query(
+    `UPDATE tgf_live_session_attendance attendance
+     SET current_joined_at = session.started_at
+     FROM tgf_live_sessions session
+     WHERE attendance.session_id = session.id AND session.id = $1
+       AND attendance.current_joined_at IS NOT NULL`,
+    [sessionId],
+  );
 
   const enrolledStudents = await services.pool.query<{ user_id: string }>(
     `SELECT enrollment.user_id
@@ -3430,6 +3514,7 @@ async function handlePeerMediaRequest(
                   NULLIF(to_jsonb(media_user)->>'teacher_profile_photo_url', ''),
                   ''
                 ) AS "profilePhotoUrl",
+                COALESCE(media_user.teacher_profile_visible, FALSE) AS "teacherProfileVisible",
                 COALESCE(to_jsonb(media_user)->>'gender', 'unspecified') AS gender
          FROM tgf_live_class_media_participants participant
          JOIN tgf_users media_user ON media_user.id = participant.user_id
@@ -3459,7 +3544,13 @@ async function handlePeerMediaRequest(
       id: Number(signal.id),
     }));
     return services.jsonResponse(200, {
-      participants: participantResult.rows,
+      participants: participantResult.rows.map((participant) => ({
+        ...participant,
+        profilePhotoUrl: participant.role === "teacher" && participant.teacherProfileVisible
+          ? `/api/teacher-profiles/${encodeURIComponent(participant.userId)}/photo`
+          : "",
+        teacherProfileVisible: undefined,
+      })),
       signals,
       cursor: signals.length ? signals[signals.length - 1].id : after,
       iceServers: liveClassIceConfiguration.iceServers,
@@ -4119,11 +4210,28 @@ async function createBrowserRecordingSignature(
   }
   let uploadTicket;
   try {
-    uploadTicket = recordingStorage.createUploadTicket(publicId);
+    const storageTicket = recordingStorage.createUploadTicket(publicId);
+    uploadTicket = {
+      alreadyUploadedStatus: storageTicket.alreadyUploadedStatus,
+      chunkSizeBytes: storageTicket.chunkSizeBytes,
+      fields: {},
+      fileFieldName: "file",
+      headers: {
+        "Content-Range": "bytes {start}-{end}/{total}",
+        "X-Unique-Upload-Id": "{uploadId}",
+      },
+      method: "POST",
+      publicId: sessionId,
+      response: {
+        doneField: "done",
+        assetIdField: "sessionId",
+      },
+      url: `/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-range`,
+    };
   } catch (error) {
     const details = logBrowserRecordingFailure("Recording upload authorization", error);
     return services.jsonResponse(503, {
-      error: details.message,
+      error: "The recording upload could not be started.",
       code: details.code,
     });
   }
@@ -4142,6 +4250,71 @@ async function createBrowserRecordingSignature(
     return services.jsonResponse(409, { error: "This class is not ready to accept a browser recording." });
   }
   return services.jsonResponse(200, { upload: uploadTicket });
+}
+
+async function uploadBrowserRecordingRange(
+  request: Request,
+  sessionId: string,
+  account: CollaborationAccount,
+  services: CollaborationServices,
+): Promise<Response> {
+  if (account.role !== "teacher") {
+    return services.jsonResponse(403, { error: "Teacher access is required." });
+  }
+  const session = await services.pool.query<{
+    teacher_id: string;
+    class_status: string;
+    ended_at: Date | null;
+    recording_status: string;
+    recording_purge_started_at: Date | null;
+  }>(
+    `SELECT teacher_id, class_status, ended_at, recording_status, recording_purge_started_at
+     FROM tgf_live_sessions WHERE id = $1`,
+    [sessionId],
+  );
+  const row = session.rows[0];
+  if (!row || row.teacher_id !== account.id || row.recording_purge_started_at ||
+      !((row.class_status === "live" && !row.ended_at && row.recording_status === "recording") ||
+        (row.ended_at && ["uploading", "failed", "ready"].includes(row.recording_status)))) {
+    return services.jsonResponse(404, { error: "This recording is unavailable." });
+  }
+  const contentRange = request.headers.get("content-range") || "";
+  const range = /^bytes (\d+)-(\d+)\/(-1|\d+)$/.exec(contentRange);
+  const uploadId = request.headers.get("x-unique-upload-id") || "";
+  if (!range || !/^[0-9a-f-]{36}$/i.test(uploadId)) {
+    return services.jsonResponse(400, { error: "The recording upload range is invalid." });
+  }
+  const start = Number(range[1]);
+  const end = Number(range[2]);
+  const total = Number(range[3]);
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    return services.jsonResponse(400, { error: "The recording upload data is invalid." });
+  }
+  const file = form.get("file");
+  if (!(file instanceof File) || file.size !== end - start + 1 ||
+      file.size <= 0 || file.size > 6 * 1024 * 1024) {
+    return services.jsonResponse(400, { error: "The recording upload range is invalid." });
+  }
+  try {
+    const result = await recordingStorage.uploadRange(
+      `tgfvp/recordings/${sessionId}`,
+      uploadId,
+      start,
+      end,
+      total,
+      file,
+    );
+    if (result.status === 409 && !result.done) {
+      return services.jsonResponse(502, { error: "The recording upload could not be confirmed." });
+    }
+    return services.jsonResponse(200, { done: result.done, sessionId });
+  } catch (error) {
+    logBrowserRecordingFailure("Recording upload range", error);
+    return services.jsonResponse(503, { error: "The recording upload failed. Saved data will be retried." });
+  }
 }
 
 async function completeBrowserRecording(
@@ -4460,24 +4633,15 @@ async function serveRecordingAsset(
     return await recordingStorage.getPlaybackResponse(request, publicId, format);
   } catch (error) {
     const details = getBrowserRecordingFailureDetails(error);
-    console.error(`[browser-recording] Cloudinary playback failed ${JSON.stringify({
-      name: details.name,
-      http_code: details.http_code,
-      message: details.message,
-    })}`);
+    console.error("[browser-recording] Video stream failed", {
+      code: details.code,
+      status: details.http_code,
+    });
     const missingAsset = details.http_code === 404;
     const status = missingAsset ? 404 : details.http_code === 503 ? 503 : 502;
     return services.jsonResponse(status, {
-      error: missingAsset
-        ? `Recording file not found in storage: ${details.message}`
-        : `${details.provider} playback failed: ${details.message}`,
-      code: missingAsset ? "RECORDING_ASSET_NOT_FOUND" : "CLOUDINARY_PLAYBACK_FAILED",
-      providerStatus: details.http_code,
-      providerError: {
-        name: details.name,
-        http_code: details.http_code,
-        message: details.message,
-      },
+      error: "Video unavailable.",
+      code: "VIDEO_UNAVAILABLE",
     });
   }
 }
@@ -4522,24 +4686,23 @@ async function serveRecording(
     [sessionId, userId, account.role],
   );
   const recording = access.rows[0];
-  if (!recording) return services.jsonResponse(404, { error: "This recording is unavailable for your account." });
+  if (!recording) return services.jsonResponse(404, { error: "Video unavailable." });
   if (["pending", "recording", "uploading"].includes(recording.recording_status)) {
     return services.jsonResponse(202, {
-      error: "Recording is still processing or was never uploaded.",
-      recordingStatus: recording.recording_status,
+      error: "Video unavailable.",
     }, { "Retry-After": "30" });
   }
   if (recording.recording_status === "failed") {
     return services.jsonResponse(404, {
-      error: "Recording upload failed. The teacher can retry the upload.",
-      code: "RECORDING_UPLOAD_FAILED",
+      error: "Video unavailable.",
+      code: "VIDEO_UNAVAILABLE",
     });
   }
   if (recording.recording_status !== "ready" || !recording.recording_url ||
       !recording.public_id || !recording.format) {
     return services.jsonResponse(404, {
-      error: "A completed recording file was not found for this class.",
-      code: "RECORDING_NOT_AVAILABLE",
+      error: "Video unavailable.",
+      code: "VIDEO_UNAVAILABLE",
     });
   }
   return serveRecordingAsset(request, recording.public_id, recording.format, services);
@@ -4580,7 +4743,7 @@ async function serveRecordingPart(
   );
   const recordingPart = access.rows[0];
   if (!recordingPart) {
-    return services.jsonResponse(404, { error: "This recording part is unavailable for your account." });
+    return services.jsonResponse(404, { error: "Video unavailable." });
   }
   return serveRecordingAsset(request, recordingPart.public_id, "webm", services);
 }
@@ -4770,8 +4933,19 @@ export async function handleCollaborationRequest(
     if (pathname === "/api/collaboration/schedule" && request.method === "GET") {
       return await listScheduleOccurrences(account, services);
     }
+    if (pathname === "/api/collaboration/attendance" && request.method === "GET") {
+      return services.jsonResponse(200, {
+        weeks: await listWeeklyLiveAttendance(services.pool, account),
+      }, { "Cache-Control": "no-store" });
+    }
     if (pathname === "/api/collaboration/recordings" && request.method === "GET") {
       return await listRecordings(account, services);
+    }
+    if (segments.length === 5 &&
+        segments.slice(0, 3).join("/") === "api/collaboration/recordings" &&
+        segments[4] === "title" && request.method === "PATCH") {
+      if (!isUuid(segments[3])) return services.jsonResponse(404, { error: "This recording was not found." });
+      return await renameRecording(request, segments[3], account, services);
     }
     if (segments.length === 4 &&
         segments.slice(0, 3).join("/") === "api/collaboration/recordings" &&
@@ -4865,6 +5039,12 @@ export async function handleCollaborationRequest(
     }
     if (segments.length === 5 &&
         segments.slice(0, 3).join("/") === "api/collaboration/sessions" &&
+        segments[4] === "recording-range" && request.method === "POST") {
+      if (!isUuid(segments[3])) return services.jsonResponse(404, { error: "This live class was not found." });
+      return await uploadBrowserRecordingRange(request, segments[3], account, services);
+    }
+    if (segments.length === 5 &&
+        segments.slice(0, 3).join("/") === "api/collaboration/sessions" &&
         segments[4] === "recording-complete" && request.method === "POST") {
       if (!isUuid(segments[3])) return services.jsonResponse(404, { error: "This live class was not found." });
         return await completeBrowserRecording(request, segments[3], account, services);
@@ -4917,7 +5097,7 @@ export async function handleCollaborationRequest(
       : "The collaboration service is temporarily unavailable. Retry once; if the issue continues, contact an administrator.";
     const isRecordingRoute = segments[2] === "recordings" ||
       (segments[2] === "sessions" &&
-        ["recording-signature", "recording-complete", "recording-failed", "recording-parts", "video"]
+        ["recording-signature", "recording-range", "recording-complete", "recording-failed", "recording-parts", "video"]
           .includes(segments[4] || ""));
     const databaseErrorCode = error && typeof error === "object" && "code" in error
       ? String((error as { code: unknown }).code)
@@ -4939,13 +5119,18 @@ export async function handleCollaborationRequest(
       });
     }
     if (segments[2] === "sessions" &&
-        (segments[4] === "recording-signature" || segments[4] === "recording-complete")) {
+        ["recording-signature", "recording-range", "recording-complete"].includes(segments[4] || "")) {
       const details = logBrowserRecordingFailure(`${request.method} ${segments[4]}`, error);
       const statusValue = error && typeof error === "object" && "status" in error
         ? Number((error as { status: unknown }).status)
         : NaN;
       const status = statusValue >= 400 && statusValue <= 599 ? statusValue : 503;
-      return services.jsonResponse(status, { error: details.message, code: details.code });
+      return services.jsonResponse(status, {
+        error: segments[4] === "recording-range"
+          ? "The recording upload failed. Saved data will be retried."
+          : "The recording could not be processed.",
+        code: details.code,
+      });
     }
     return errorResponse(
       services,

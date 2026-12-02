@@ -1163,13 +1163,17 @@
     );
     const attendance = document.querySelector("[data-collab-attendance]");
     const summary = document.querySelector("[data-collab-attendance-summary]");
-    if (!timetable && !attendance && !liveClassLists.length) return;
+    const weeklyAttendanceLists = document.querySelectorAll("[data-collab-weekly-attendance]");
+    if (!timetable && !attendance && !liveClassLists.length && !weeklyAttendanceLists.length) return;
     try {
-      const [result, weeklyResult] = await Promise.all([
+      const [result, timetableResult, weeklyAttendanceResult] = await Promise.all([
         request("/api/collaboration/schedule"),
         timetable
           ? request("/api/collaboration/timetable")
           : Promise.resolve({ timetables: [] }),
+        summary || weeklyAttendanceLists.length
+          ? request("/api/collaboration/attendance")
+          : Promise.resolve({ weeks: [] }),
       ]);
       syncServerClock(result.serverNow);
       const upcoming = result.occurrences.filter((item) => item.attendanceStatus === "upcoming");
@@ -1192,25 +1196,40 @@
       }
       updateLiveClassCountdowns();
       if (timetable) {
-        timetable.replaceChildren(renderStudentWeek(weeklyResult.timetables));
+        timetable.replaceChildren(renderStudentWeek(timetableResult.timetables));
       }
       if (attendance && summary) {
-        const past = result.occurrences.filter((item) => item.attendanceStatus !== "upcoming");
-        const present = past.filter((item) => item.attendanceStatus === "present").length;
-        const percentage = past.length ? Math.round((present / past.length) * 100) : 0;
-        summary.replaceChildren(
-          element("strong", "", `${percentage}%`),
-          element("span", "", `${present} of ${past.length} past classes attended`),
-        );
+        renderWeeklyAttendance(summary, weeklyAttendanceResult.weeks, false);
         attendance.replaceChildren();
         const filtered = result.occurrences.filter(occurrenceMatchesPeriod);
         if (!filtered.length) setEmpty(attendance, "No classes fall within this period.");
         else attendance.append(...filtered.map((item) => renderOccurrence(item, false)));
       }
+      weeklyAttendanceLists.forEach((list) =>
+        renderWeeklyAttendance(list, weeklyAttendanceResult.weeks, true));
     } catch (error) {
       if (timetable) setEmpty(timetable, error.message);
       liveClassLists.forEach((list) => setEmpty(list, error.message));
       if (attendance) setEmpty(attendance, error.message);
+      weeklyAttendanceLists.forEach((list) => setEmpty(list, error.message));
+    }
+  }
+
+  function renderWeeklyAttendance(list, weeks, includeStudent) {
+    list.replaceChildren();
+    if (!weeks.length) {
+      setEmpty(list, "Attendance will appear after a class has started.");
+      return;
+    }
+    for (const week of weeks) {
+      const entry = element("article", "collaboration-weekday-entry");
+      entry.append(
+        element("strong", "", `${week.programmeTitle} · Week of ${formatDate(week.weekStart)}`),
+        element("span", "", `${Math.round(week.attendancePercent)}%`),
+        element("p", "admin-location-subtitle",
+          `${week.classesAttended} of ${week.classesHeld} classes attended${includeStudent ? ` · ${week.studentName}` : ""}`),
+      );
+      list.append(entry);
     }
   }
 
@@ -1288,8 +1307,8 @@
         let message = `Video playback is unavailable (HTTP ${response.status}).`;
         if (contentType.includes("application/json")) {
           const result = await response.json();
-          if (result.code === "CLOUDINARY_PLAYBACK_FAILED") {
-            message = "Video temporarily unavailable. Our team is fixing a storage issue";
+          if (result.code === "VIDEO_UNAVAILABLE") {
+            message = "Video unavailable. Try again later.";
           } else if (typeof result.error === "string") {
             message = result.error;
           }
@@ -1332,7 +1351,7 @@
   function renderRecording(item, canDismiss = false) {
     const card = element("article", "collaboration-recording-card");
     card.append(
-      element("h3", "", `${item.programmeTitle} · ${item.classDate}`),
+      element("h3", "", item.title || `${item.programmeTitle} · ${item.classDate}`),
       element("p", "admin-location-subtitle", `Tutor: ${item.teacherName}`),
     );
     if (item.durationSeconds > 0) {
@@ -1370,7 +1389,7 @@
       card.append(element(
         "p",
         "admin-location-subtitle",
-        "This recording points to a different Cloudinary account. It has not been deleted; recovery requires access to that account or a local browser upload queue.",
+        "This recording is unavailable because its original storage is no longer accessible.",
       ));
     }
     if (item.recordingStatus === "ready" && hasPlayback) {
@@ -1471,12 +1490,34 @@
         addAdminTrashButton(card, item, "Move unavailable entry to Trash");
       }
     }
+    if ((state.account?.role === "administrator" || state.account?.role === "teacher") &&
+        item.recordingStatus === "ready") {
+      const renameButton = element("button", "small-action", "Rename");
+      renameButton.type = "button";
+      renameButton.addEventListener("click", async () => {
+        const title = window.prompt("Recording title", item.title || "");
+        if (title === null) return;
+        renameButton.disabled = true;
+        try {
+          await request(`/api/collaboration/recordings/${encodeURIComponent(item.sessionId)}/title`, {
+            method: "PATCH",
+            body: JSON.stringify({ title }),
+          });
+          await loadRecordings();
+          showRecordingNotice("Recording title updated.");
+        } catch (error) {
+          card.append(element("p", "admin-message is-error", error.message));
+          renameButton.disabled = false;
+        }
+      });
+      card.append(renameButton);
+    }
     if (state.account?.role === "teacher") {
       const deleteButton = element("button", "small-action small-action-danger", "Delete recording");
       deleteButton.type = "button";
       deleteButton.addEventListener("click", async () => {
         if (!window.confirm(
-          "Remove this recording from your dashboard? The server will refuse if a Cloudinary asset exists or cannot be checked. Cloudinary files and local browser chunks are never deleted by this action.",
+          "Remove this recording from your dashboard? The server will refuse if a stored video exists or cannot be checked. Stored files and local browser chunks are never deleted by this action.",
         )) return;
         deleteButton.disabled = true;
         try {

@@ -192,6 +192,50 @@ export function createCloudinaryRecordingStorage({
       };
     },
 
+    async uploadRange(publicId, uploadId, start, end, total, file) {
+      const ticket = this.createUploadTicket(publicId);
+      const form = new FormData();
+      form.append(ticket.fileFieldName, file, file.name || "recording.webm");
+      for (const [name, value] of Object.entries(ticket.fields)) form.append(name, value);
+      const headers = new Headers({
+        "Content-Range": `bytes ${start}-${end}/${total}`,
+        "X-Unique-Upload-Id": uploadId,
+      });
+      let response;
+      try {
+        response = await fetchImplementation(ticket.url, {
+          method: ticket.method,
+          headers,
+          body: form,
+          signal: AbortSignal.timeout(15 * 60 * 1000),
+        });
+      } catch (error) {
+        throw normalizeProviderError(error, "Recording upload failed", secrets);
+      }
+      let body = {};
+      try {
+        body = await response.json();
+      } catch {
+        if (response.ok) {
+          throw new RecordingStorageError("The completed video could not be verified.", {
+            providerStatus: 502,
+            code: "RECORDING_UPLOAD_INVALID_RESPONSE",
+          });
+        }
+      }
+      if (!response.ok && response.status !== ticket.alreadyUploadedStatus) {
+        const providerError = body && typeof body === "object" && "error" in body
+          ? body.error
+          : response.statusText || "The video upload failed.";
+        throw normalizeProviderError(providerError, "Recording upload failed", secrets, response.status);
+      }
+      return {
+        status: response.status,
+        done: body?.[ticket.response.doneField] === true &&
+          body?.[ticket.response.assetIdField] === publicId,
+      };
+    },
+
     async inspectAsset(publicId) {
       const { apiKey, apiSecret } = getCredentials();
       try {

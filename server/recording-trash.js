@@ -96,6 +96,7 @@ async function removeRecordingRowsAndMetadata(client, sessionId) {
   await client.query(
     `UPDATE tgf_live_sessions
      SET recording_status = 'failed', recording_url = '', cloudinary_public_id = '',
+         recording_title = '',
          recording_error = '',
          recording_hidden_from_admin_at = COALESCE(recording_hidden_from_admin_at, NOW()),
          recording_hidden_from_teacher_at = COALESCE(recording_hidden_from_teacher_at, NOW()),

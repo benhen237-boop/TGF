@@ -247,7 +247,7 @@ function blobRangeFromChunks(
   return new Blob(parts, { type: mimeType });
 }
 
-function uploadCloudinaryRange(
+function uploadRecordingRange(
   upload: RecordingUploadTicket,
   uploadId: string,
   start: number,
@@ -303,7 +303,7 @@ function uploadCloudinaryRange(
           ? body.error.message
           : null;
         const error = new Error(
-          providerError || `Storage provider rejected the upload (${xhr.status}).`,
+          providerError || `The recording upload failed (${xhr.status}).`,
         );
         error.name = "RecordingStorageProviderError";
         reject(error);
@@ -311,9 +311,9 @@ function uploadCloudinaryRange(
       }
       resolve({ status: xhr.status, body });
     };
-    xhr.onerror = () => reject(new Error("The Cloudinary upload connection was interrupted."));
-    xhr.ontimeout = () => reject(new Error("The Cloudinary upload timed out. The saved chunks will be retried."));
-    xhr.onabort = () => reject(new Error("The Cloudinary upload was interrupted."));
+    xhr.onerror = () => reject(new Error("The recording upload connection was interrupted."));
+    xhr.ontimeout = () => reject(new Error("The recording upload timed out. Saved chunks will be retried."));
+    xhr.onabort = () => reject(new Error("The recording upload was interrupted."));
     onProgress(0);
     xhr.send(form);
   });
@@ -452,7 +452,9 @@ export default function LiveClassRoom() {
   }, [classDate, joinUrl, liveSessionId]);
 
   useEffect(() => {
-    if (!liveSessionId && (!slotId || !/^\d{4}-\d{2}-\d{2}$/.test(classDate))) {
+    const isoDate = /^\d{4}-\d{2}-\d{2}$/.test(classDate);
+    const legacyDate = /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{2}$/.test(classDate);
+    if (!liveSessionId && (!slotId || (!isoDate && !legacyDate))) {
       setNotice("Open this page from a live class in your dashboard. The class link is missing its session details.");
       setStatus("failed");
       return;
@@ -1023,7 +1025,7 @@ export default function LiveClassRoom() {
           smoothedBytesPerSecond: uploadSpeedSampleRef.current.smoothedBytesPerSecond,
         };
         const requestStartedAt = performance.now();
-        const response = await uploadCloudinaryRange(
+        const response = await uploadRecordingRange(
           upload,
           uploadId,
           start,

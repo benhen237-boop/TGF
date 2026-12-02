@@ -330,6 +330,7 @@ export function validateTeacherProfile(value, cloudName, teacherId) {
 
 function validTeacherProfilePhotoUrl(value, cloudName, teacherId) {
   if (typeof value !== "string" || value.length > 1000 || !cloudName || !teacherId) return false;
+  if (value === `/api/teacher-profiles/${teacherId}/photo`) return true;
   try {
     const url = new URL(value);
     return url.protocol === "https:" &&

@@ -2102,10 +2102,66 @@ function serializeLiveClass(liveClass: LiveClassRow) {
           title: liveClass.teacher_title || "",
           biography: liveClass.teacher_biography || "",
           qualifications: liveClass.teacher_qualifications || "",
-          photoUrl: liveClass.teacher_profile_photo_url || "",
+          photoUrl: liveClass.teacher_profile_photo_url
+            ? `/api/teacher-profiles/${encodeURIComponent(liveClass.teacher_id)}/photo`
+            : "",
         }
       : null,
   };
+}
+
+async function serveTeacherProfilePhoto(request: Request, teacherId: string): Promise<Response> {
+  const account = await getAccountForSession(request);
+  if (!account ||
+      account.account_status !== "active" ||
+      account.is_frozen ||
+      account.must_change_password) {
+    return jsonResponse(401, { error: "Sign in to view this profile photo." });
+  }
+  if (!isUuid(teacherId)) return jsonResponse(404, { error: "Profile photo unavailable." });
+  try {
+    await ensureSchema();
+    const profile = await pool.query<{ photo_url: string; is_visible: boolean }>(
+      `SELECT teacher_profile_photo_url AS photo_url,
+              teacher_profile_visible AS is_visible
+       FROM tgf_users
+       WHERE id = $1 AND role = 'teacher'
+         AND (teacher_profile_visible = TRUE OR $2 = 'administrator' OR ($2 = 'teacher' AND id = $3))`,
+      [teacherId, account.role, account.id],
+    );
+    const photoUrl = profile.rows[0]?.photo_url;
+    if (!photoUrl) return jsonResponse(404, { error: "Profile photo unavailable." });
+    let upstream: Response;
+    if (photoUrl.startsWith("tgfvp/")) {
+      const format = path.extname(photoUrl).replace(".", "").toLowerCase();
+      upstream = await fetchPrivateCloudinaryAsset(photoUrl, format, 15000);
+    } else {
+      const url = new URL(photoUrl);
+      if (url.protocol !== "https:" || url.hostname !== "res.cloudinary.com") {
+        return jsonResponse(404, { error: "Profile photo unavailable." });
+      }
+      upstream = await fetch(url, {
+        cache: "no-store",
+        redirect: "error",
+        signal: AbortSignal.timeout(15000),
+      });
+    }
+    const contentType = upstream.headers.get("content-type") || "";
+    if (!upstream.ok || !upstream.body || !contentType.startsWith("image/")) {
+      return jsonResponse(404, { error: "Profile photo unavailable." });
+    }
+    return new Response(upstream.body, {
+      status: upstream.status,
+      headers: {
+        "Cache-Control": "private, no-store",
+        "Content-Type": contentType,
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  } catch (error) {
+    safeLogFailure("Teacher profile photo delivery", error);
+    return jsonResponse(404, { error: "Profile photo unavailable." });
+  }
 }
 
 async function listBoardMembers(admin = false): Promise<Response> {
@@ -3008,7 +3064,7 @@ async function uploadPrivateCloudinaryFile(
   file: File,
   userId: string,
   category: "payment-proofs" | "learning-materials" | "message-attachments" |
-    "course-submissions" | "capstone-submissions" | "career-applications",
+    "course-submissions" | "capstone-submissions" | "career-applications" | "teacher-profiles",
   validatedFile?: { contentType: string; format: string; filename: string },
 ): Promise<{ publicId: string; format: string }> {
   const { contentType, format, filename } = validatedFile || await validatePrivateUpload(file);
@@ -6668,7 +6724,9 @@ async function getTeacherProfile(teacherId: string): Promise<Response> {
       biography: profile.teacher_biography,
       qualifications: profile.teacher_qualifications,
       isVisible: profile.teacher_profile_visible,
-      photoUrl: profile.teacher_profile_photo_url,
+      photoUrl: profile.teacher_profile_photo_url
+        ? `/api/teacher-profiles/${encodeURIComponent(teacherId)}/photo`
+        : "",
     });
   } catch (error) {
     safeLogFailure("Teacher profile lookup", error);
@@ -6692,6 +6750,24 @@ async function updateTeacherProfile(request: Request, teacherId: string): Promis
       `UPDATE tgf_users
        SET teacher_title = $2, teacher_biography = $3, teacher_qualifications = $4,
            teacher_profile_photo_url = COALESCE($5, teacher_profile_photo_url),
+           teacher_profile_visible = CASE
+             WHEN teacher_title IS DISTINCT FROM $2
+               OR teacher_biography IS DISTINCT FROM $3
+               OR teacher_qualifications IS DISTINCT FROM $4
+               OR ($5::text IS NOT NULL AND teacher_profile_photo_url IS DISTINCT FROM $5)
+             THEN FALSE ELSE teacher_profile_visible END,
+           teacher_profile_reviewed_at = CASE
+             WHEN teacher_title IS DISTINCT FROM $2
+               OR teacher_biography IS DISTINCT FROM $3
+               OR teacher_qualifications IS DISTINCT FROM $4
+               OR ($5::text IS NOT NULL AND teacher_profile_photo_url IS DISTINCT FROM $5)
+             THEN NULL ELSE teacher_profile_reviewed_at END,
+           teacher_profile_reviewed_by = CASE
+             WHEN teacher_title IS DISTINCT FROM $2
+               OR teacher_biography IS DISTINCT FROM $3
+               OR teacher_qualifications IS DISTINCT FROM $4
+               OR ($5::text IS NOT NULL AND teacher_profile_photo_url IS DISTINCT FROM $5)
+             THEN NULL ELSE teacher_profile_reviewed_by END,
            updated_at = NOW()
        WHERE id = $1 AND role = 'teacher'`,
       [
@@ -6738,7 +6814,9 @@ async function listAdminTeacherProfiles(): Promise<Response> {
       biography: row.teacher_biography,
       qualifications: row.teacher_qualifications,
       isVisible: row.teacher_profile_visible,
-      photoUrl: row.teacher_profile_photo_url,
+      photoUrl: row.teacher_profile_photo_url
+        ? `/api/teacher-profiles/${encodeURIComponent(row.id)}/photo`
+        : "",
       assignedProgrammes: row.assigned_programmes,
     })));
   } catch (error) {
@@ -9329,6 +9407,15 @@ async function handleRequest(request: Request): Promise<Response> {
     return listFlyerHistory();
   }
 
+  if (
+    segments.length === 4 &&
+    segments.slice(0, 2).join("/") === "api/teacher-profiles" &&
+    segments[3] === "photo" &&
+    request.method === "GET"
+  ) {
+    return serveTeacherProfilePhoto(request, segments[2]);
+  }
+
   if (pathname === "/api/teacher/profile" && (request.method === "GET" || request.method === "PATCH")) {
     if (request.method === "PATCH" && !hasSameOrigin(request)) {
       return jsonResponse(403, { error: "This request must come from the TGFVP website." });
@@ -9376,6 +9463,56 @@ async function handleRequest(request: Request): Promise<Response> {
     } catch (error) {
       safeLogFailure("Teacher profile photo upload authorization", error);
       return jsonResponse(503, { error: "Your profile photo upload could not be authorized." });
+    }
+  }
+
+  if (pathname === "/api/teacher/profile-photo" && request.method === "POST") {
+    if (!hasSameOrigin(request)) {
+      return jsonResponse(403, { error: "This request must come from the TGFVP website." });
+    }
+    try {
+      const teacher = await requireTeacher(request);
+      if (!teacher || teacher.role !== "teacher") {
+        return jsonResponse(403, { error: "Teacher access is required." });
+      }
+      await ensureSchema();
+      const form = await request.formData();
+      const file = form.get("file");
+      if (!(file instanceof File)) {
+        return jsonResponse(400, { error: "Choose a profile photo." });
+      }
+      const validated = await validatePrivateUpload(file, true, 5 * 1024 * 1024);
+      if (!["image/jpeg", "image/png", "image/webp"].includes(validated.contentType)) {
+        return jsonResponse(400, { error: "Choose a JPG, PNG or WebP profile photo no larger than 5 MB." });
+      }
+      const uploaded = await uploadPrivateCloudinaryFile(
+        file,
+        teacher.id,
+        "teacher-profiles",
+        validated,
+      );
+      await pool.query(
+        `UPDATE tgf_users
+         SET teacher_profile_photo_url = $2,
+             teacher_profile_visible = FALSE,
+             teacher_profile_reviewed_at = NULL,
+             teacher_profile_reviewed_by = NULL,
+             updated_at = NOW()
+         WHERE id = $1 AND role = 'teacher'`,
+        [teacher.id, uploaded.publicId],
+      );
+      return jsonResponse(200, {
+        photoUrl: `/api/teacher-profiles/${encodeURIComponent(teacher.id)}/photo`,
+      });
+    } catch (error) {
+      if (error && typeof error === "object" && "status" in error) {
+        const status = Number((error as { status: unknown }).status);
+        if (status) return jsonResponse(status, {
+          error: error instanceof Error ? error.message : "The profile photo could not be uploaded.",
+        });
+      }
+      safeLogFailure("Teacher profile photo upload", error);
+      return jsonResponse(503, { error: "The profile photo could not be uploaded." });
     }
   }
 

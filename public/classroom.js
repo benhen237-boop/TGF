@@ -2724,22 +2724,25 @@ async function saveTeacherProfile(event) {
   showMessage(document.querySelector("#teacher-profile-message"), "Saving profile…");
   try {
     let photoUrl = document.querySelector("#teacher-profile-photo-url").value;
+    let photoUploaded = false;
     if (teacherProfilePhotoFile) {
       showMessage(document.querySelector("#teacher-profile-message"), "Uploading profile photo…");
       photoUrl = await uploadTeacherProfilePhoto(teacherProfilePhotoFile);
+      photoUploaded = true;
       document.querySelector("#teacher-profile-photo-url").value = photoUrl;
       teacherProfilePhotoFile = null;
       document.querySelector("#teacher-profile-photo").value = "";
       setTeacherProfilePhotoPreview(photoUrl);
     }
+    const profileFields = {
+      title: document.querySelector("#teacher-profile-title").value,
+      biography: document.querySelector("#teacher-profile-biography").value,
+      qualifications: document.querySelector("#teacher-profile-qualifications").value,
+    };
+    if (!photoUploaded) profileFields.photoUrl = photoUrl;
     const profile = await requestJson("/api/teacher/profile", {
       method: "PATCH",
-      body: JSON.stringify({
-        title: document.querySelector("#teacher-profile-title").value,
-        biography: document.querySelector("#teacher-profile-biography").value,
-        qualifications: document.querySelector("#teacher-profile-qualifications").value,
-        photoUrl,
-      }),
+      body: JSON.stringify(profileFields),
     });
     document.querySelector("#teacher-profile-photo-url").value = profile.photoUrl || photoUrl;
     setTeacherProfilePhotoPreview(profile.photoUrl || photoUrl);
@@ -2777,39 +2780,22 @@ async function uploadTeacherProfilePhoto(file) {
       file.size <= 0 || file.size > 5 * 1024 * 1024) {
     throw new Error("Choose a JPG, PNG or WebP profile photo no larger than 5 MB.");
   }
-  const signature = await requestJson("/api/teacher/profile-photo-signature", {
-    method: "POST",
-    body: JSON.stringify({}),
-  });
   const formData = new FormData();
   formData.append("file", file);
-  formData.append("api_key", signature.apiKey);
-  formData.append("timestamp", String(signature.timestamp));
-  formData.append("folder", signature.folder);
-  formData.append("upload_preset", signature.uploadPreset);
-  formData.append("signature", signature.signature);
-
-  let response;
+  const response = await fetch("/api/teacher/profile-photo", {
+    method: "POST",
+    credentials: "same-origin",
+    body: formData,
+  });
+  let result = {};
   try {
-    response = await fetch(
-      `https://api.cloudinary.com/v1_1/${encodeURIComponent(signature.cloudName)}/image/upload`,
-      { method: "POST", body: formData },
-    );
+    result = await response.json();
   } catch {
-    throw new Error("Profile photo upload failed. Check your connection and try again.");
-  }
-  let uploaded;
-  try {
-    uploaded = await response.json();
-  } catch {
-    throw new Error("The photo service returned an unreadable response.");
-  }
-  if (!response.ok || typeof uploaded.secure_url !== "string" ||
-      !uploaded.secure_url.startsWith("https://res.cloudinary.com/") ||
-      !uploaded.secure_url.includes(`/${signature.folder}/`)) {
     throw new Error("The profile photo could not be uploaded.");
   }
-  return uploaded.secure_url;
+  if (!response.ok) throw new Error(result.error || "The profile photo could not be uploaded.");
+  if (typeof result.photoUrl !== "string") throw new Error("The profile photo could not be uploaded.");
+  return result.photoUrl;
 }
 
 function handleTeacherProfilePhotoChange(event) {
