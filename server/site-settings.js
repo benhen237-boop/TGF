@@ -1,3 +1,5 @@
+import { isPublicMediaReference } from "./public-media.js";
+
 export const SITE_SETTING_DEFAULTS = Object.freeze({
   resumptionDate: "",
   resumptionLabel: "Training resumes",
@@ -58,6 +60,8 @@ export function validateSiteSettings(value, cloudName) {
       "/TWO/WhatsApp%20Image%202026-10-29%20at%2021.12.52.jpeg",
       "/TWO/WhatsApp%20Image%202026-11-08%20at%2003.58.35.jpeg",
     ].includes(flyerImageUrl);
+  } else if (isPublicMediaReference(flyerImageUrl)) {
+    validCloudinaryImage = true;
   } else if (typeof flyerImageUrl === "string" && flyerImageUrl.length <= 1000 && cloudName) {
     try {
       const url = new URL(flyerImageUrl);

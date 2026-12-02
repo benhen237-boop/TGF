@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { isPublicMediaReference } from "./public-media.js";
 
 function isCloudinaryImageUrl(value, cloudName) {
   try {
@@ -49,7 +49,9 @@ export function validateLocation(value, cloudName) {
   if (
     typeof imageUrl !== "string" ||
     imageUrl.length > 1000 ||
-    (imageUrl !== "" && !isCloudinaryImageUrl(imageUrl, cloudName))
+    (imageUrl !== "" &&
+      !isPublicMediaReference(imageUrl) &&
+      !isCloudinaryImageUrl(imageUrl, cloudName))
   ) {
     return { error: "Choose a photo uploaded to the configured image storage." };
   }
@@ -62,26 +64,4 @@ export function validateLocation(value, cloudName) {
       imageUrl,
     },
   };
-}
-
-export function createCloudinarySignature({ folder, timestamp, uploadPreset, apiSecret }) {
-  if (
-    typeof folder !== "string" ||
-    !Number.isInteger(timestamp) ||
-    typeof uploadPreset !== "string" ||
-    typeof apiSecret !== "string"
-  ) {
-    throw new TypeError("Image storage signing parameters are invalid.");
-  }
-
-  const parameters = {
-    folder,
-    timestamp: String(timestamp),
-    upload_preset: uploadPreset,
-  };
-  const signatureBase = Object.keys(parameters)
-    .sort()
-    .map((key) => `${key}=${parameters[key]}`)
-    .join("&");
-  return createHash("sha1").update(`${signatureBase}${apiSecret}`).digest("hex");
 }

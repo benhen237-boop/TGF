@@ -214,7 +214,9 @@ async function requestJson(url, options = {}) {
     credentials: "same-origin",
     ...options,
     headers: {
-      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...(options.body && !(options.body instanceof FormData)
+        ? { "Content-Type": "application/json" }
+        : {}),
       ...options.headers,
     },
   });
@@ -3184,39 +3186,19 @@ function closeEditor() {
   setMessage(formMessage, "");
 }
 
-async function uploadPhoto(file, folder = "tgfvp/locations") {
-  const signature = await requestJson("/api/admin/cloudinary-signature", {
-    method: "POST",
-    body: JSON.stringify({ folder }),
-  });
+async function uploadPhoto(file, folder = "locations") {
   const formData = new FormData();
-  formData.append("file", file);
-  formData.append("api_key", signature.apiKey);
-  formData.append("timestamp", String(signature.timestamp));
-  formData.append("folder", signature.folder);
-  formData.append("upload_preset", signature.uploadPreset);
-  formData.append("signature", signature.signature);
-
-  let response;
-  try {
-    response = await fetch(
-      `https://api.cloudinary.com/v1_1/${encodeURIComponent(signature.cloudName)}/image/upload`,
-      { method: "POST", body: formData },
-    );
-  } catch {
-    throw new Error("Photo upload failed. Check your connection and try again.");
-  }
-
-  let uploaded;
-  try {
-    uploaded = await response.json();
-  } catch {
-    throw new Error("The photo service returned an unreadable upload response.");
-  }
-  if (!response.ok || typeof uploaded.secure_url !== "string") {
+  formData.set("file", file);
+  formData.set("folder", folder);
+  const uploaded = await requestJson("/api/admin/media-upload", {
+    method: "POST",
+    body: formData,
+  });
+  if (typeof uploaded.imageUrl !== "string" ||
+      !uploaded.imageUrl.startsWith("/api/public/media/")) {
     throw new Error("The photo could not be uploaded.");
   }
-  return uploaded.secure_url;
+  return uploaded.imageUrl;
 }
 
 async function deleteLocation(location) {
@@ -3376,7 +3358,7 @@ boardPhoto.addEventListener("change", async () => {
   button.disabled = true;
   setMessage(boardFormMessage, "Uploading the profile portrait…");
   try {
-    boardPhotoUrl.value = await uploadPhoto(file, "tgfvp/board");
+    boardPhotoUrl.value = await uploadPhoto(file, "board");
     boardPhotoPreview.src = boardPhotoUrl.value;
     boardPhotoPreviewWrap.hidden = false;
     setMessage(boardFormMessage, "Portrait uploaded. Save the profile to publish it.");
@@ -3557,7 +3539,7 @@ flyerFile.addEventListener("change", async () => {
   saveSettingsButton.disabled = true;
   setMessage(settingsMessage, "Uploading the flyer…");
   try {
-    flyerImageUrl.value = await uploadPhoto(file, "tgfvp/flyers");
+    flyerImageUrl.value = await uploadPhoto(file, "flyers");
     flyerPreview.src = flyerImageUrl.value;
     flyerPreviewWrap.hidden = false;
     setMessage(settingsMessage, "Flyer uploaded. Save the settings to publish it.");

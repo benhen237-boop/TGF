@@ -2471,56 +2471,21 @@ async function submitTeacherCourseContent(event) {
   const button = form.querySelector('button[type="submit"]');
   button.disabled = true;
   const message = document.querySelector("#teacher-course-submission-message");
-  let uploadPublicId = "";
   try {
+    const data = new FormData();
+    data.set("title", form.elements.title.value);
+    data.set("file", file);
     if (isVideo) {
       const durationSeconds = await readCourseVideoDuration(file);
-      const signature = await requestJson("/api/teacher/course-submissions/upload-signature", {
-        method: "POST",
-        body: JSON.stringify({ format: videoFormat }),
-      });
-      uploadPublicId = signature.publicId;
-      await uploadCourseVideoToCloudinary(file, signature, (percent) => {
-        showMessage(message, `Uploading video directly to secure storage… ${percent}%`);
-      });
-      await requestJson("/api/teacher/course-submissions/upload", {
-        method: "POST",
-        body: JSON.stringify({
-          title: form.elements.title.value,
-          originalFilename: file.name,
-          fileSize: file.size,
-          durationSeconds,
-          publicId: signature.publicId,
-          format: videoFormat,
-        }),
-      });
-      uploadPublicId = "";
-    } else {
-      if (file.size > 10 * 1024 * 1024) {
-        throw new Error("Documents must be 10 MB or smaller.");
-      }
-      const data = new FormData();
-      data.set("title", form.elements.title.value);
-      data.set("file", file);
-      showMessage(message, "Uploading private course content…");
-      await requestJson("/api/teacher/course-submissions", { method: "POST", body: data });
+      data.set("durationSeconds", String(durationSeconds));
     }
+    showMessage(message, isVideo ? "Uploading video…" : "Uploading private course content…");
+    await requestJson("/api/teacher/course-submissions", { method: "POST", body: data });
     form.reset();
     await loadTeacherStudio();
     showMessage(document.querySelector("#teacher-course-submission-message"),
       "Submitted · Pending admin review. Modules and weekly blocks will appear here only after approval.");
   } catch (error) {
-    if (uploadPublicId) {
-      try {
-        await requestJson("/api/teacher/course-submissions/upload", {
-          method: "DELETE",
-          body: JSON.stringify({ publicId: uploadPublicId }),
-        });
-      } catch {
-        showMessage(message, `${error.message} The upload status is uncertain; refresh your submissions before trying again.`, true);
-        return;
-      }
-    }
     showMessage(message, error.message, true);
   } finally {
     button.disabled = false;
@@ -2548,46 +2513,6 @@ function readCourseVideoDuration(file) {
     };
     video.onerror = () => finish(new Error("The video duration could not be read. Check the file and try again."));
     video.src = objectUrl;
-  });
-}
-
-function uploadCourseVideoToCloudinary(file, signature, onProgress) {
-  return new Promise((resolve, reject) => {
-    const form = new FormData();
-    form.set("file", file);
-    form.set("api_key", signature.apiKey);
-    form.set("timestamp", String(signature.timestamp));
-    form.set("type", "authenticated");
-    form.set("public_id", signature.publicId);
-    form.set("signature", signature.signature);
-    const request = new XMLHttpRequest();
-    request.open(
-      "POST",
-      `https://api.cloudinary.com/v1_1/${encodeURIComponent(signature.cloudName)}/raw/upload`,
-    );
-    request.timeout = 10 * 60 * 1000;
-    request.upload.addEventListener("progress", (event) => {
-      if (event.lengthComputable) onProgress(Math.min(99, Math.round((event.loaded / event.total) * 100)));
-    });
-    request.addEventListener("load", () => {
-      let result;
-      try {
-        result = JSON.parse(request.responseText);
-      } catch {
-        reject(new Error("Secure storage returned an unreadable upload response."));
-        return;
-      }
-      if (request.status < 200 || request.status >= 300 || result.error) {
-        reject(new Error("The video could not be uploaded. Check your connection and try again."));
-        return;
-      }
-      onProgress(100);
-      resolve(result);
-    });
-    request.addEventListener("error", () => reject(new Error("The video upload failed. Check your connection and try again.")));
-    request.addEventListener("timeout", () => reject(new Error("The video upload timed out. Check your connection and try again.")));
-    request.addEventListener("abort", () => reject(new Error("The video upload was cancelled.")));
-    request.send(form);
   });
 }
 

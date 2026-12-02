@@ -213,7 +213,7 @@ async function requestJson(url, init = {}) {
   let result = {};
   try {
     result = await response.json();
-  } catch {
+  } catch (error) {
     if (response.ok) throw new Error("The class service returned an invalid response.");
   }
   if (!response.ok) throw new Error(result.error || `The class request failed (${response.status}).`);
@@ -282,7 +282,7 @@ async function uploadSession(sessionId, force = false) {
     const upload = signature.upload;
     if (!upload ||
         !upload.url ||
-        !upload.publicId ||
+        !upload.sessionId ||
         !upload.method ||
         !Number.isInteger(upload.alreadyUploadedStatus) ||
         !Number.isInteger(upload.chunkSizeBytes) ||
@@ -298,7 +298,7 @@ async function uploadSession(sessionId, force = false) {
     let uploadedBytes = Math.min(session.uploadedBytes || 0, file.size);
     let uploadResult = session.uploadConfirmed && uploadedBytes === file.size
       ? {
-        [upload.response.assetIdField]: upload.publicId,
+        [upload.response.assetIdField]: upload.sessionId,
         [upload.response.doneField]: true,
       }
       : null;
@@ -354,19 +354,7 @@ async function uploadSession(sessionId, force = false) {
         if (response.ok) throw new Error("Recording storage returned an invalid upload response.");
       }
       if (!response.ok) {
-        const providerError = result.error &&
-            typeof result.error === "object" &&
-            "message" in result.error &&
-            typeof result.error.message === "string"
-          ? result.error.message
-          : null;
-        const error = new Error(
-          typeof providerError === "string" && providerError
-            ? providerError
-            : `Storage provider rejected the upload (${response.status}).`,
-        );
-        error.name = "RecordingStorageProviderError";
-        throw error;
+        throw new Error("The recording upload failed.");
       }
       uploadResult = result;
       uploadedBytes = end;
@@ -375,7 +363,7 @@ async function uploadSession(sessionId, force = false) {
         uploadedBytes,
         uploadConfirmed:
           result[upload.response.doneField] === true &&
-          result[upload.response.assetIdField] === upload.publicId,
+          result[upload.response.assetIdField] === upload.sessionId,
         uploadPendingStart: null,
         uploadRangeCount: (session.uploadRangeCount || 0) + 1,
         uploadDurationMs: (session.uploadDurationMs || 0) + uploadDurationMs,
@@ -393,7 +381,7 @@ async function uploadSession(sessionId, force = false) {
 
     if (!uploadResult ||
         uploadResult[upload.response.doneField] !== true ||
-        uploadResult[upload.response.assetIdField] !== upload.publicId) {
+        uploadResult[upload.response.assetIdField] !== upload.sessionId) {
       throw new Error("Recording storage did not confirm the completed upload.");
     }
     await notifyClients("recording-processing", sessionId);
@@ -402,8 +390,6 @@ async function uploadSession(sessionId, force = false) {
     await notifyClients("recording-uploaded", sessionId);
   } catch (error) {
     const session = await getSession(sessionId).catch(() => null);
-    const message = error instanceof Error ? error.message : "The recording upload failed.";
-    const providerUnavailable = error?.name === "RecordingStorageProviderError";
     let retryAt = 0;
     if (session) {
       const retryCount = (session.retryCount || 0) + 1;
@@ -416,8 +402,7 @@ async function uploadSession(sessionId, force = false) {
       }).catch(() => undefined);
     }
     await notifyClients("recording-upload-failed", sessionId, {
-      message,
-      providerUnavailable,
+      message: "The recording upload failed. Saved chunks are retained in this browser.",
       retryAt,
     });
     throw error;
@@ -434,8 +419,8 @@ self.addEventListener("sync", (event) => {
       if (!session.finalizePending) continue;
       try {
         await uploadSession(session.sessionId);
-      } catch (error) {
-        console.warn("[live-class-recording] background upload will retry", session.sessionId, error);
+      } catch {
+        console.warn("[live-class-recording] background upload will retry", session.sessionId);
       }
     }
   })());
@@ -459,9 +444,8 @@ self.addEventListener("message", (event) => {
             `/api/collaboration/sessions/${encodeURIComponent(message.sessionId)}/recording-complete`,
             { method: "POST" },
           );
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : "Server finalization failed.";
-          throw new Error(`No local recording chunks are queued in this browser. Server finalization failed: ${detail}`);
+        } catch {
+          throw new Error("No local recording chunks are queued in this browser. Server finalization failed.");
         }
         await notifyClients("recording-uploaded", message.sessionId);
         return;
@@ -471,10 +455,12 @@ self.addEventListener("message", (event) => {
       await uploadSession(message.sessionId, true);
     } catch (error) {
       if (!uploadStarted) {
-        const detail = error instanceof Error ? error.message : "The recording could not be retried.";
-        await notifyClients("recording-upload-failed", message.sessionId, { message: detail, retryAt: 0 });
+        await notifyClients("recording-upload-failed", message.sessionId, {
+          message: "The recording could not be retried.",
+          retryAt: 0,
+        });
       }
-      console.error("[live-class-recording] manual retry failed", message.sessionId, error);
+      console.error("[live-class-recording] manual retry failed", message.sessionId);
     }
   })());
 });

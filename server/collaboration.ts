@@ -1552,7 +1552,6 @@ async function listRecordings(
     upload_finalize_duration_ms: string | number | null;
     upload_ready_duration_ms: string | number | null;
     notification_status: string | null;
-    notification_error: string | null;
   }>(
     `SELECT session.id, session.class_date, session.recording_status,
             session.recording_error, session.started_at, session.recording_url,
@@ -1577,8 +1576,7 @@ async function listRecordings(
             CASE WHEN $2 = 'administrator' THEN metrics.upload_duration_ms END AS upload_duration_ms,
             CASE WHEN $2 = 'administrator' THEN metrics.finalize_duration_ms END AS upload_finalize_duration_ms,
             CASE WHEN $2 = 'administrator' THEN metrics.ready_duration_ms END AS upload_ready_duration_ms,
-            CASE WHEN $2 = 'administrator' THEN notification_job.status END AS notification_status,
-            CASE WHEN $2 = 'administrator' THEN notification_job.last_error END AS notification_error
+            CASE WHEN $2 = 'administrator' THEN notification_job.status END AS notification_status
      FROM tgf_live_sessions session
      JOIN tgf_programmes programme ON programme.id = session.programme_id
      JOIN tgf_users teacher ON teacher.id = session.teacher_id
@@ -1612,9 +1610,9 @@ async function listRecordings(
         classDate: String(row.class_date).slice(0, 10),
         recordingStatus: partsReady ? "ready" : row.recording_status,
         title: row.recording_title || `${row.programme_title} · ${String(row.class_date).slice(0, 10)}`,
-        recordingError: /\bcloud(?:inary)?\b/i.test(recordingError)
+        recordingError: recordingError
           ? "The recording could not be saved. Retry the upload."
-          : recordingError,
+          : "",
         programmeId: row.programme_id,
         programmeTitle: row.programme_title,
         teacherId: row.teacher_id,
@@ -1627,7 +1625,9 @@ async function listRecordings(
           : "",
         recordingParts: partsReady && !legacyUnavailable
           ? recordingParts.map((part) => ({
-            ...part,
+            partNumber: part.partNumber,
+            title: part.title,
+            durationSeconds: part.durationSeconds,
             playbackUrl: `/api/collaboration/sessions/${encodeURIComponent(row.id)}/recording-parts/${part.partNumber}`,
           }))
           : [],
@@ -1641,7 +1641,6 @@ async function listRecordings(
               finalizeDurationMs: Number(row.upload_finalize_duration_ms || 0),
               readyDurationMs: Number(row.upload_ready_duration_ms || 0),
               notificationStatus: row.notification_status || "pending",
-              notificationError: row.notification_error || "",
             },
           }
           : {}),
@@ -1715,21 +1714,9 @@ async function dismissFailedRecording(
   const deleted = await permanentlyDeleteFailedRecording(services.pool, sessionId);
   if (!deleted) return services.jsonResponse(200, { deleted: true, alreadyGone: true });
   await publishRecordingListsChanged(services.pool, sessionId);
-  const message = deleted.skippedLegacyPublicIds.length
-    ? "Record removed. The file in the old Cloudinary account was not touched."
-    : deleted.providerRejectedPublicIds.length
-      ? "Record removed. Cloudinary rejected the delete; the file was not touched."
-      : deleted.unidentifiedAssetCount
-        ? "Record removed. A storage file could not be identified and was not touched."
-        : deleted.notFoundPublicIds.length
-          ? "Record removed. The Cloudinary file was already missing."
-          : "Record removed.";
   return services.jsonResponse(200, {
     deleted: true,
-    cloudinaryFilesDeleted: deleted.deletedPublicIds.length,
-    cloudinaryFilesNotFound: deleted.notFoundPublicIds.length,
-    cloudinaryFilesNotTouched: deleted.skippedPublicIds.length + deleted.unidentifiedAssetCount,
-    message,
+    message: "Recording deleted.",
   });
 }
 
@@ -1741,126 +1728,24 @@ async function removeTeacherRecordingMetadata(
   if (account.role !== "teacher") {
     return services.jsonResponse(403, { error: "Only a tutor can remove this recording from their dashboard." });
   }
-  const client = await services.pool.connect();
-  let transactionOpen = false;
-  try {
-    await client.query("BEGIN");
-    transactionOpen = true;
-    const existing = await client.query<{
-      teacher_id: string;
-      ended_at: Date | null;
-      recording_status: string;
-      recording_url: string;
-      cloudinary_public_id: string;
-      recording_hidden_from_teacher_at: Date | null;
-      recording_deleted_at: Date | null;
-      recording_purge_started_at: Date | null;
-    }>(
-      `SELECT teacher_id, ended_at, recording_status, recording_url,
-              cloudinary_public_id, recording_hidden_from_teacher_at,
-              recording_deleted_at, recording_purge_started_at
-       FROM tgf_live_sessions WHERE id = $1 FOR UPDATE`,
-      [sessionId],
-    );
-    const session = existing.rows[0];
-    if (!session) {
-      await client.query("ROLLBACK");
-      transactionOpen = false;
-      return services.jsonResponse(200, { deleted: true, alreadyGone: true });
-    }
-    if (session.teacher_id !== account.id) {
-      await client.query("ROLLBACK");
-      transactionOpen = false;
-      return services.jsonResponse(403, { error: "Only the assigned tutor can remove this recording." });
-    }
-    if (session.recording_hidden_from_teacher_at) {
-      await client.query("ROLLBACK");
-      transactionOpen = false;
-      return services.jsonResponse(200, { deleted: true, alreadyGone: true });
-    }
-    if (!session.ended_at || session.recording_deleted_at || session.recording_purge_started_at ||
-        !["pending", "uploading", "ready", "failed"].includes(session.recording_status)) {
-      await client.query("ROLLBACK");
-      transactionOpen = false;
-      return services.jsonResponse(409, { error: "This recording cannot be removed while the class is active or being purged." });
-    }
-
-    const parts = await client.query<{ cloudinary_public_id: string; secure_url: string }>(
-      `SELECT part.cloudinary_public_id, part.secure_url
-       FROM tgf_live_recordings recording
-       JOIN tgf_live_recording_parts part ON part.recording_id = recording.id
-       WHERE recording.session_id = $1
-       FOR UPDATE OF recording, part`,
-      [sessionId],
-    );
-    if ((session.recording_url && !session.cloudinary_public_id) ||
-        parts.rows.some((part) => part.secure_url && !part.cloudinary_public_id)) {
-      await client.query("ROLLBACK");
-      transactionOpen = false;
-      return services.jsonResponse(409, {
-        error: "A storage asset cannot be verified because its Cloudinary identifier is missing. Nothing was removed.",
-      });
-    }
-
-    const publicIds = [...new Set([
-      session.cloudinary_public_id || `tgfvp/recordings/${sessionId}`,
-      ...parts.rows.map((part) => part.cloudinary_public_id),
-    ].filter(Boolean))];
-    for (const publicId of publicIds) {
-      try {
-        const check = await recordingStorage.inspectAsset(publicId);
-        if (!check.exists) continue;
-        await client.query("ROLLBACK");
-        transactionOpen = false;
-        return services.jsonResponse(409, {
-          error: "A Cloudinary asset exists for this recording. Nothing was removed.",
-        });
-      } catch (error) {
-        const details = getBrowserRecordingFailureDetails(error);
-        await client.query("ROLLBACK");
-        transactionOpen = false;
-        return services.jsonResponse(503, {
-          error: `${details.provider} could not confirm that the asset is missing. Nothing was removed.`,
-          providerError: {
-            name: details.name,
-            http_code: details.http_code,
-            message: details.message,
-          },
-        });
-      }
-    }
-
-    await client.query("DELETE FROM tgf_live_recordings WHERE session_id = $1", [sessionId]);
-    const removed = await client.query(
-      `UPDATE tgf_live_sessions
-       SET recording_status = 'failed', recording_url = '', cloudinary_public_id = '',
-           recording_error = 'Recording metadata removed by the assigned tutor.',
-           recording_hidden_from_teacher_at = NOW(), updated_at = NOW()
-       WHERE id = $1 AND teacher_id = $2 AND ended_at IS NOT NULL
-         AND recording_deleted_at IS NULL AND recording_purge_started_at IS NULL
-       RETURNING id`,
-      [sessionId, account.id],
-    );
-    if (!removed.rowCount) {
-      await client.query("ROLLBACK");
-      transactionOpen = false;
-      return services.jsonResponse(409, { error: "The recording changed before it could be removed. Nothing was removed." });
-    }
-    await client.query("COMMIT");
-    transactionOpen = false;
-    await publishRecordingListsChanged(services.pool, sessionId);
-    return services.jsonResponse(200, {
-      deleted: true,
-      cloudinaryFilesDeleted: 0,
-      browserChunksTouched: false,
-      message: "Recording metadata removed. Cloudinary files and local browser chunks were not touched.",
-    });
-  } catch (error) {
-    if (transactionOpen) await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
+  const existing = await services.pool.query<{ teacher_id: string }>(
+    "SELECT teacher_id FROM tgf_live_sessions WHERE id = $1",
+    [sessionId],
+  );
+  if (!existing.rows[0]) {
+    return services.jsonResponse(200, { deleted: true, alreadyGone: true });
   }
+  if (existing.rows[0].teacher_id !== account.id) {
+    return services.jsonResponse(403, { error: "Only the assigned tutor can delete this recording." });
+  }
+  const trashed = await moveRecordingToTrash(services.pool, sessionId, account.id);
+  if (!trashed) {
+    return services.jsonResponse(409, {
+      error: "We couldn't delete this recording right now. Please try again or contact the admin.",
+    });
+  }
+  await publishRecordingListsChanged(services.pool, sessionId);
+  return services.jsonResponse(200, { deleted: true, movedToTrash: true, message: "Recording deleted." });
 }
 
 async function removeRecordingFromList(
@@ -2068,59 +1953,6 @@ function logBrowserRecordingFailure(operation: string, error: unknown) {
   return details;
 }
 
-async function checkCloudinaryHealth(
-  account: CollaborationAccount,
-  services: CollaborationServices,
-): Promise<Response> {
-  if (account.role !== "administrator") {
-    return services.jsonResponse(403, { error: "Administrator access is required." });
-  }
-  const missingConfiguration = recordingStorage.getMissingConfiguration();
-  if (missingConfiguration.length > 0) {
-    return services.jsonResponse(503, {
-      ok: false,
-      provider: recordingStorage.providerName,
-      status: "not_configured",
-      missing: missingConfiguration,
-    });
-  }
-
-  try {
-    const result: unknown = await recordingStorage.healthCheck();
-    const status = isRecord(result) && typeof result.status === "string" ? result.status : "ok";
-    if (status !== "ok") {
-      return services.jsonResponse(502, {
-        ok: false,
-        provider: recordingStorage.providerName,
-        status,
-        error: {
-          name: "CloudinaryHealthError",
-          http_code: null,
-          message: "Cloudinary ping returned an unexpected status.",
-        },
-      });
-    }
-    return services.jsonResponse(200, {
-      ok: true,
-      provider: recordingStorage.providerName,
-      status,
-    });
-  } catch (error) {
-    const details = logBrowserRecordingFailure("Cloudinary health check", error);
-    return services.jsonResponse(502, {
-      ok: false,
-      provider: recordingStorage.providerName,
-      status: "error",
-      error: {
-        name: details.name,
-        http_code: details.http_code,
-        code: details.code,
-        message: details.message,
-      },
-    });
-  }
-}
-
 async function previewRecordingCleanup(
   account: CollaborationAccount,
   services: CollaborationServices,
@@ -2131,8 +1963,7 @@ async function previewRecordingCleanup(
   const missingConfiguration = recordingStorage.getMissingConfiguration();
   if (missingConfiguration.length > 0) {
     return services.jsonResponse(503, {
-      error: "Recording storage is not configured.",
-      missing: missingConfiguration,
+      error: "Recording storage is temporarily unavailable.",
       dryRun: true,
       deleted: 0,
     });
@@ -2194,13 +2025,12 @@ async function previewRecordingCleanup(
     const assetChecks = [];
     for (const publicId of publicIds) {
       try {
-        assetChecks.push(await recordingStorage.inspectAsset(publicId));
+        const check = await recordingStorage.inspectAsset(publicId);
+        assetChecks.push({ exists: check.exists });
       } catch (error) {
         const details = getBrowserRecordingFailureDetails(error);
         assetChecks.push({
           exists: details.http_code === 404 ? false : null,
-          providerStatus: details.http_code,
-          message: details.message,
         });
       }
     }
@@ -2213,7 +2043,7 @@ async function previewRecordingCleanup(
       ? assetChecks.some((check) => check.exists === false) ? "partial" : "exists"
       : assetExists === false ? "missing" : "unknown";
 
-    let videoRoute: { works: boolean; status: number; providerStatus?: number | null; message: string };
+    let videoRoute: { works: boolean; status: number; message: string };
     try {
       const request = new Request(
         `https://localhost/api/collaboration/sessions/${encodeURIComponent(row.session_id)}/video`,
@@ -2221,28 +2051,23 @@ async function previewRecordingCleanup(
       );
       const response = await serveRecording(request, row.session_id, account, services);
       let message = response.ok ? "The video route returned playable video data." : `The video route returned HTTP ${response.status}.`;
-      let providerStatus: number | null | undefined;
       if ((response.headers.get("content-type") || "").includes("application/json")) {
         const body: unknown = await response.json();
-        if (isRecord(body)) {
-          if (typeof body.error === "string") message = body.error;
-          if (typeof body.providerStatus === "number") providerStatus = body.providerStatus;
-        }
+        if (isRecord(body) && typeof body.error === "string") message = body.error;
       } else if (response.body) {
         await response.body.cancel();
       }
       videoRoute = {
         works: response.status === 200 || response.status === 206,
         status: response.status,
-        ...(providerStatus === undefined ? {} : { providerStatus }),
         message,
       };
     } catch (error) {
-      const details = getBrowserRecordingFailureDetails(error);
+      logBrowserRecordingFailure("Recording cleanup video check", error);
       videoRoute = {
         works: false,
         status: 503,
-        message: details.message,
+        message: "Video availability could not be verified.",
       };
     }
 
@@ -2267,7 +2092,6 @@ async function previewRecordingCleanup(
       hiddenFromAdministrator: Boolean(row.recording_hidden_from_admin_at),
       assetExists,
       assetStatus,
-      assetChecks,
       videoRoute,
       cleanupCandidate,
       hasRecordingRow: Boolean(row.recording_id),
@@ -2365,8 +2189,12 @@ async function deleteAllFailedAndLegacyRecordings(
         message: "Recording entry and confirmed storage assets removed.",
       });
     } catch (error) {
-      const details = logRecordingDeleteFailure("Bulk recording cleanup", error);
-      results.push({ sessionId, status: "failed", message: details.message });
+      logRecordingDeleteFailure("Bulk recording cleanup", error);
+      results.push({
+        sessionId,
+        status: "failed",
+        message: "We couldn't delete this recording right now. Please try again or contact the admin.",
+      });
     }
   }
 
@@ -4199,13 +4027,12 @@ async function createBrowserRecordingSignature(
   if ((!liveRecording && !postClassUpload) || row.recording_purge_started_at) {
     return services.jsonResponse(409, { error: "This class is not ready to accept a browser recording." });
   }
-  const missingConfiguration = recordingStorage.getMissingConfiguration();
-  if (missingConfiguration.length > 0) {
+  if (recordingStorage.getMissingConfiguration().length > 0) {
     console.error("[browser-recording] signing unavailable: missing configuration", {
-      missing: missingConfiguration,
+      missing: recordingStorage.getMissingConfiguration(),
     });
     return services.jsonResponse(503, {
-      error: `Recording storage is not configured. Missing: ${missingConfiguration.join(", ")}.`,
+      error: "Recording upload is temporarily unavailable.",
     });
   }
   let uploadTicket;
@@ -4221,7 +4048,7 @@ async function createBrowserRecordingSignature(
         "X-Unique-Upload-Id": "{uploadId}",
       },
       method: "POST",
-      publicId: sessionId,
+      sessionId,
       response: {
         doneField: "done",
         assetIdField: "sessionId",
@@ -4229,10 +4056,9 @@ async function createBrowserRecordingSignature(
       url: `/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-range`,
     };
   } catch (error) {
-    const details = logBrowserRecordingFailure("Recording upload authorization", error);
+    logBrowserRecordingFailure("Recording upload authorization", error);
     return services.jsonResponse(503, {
       error: "The recording upload could not be started.",
-      code: details.code,
     });
   }
   const storedAsset = await services.pool.query(
@@ -4412,13 +4238,12 @@ async function completeBrowserRecording(
       !["uploading", "failed", "ready"].includes(session.recording_status)) {
     return services.jsonResponse(409, { error: "This class is not ready to complete a browser recording." });
   }
-  const missingConfiguration = recordingStorage.getMissingConfiguration();
-  if (missingConfiguration.length > 0) {
+  if (recordingStorage.getMissingConfiguration().length > 0) {
     console.error("[browser-recording] finalization unavailable: missing configuration", {
-      missing: missingConfiguration,
+      missing: recordingStorage.getMissingConfiguration(),
     });
     return services.jsonResponse(503, {
-      error: `Recording storage is not configured. Missing: ${missingConfiguration.join(", ")}.`,
+      error: "The recording could not be processed. Please try again or contact the admin.",
     });
   }
 
@@ -4427,15 +4252,9 @@ async function completeBrowserRecording(
   try {
     uploaded = await recordingStorage.verifyAsset(publicId);
   } catch (error) {
-    const details = logBrowserRecordingFailure("Cloudinary asset verification", error);
+    logBrowserRecordingFailure("Recording asset verification", error);
     return services.jsonResponse(503, {
-      error: `${details.provider} asset verification failed: ${details.message}`,
-      code: details.code,
-      providerError: {
-        name: details.name,
-        http_code: details.http_code,
-        message: details.message,
-      },
+      error: "The recording could not be processed. Please try again or contact the admin.",
     });
   }
   if (!uploaded) {
@@ -4866,10 +4685,6 @@ export async function handleCollaborationRequest(
       return services.jsonResponse(401, { error: "Sign in with an active account to continue." });
     }
 
-    if (pathname === "/api/collaboration/admin/cloudinary-health") {
-      if (request.method !== "GET") return services.jsonResponse(405, { error: "Method not allowed." });
-      return await checkCloudinaryHealth(account, services);
-    }
     if (pathname === "/api/collaboration/admin/recording-cleanup-preview") {
       if (request.method !== "GET") return services.jsonResponse(405, { error: "Method not allowed." });
       return await previewRecordingCleanup(account, services);
@@ -5103,11 +4918,10 @@ export async function handleCollaborationRequest(
       ? String((error as { code: unknown }).code)
       : "";
     if (request.method === "DELETE" && segments[2] === "recordings") {
-      const details = logRecordingDeleteFailure("DELETE recording", error);
+      logRecordingDeleteFailure("DELETE recording", error);
       const schemaError = ["42703", "42P01", "42704"].includes(databaseErrorCode);
       return services.jsonResponse(schemaError ? 503 : 500, {
-        error: details.message,
-        code: details.code,
+        error: "We couldn't delete this recording right now. Please try again or contact the admin.",
         ...(schemaError ? { category: "recording_schema_out_of_date" } : {}),
       });
     }
@@ -5120,7 +4934,7 @@ export async function handleCollaborationRequest(
     }
     if (segments[2] === "sessions" &&
         ["recording-signature", "recording-range", "recording-complete"].includes(segments[4] || "")) {
-      const details = logBrowserRecordingFailure(`${request.method} ${segments[4]}`, error);
+      logBrowserRecordingFailure(`${request.method} ${segments[4]}`, error);
       const statusValue = error && typeof error === "object" && "status" in error
         ? Number((error as { status: unknown }).status)
         : NaN;
@@ -5129,7 +4943,6 @@ export async function handleCollaborationRequest(
         error: segments[4] === "recording-range"
           ? "The recording upload failed. Saved data will be retried."
           : "The recording could not be processed.",
-        code: details.code,
       });
     }
     return errorResponse(

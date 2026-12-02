@@ -1,11 +1,10 @@
 import { createHash, createHmac, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { v2 as cloudinary } from "cloudinary";
 import { after } from "next/server";
 import { Pool } from "pg";
 import type { PoolClient } from "pg";
-import { createCloudinarySignature, validateLocation } from "../../../server/location-validation.js";
+import { validateLocation } from "../../../server/location-validation.js";
 import {
   generateTemporaryPassword,
   hashPassword,
@@ -71,6 +70,7 @@ import {
   purgeExpiredRecordingTrash,
   restoreRecordingFromTrash,
 } from "../../../server/recording-trash.js";
+import { recordingStorage } from "../../../server/recording-storage.js";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -536,7 +536,7 @@ function serializeLocation(row: LocationRow) {
     region: row.region,
     address: row.address,
     description: row.description,
-    imageUrl: row.image_url,
+    imageUrl: publicMediaUrl(row.image_url),
     isActive: row.is_active,
     sortOrder: row.sort_order,
   };
@@ -546,15 +546,6 @@ function validatedBody(body: Record<string, unknown>) {
   const result = validateLocation(body, process.env.CLOUDINARY_CLOUD_NAME);
   if (result.error) return { error: result.error };
   return { location: result.location as LocationInput };
-}
-
-function isCloudinaryConfigured(): boolean {
-  return Boolean(
-    process.env.CLOUDINARY_CLOUD_NAME &&
-      process.env.CLOUDINARY_API_KEY &&
-      process.env.CLOUDINARY_API_SECRET &&
-      process.env.CLOUDINARY_UPLOAD_PRESET,
-  );
 }
 
 function serializeUser(user: UserRow) {
@@ -596,6 +587,7 @@ async function getSiteSettings(): Promise<Response> {
       if (row.key === "flyer_image_url") settings.flyerImageUrl = row.value;
       if (row.key === "flyer_date_text") settings.flyerDateText = row.value;
     }
+    settings.flyerImageUrl = publicMediaUrl(settings.flyerImageUrl);
     return jsonResponse(200, settings);
   } catch (error) {
     safeLogFailure("Website settings lookup", error);
@@ -621,7 +613,7 @@ async function listFlyerHistory(): Promise<Response> {
     );
     return jsonResponse(200, result.rows.map((row) => ({
       id: row.id,
-      imageUrl: row.image_url,
+      imageUrl: publicMediaUrl(row.image_url),
       flyerDateText: row.flyer_date_text,
       savedAt: row.saved_at,
       changedBy: row.changed_by_name || "TGF Group administrator",
@@ -1313,11 +1305,7 @@ async function getAdminOverview(): Promise<Response> {
       })),
       integrations: {
         browserRecording: {
-          configured: [
-            "CLOUDINARY_CLOUD_NAME",
-            "CLOUDINARY_API_KEY",
-            "CLOUDINARY_API_SECRET",
-          ].every((name) => Boolean(process.env[name]?.trim())),
+          configured: recordingStorage.getMissingConfiguration().length === 0,
         },
       },
     });
@@ -1899,7 +1887,7 @@ function serializeBoardMember(member: BoardMemberRow) {
     positionTitle: member.position_title,
     hierarchyGroup: member.hierarchy_group,
     biography: member.biography,
-    photoUrl: member.photo_url,
+    photoUrl: publicMediaUrl(member.photo_url),
     sortOrder: member.sort_order,
     isActive: member.is_active,
   };
@@ -3016,20 +3004,6 @@ async function fetchPrivateCloudinaryAsset(
   return upstream;
 }
 
-async function fetchPrivateCloudinaryHeader(publicId: string, format: string): Promise<Uint8Array> {
-  const response = await fetchPrivateCloudinaryAsset(
-    publicId,
-    format,
-    15000,
-    { Range: "bytes=0-11" },
-  );
-  const reader = response.body?.getReader();
-  if (!reader) throw Object.assign(new Error("Secure storage returned no video data."), { status: 503 });
-  const { value } = await reader.read();
-  await reader.cancel();
-  return value ? new Uint8Array(value.slice(0, 12)) : new Uint8Array();
-}
-
 async function validatePrivateUpload(
   file: File,
   allowMedia = false,
@@ -3064,7 +3038,8 @@ async function uploadPrivateCloudinaryFile(
   file: File,
   userId: string,
   category: "payment-proofs" | "learning-materials" | "message-attachments" |
-    "course-submissions" | "capstone-submissions" | "career-applications" | "teacher-profiles",
+    "course-submissions" | "capstone-submissions" | "career-applications" | "teacher-profiles" |
+    "public-media",
   validatedFile?: { contentType: string; format: string; filename: string },
 ): Promise<{ publicId: string; format: string }> {
   const { contentType, format, filename } = validatedFile || await validatePrivateUpload(file);
@@ -3156,6 +3131,164 @@ async function destroyPrivateCloudinaryAsset(publicId: string): Promise<boolean>
   } catch (error) {
     safeLogFailure("Private Cloudinary cleanup", error);
     return false;
+  }
+}
+
+function publicMediaUrl(value: string): string {
+  if (!value || value.startsWith("/api/public/media/") || value.startsWith("/TWO/")) return value;
+  try {
+    const url = new URL(value);
+    if (url.protocol === "https:" && url.hostname === "res.cloudinary.com") {
+      const digest = createHash("sha256").update(value).digest("hex");
+      return `/api/public/media/legacy/${digest}`;
+    }
+  } catch {
+    return value;
+  }
+  return value;
+}
+
+function collectImageUrls(value: unknown, urls: string[] = []): string[] {
+  if (Array.isArray(value)) {
+    for (const item of value) collectImageUrls(item, urls);
+    return urls;
+  }
+  if (!value || typeof value !== "object") return urls;
+  for (const [key, nested] of Object.entries(value)) {
+    if (key === "imageUrl" && typeof nested === "string") urls.push(nested);
+    else collectImageUrls(nested, urls);
+  }
+  return urls;
+}
+
+function publicContentWithMediaUrls(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(publicContentWithMediaUrls);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, nested]) => [
+      key,
+      key === "imageUrl" && typeof nested === "string"
+        ? publicMediaUrl(nested)
+        : publicContentWithMediaUrls(nested),
+    ]),
+  );
+}
+
+async function findLegacyPublicMediaUrl(digest: string): Promise<string | null> {
+  const result = await pool.query<{ url: string }>(
+    `SELECT image_url AS url FROM tgf_locations
+     WHERE image_url LIKE 'https://res.cloudinary.com/%'
+     UNION ALL
+     SELECT photo_url AS url FROM tgf_board_members
+     WHERE photo_url LIKE 'https://res.cloudinary.com/%'
+     UNION ALL
+     SELECT value AS url FROM tgf_site_settings
+     WHERE key = 'flyer_image_url' AND value LIKE 'https://res.cloudinary.com/%'
+     UNION ALL
+     SELECT image_url AS url FROM tgf_flyer_history
+     WHERE image_url LIKE 'https://res.cloudinary.com/%'`,
+  );
+  const candidates = result.rows.map((row) => row.url);
+  const corporateContent = await pool.query<{ content: unknown }>(
+    "SELECT content FROM tgf_corporate_site_content WHERE singleton = TRUE",
+  );
+  for (const content of corporateContent.rows) {
+    candidates.push(...collectImageUrls(content.content));
+  }
+  return candidates.find((url) =>
+    createHash("sha256").update(url).digest("hex") === digest) || null;
+}
+
+async function servePublicMedia(assetId: string): Promise<Response> {
+  try {
+    await ensureSchema();
+    let response: Response;
+    let contentType: string;
+    if (/^[0-9a-f-]{36}$/i.test(assetId)) {
+      const result = await pool.query<{ storage_public_id: string; format: string; content_type: string }>(
+        `SELECT storage_public_id, format, content_type
+         FROM tgf_public_media_assets WHERE id = $1`,
+        [assetId],
+      );
+      const asset = result.rows[0];
+      if (!asset) return jsonResponse(404, { error: "Image unavailable." });
+      response = await fetchPrivateCloudinaryAsset(asset.storage_public_id, asset.format);
+      contentType = asset.content_type;
+    } else if (/^[a-f0-9]{64}$/i.test(assetId)) {
+      const sourceUrl = await findLegacyPublicMediaUrl(assetId);
+      if (!sourceUrl) return jsonResponse(404, { error: "Image unavailable." });
+      const parsed = new URL(sourceUrl);
+      if (parsed.protocol !== "https:" || parsed.hostname !== "res.cloudinary.com") {
+        return jsonResponse(404, { error: "Image unavailable." });
+      }
+      response = await fetch(sourceUrl, { signal: AbortSignal.timeout(15000), redirect: "manual" });
+      if (!response.ok) return jsonResponse(404, { error: "Image unavailable." });
+      contentType = response.headers.get("content-type")?.split(";")[0] || "";
+      if (!["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"].includes(contentType)) {
+        await response.body?.cancel();
+        return jsonResponse(404, { error: "Image unavailable." });
+      }
+    } else {
+      return jsonResponse(404, { error: "Image unavailable." });
+    }
+
+    const headers = new Headers({
+      "Cache-Control": "public, max-age=3600",
+      "Content-Type": contentType,
+      "X-Content-Type-Options": "nosniff",
+    });
+    const contentLength = response.headers.get("content-length");
+    if (contentLength && /^\d+$/.test(contentLength) && Number(contentLength) <= 15 * 1024 * 1024) {
+      headers.set("Content-Length", contentLength);
+    }
+    return new Response(response.body, { status: 200, headers });
+  } catch (error) {
+    safeLogFailure("Public image delivery", error);
+    return jsonResponse(404, { error: "Image unavailable." });
+  }
+}
+
+async function uploadAdminPublicMedia(
+  request: Request,
+  administrator: UserSessionRow,
+): Promise<Response> {
+  let uploaded: { publicId: string; format: string } | null = null;
+  try {
+    await ensureSchema();
+    const form = await request.formData();
+    const file = form.get("file");
+    const mediaGroup = form.get("folder");
+    if (!(file instanceof File) ||
+        typeof mediaGroup !== "string" ||
+        !["locations", "flyers", "board"].includes(mediaGroup)) {
+      return jsonResponse(400, { error: "Choose an image and a valid image category." });
+    }
+    const validated = await validatePrivateUpload(file, true, MAX_PRIVATE_UPLOAD_BYTES);
+    if (!["image/jpeg", "image/png", "image/webp"].includes(validated.contentType)) {
+      return jsonResponse(400, { error: "Choose a JPG, PNG or WebP image smaller than 10 MB." });
+    }
+    uploaded = await uploadPrivateCloudinaryFile(file, administrator.id, "public-media", validated);
+    const id = randomUUID();
+    await pool.query(
+      `INSERT INTO tgf_public_media_assets
+         (id, storage_public_id, format, content_type, media_group, uploaded_by)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [id, uploaded.publicId, uploaded.format, validated.contentType, mediaGroup, administrator.id],
+    );
+    uploaded = null;
+    return jsonResponse(201, { imageUrl: `/api/public/media/${id}` });
+  } catch (error) {
+    if (uploaded) await destroyPrivateCloudinaryAsset(uploaded.publicId);
+    safeLogFailure("Public image upload", error);
+    if (error && typeof error === "object" && "status" in error) {
+      const status = Number((error as { status: unknown }).status);
+      if (status >= 400 && status <= 599) {
+        return jsonResponse(status, {
+          error: error instanceof Error ? error.message : "The image could not be uploaded.",
+        });
+      }
+    }
+    return jsonResponse(503, { error: "The image could not be uploaded right now. Please try again." });
   }
 }
 
@@ -3336,7 +3469,7 @@ async function getCorporateSiteContent(): Promise<Response> {
       return jsonResponse(503, { error: "Published corporate website content is invalid." });
     }
     return jsonResponse(200, {
-      content: validation.content,
+      content: publicContentWithMediaUrls(validation.content),
       updatedAt: saved?.updated_at ?? null,
     });
   } catch (error) {
@@ -3371,7 +3504,7 @@ async function handleAdminCorporateSiteContent(request: Request): Promise<Respon
         return jsonResponse(503, { error: "Published corporate website content is invalid." });
       }
       return jsonResponse(200, {
-        content: validation.content,
+        content: publicContentWithMediaUrls(validation.content),
         updatedAt: saved?.updated_at ?? null,
       });
     }
@@ -3399,7 +3532,7 @@ async function handleAdminCorporateSiteContent(request: Request): Promise<Respon
       [JSON.stringify(validation.content), administrator.id === "super-admin" ? null : administrator.id],
     );
     return jsonResponse(200, {
-      content: validation.content,
+      content: publicContentWithMediaUrls(validation.content),
       message: "Corporate website content published.",
     });
   } catch (error) {
@@ -5329,210 +5462,6 @@ async function submitTeacherCourseContent(
     }
     safeLogFailure("Course content submission", error);
     return jsonResponse(503, { error: "The course content could not be submitted." });
-  }
-}
-
-function getCourseVideoContentType(format: string): string | null {
-  return ({
-    mp4: "video/mp4",
-    mov: "video/quicktime",
-    webm: "video/webm",
-  } as Record<string, string>)[format] || null;
-}
-
-async function createTeacherCourseVideoUploadSignature(
-  request: Request,
-  teacher: UserSessionRow,
-): Promise<Response> {
-  try {
-    const body = await readJson(request);
-    const format = typeof body.format === "string" ? body.format.toLowerCase() : "";
-    if (!getCourseVideoContentType(format)) {
-      return jsonResponse(400, { error: "Choose an MP4, MOV or WebM video." });
-    }
-    const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
-    const apiKey = process.env.CLOUDINARY_API_KEY;
-    const apiSecret = process.env.CLOUDINARY_API_SECRET;
-    if (!cloudName || !apiKey || !apiSecret) {
-      return jsonResponse(503, { error: "Private video storage is not configured." });
-    }
-    await ensureSchema();
-    const assignment = await pool.query(
-      `SELECT 1 FROM tgf_programme_teachers assigned
-       JOIN tgf_programmes programme ON programme.id = assigned.programme_id
-       WHERE assigned.teacher_id = $1 AND programme.is_active = TRUE LIMIT 1`,
-      [teacher.id],
-    );
-    if (!assignment.rowCount) {
-      return jsonResponse(403, { error: "An active course must be assigned before submitting course content." });
-    }
-    const timestamp = Math.floor(Date.now() / 1000);
-    const publicId = `tgfvp/private/course-submissions/${teacher.id}/${randomUUID()}.${format}`;
-    const parameters = {
-      public_id: publicId,
-      timestamp: String(timestamp),
-      type: "authenticated",
-    };
-    return jsonResponse(200, {
-      cloudName,
-      apiKey,
-      timestamp,
-      publicId,
-      format,
-      signature: cloudinaryParameterSignature(parameters),
-    });
-  } catch (error) {
-    if (error && typeof error === "object" && "status" in error) {
-      const status = Number((error as { status: unknown }).status);
-      if (status) return jsonResponse(status, {
-        error: error instanceof Error ? error.message : "The upload request is invalid.",
-      });
-    }
-    safeLogFailure("Course video upload signature", error);
-    return jsonResponse(503, { error: "A secure video upload could not be started." });
-  }
-}
-
-async function completeTeacherCourseVideoUpload(
-  request: Request,
-  teacher: UserSessionRow,
-): Promise<Response> {
-  let uploadedPublicId = "";
-  try {
-    const body = await readJson(request);
-    const title = typeof body.title === "string" ? body.title.trim() : "";
-    const originalFilename = typeof body.originalFilename === "string"
-      ? path.basename(body.originalFilename.replace(/[\\\u0000-\u001f\u007f]/g, "/")).slice(0, 200)
-      : "";
-    const format = typeof body.format === "string" ? body.format.toLowerCase() : "";
-    const publicId = typeof body.publicId === "string" ? body.publicId : "";
-    const fileSize = Number(body.fileSize);
-    const durationSeconds = Number(body.durationSeconds);
-    const publicIdPattern = new RegExp(
-      `^tgfvp/private/course-submissions/${teacher.id}/[0-9a-f-]{36}\\.(mp4|mov|webm)$`,
-      "i",
-    );
-    if (title.length < 2 || title.length > 120 || !originalFilename) {
-      return jsonResponse(400, { error: "Enter a course content title and valid video filename." });
-    }
-    if (!["mp4", "mov", "webm"].includes(format) || !getCourseVideoContentType(format) ||
-        !publicIdPattern.test(publicId)) {
-      return jsonResponse(400, { error: "The video upload details are invalid." });
-    }
-    uploadedPublicId = publicId;
-    if (!publicId.endsWith(`.${format}`) || !Number.isInteger(fileSize) ||
-        fileSize < 1 || fileSize > MAX_COURSE_VIDEO_UPLOAD_BYTES ||
-        !Number.isInteger(durationSeconds) || durationSeconds < 1 || durationSeconds > 86400) {
-      return jsonResponse(400, { error: "Videos must be 100 MB or smaller and between 1 second and 24 hours long." });
-    }
-    await ensureSchema();
-    const assignment = await pool.query<{ programme_id: string }>(
-      `SELECT assigned.programme_id
-       FROM tgf_programme_teachers assigned
-       JOIN tgf_programmes programme ON programme.id = assigned.programme_id
-       WHERE assigned.teacher_id = $1 AND programme.is_active = TRUE
-       ORDER BY programme.sort_order, lower(programme.title)
-       LIMIT 1`,
-      [teacher.id],
-    );
-    if (!assignment.rowCount) {
-      await destroyPrivateCloudinaryAsset(uploadedPublicId);
-      return jsonResponse(403, { error: "An active course must be assigned before submitting course content." });
-    }
-
-    const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
-    const apiKey = process.env.CLOUDINARY_API_KEY;
-    const apiSecret = process.env.CLOUDINARY_API_SECRET;
-    if (!cloudName || !apiKey || !apiSecret) {
-      return jsonResponse(503, { error: "Private video storage is not configured." });
-    }
-    cloudinary.config({ cloud_name: cloudName, api_key: apiKey, api_secret: apiSecret, secure: true });
-    let asset: unknown;
-    try {
-      asset = await cloudinary.api.resource(publicId, {
-        resource_type: "raw",
-        type: "authenticated",
-      });
-    } catch (error) {
-      safeLogFailure("Course video upload verification", error);
-      return jsonResponse(503, { error: "Secure storage could not verify the uploaded video. Try again." });
-    }
-    const metadataErrors = getPrivateCloudinaryUploadMismatches(asset, publicId, fileSize);
-    if (metadataErrors.length ||
-        !asset || typeof asset !== "object" ||
-        !("format" in asset) || asset.format !== format) {
-      safeLogFailure(
-        "Course video upload verification",
-        Object.assign(new Error("Unexpected asset metadata"), {
-          code: metadataErrors.join("_") || "format",
-        }),
-      );
-      await destroyPrivateCloudinaryAsset(publicId);
-      return jsonResponse(422, { error: "The uploaded video could not be verified. Please try uploading it again." });
-    }
-    const contentType = getCourseVideoContentType(format);
-    const fileHeader = await fetchPrivateCloudinaryHeader(publicId, format);
-    if (!getPrivateFileType(`.${format}`, contentType, fileHeader, true)) {
-      await destroyPrivateCloudinaryAsset(publicId);
-      return jsonResponse(422, { error: "The uploaded file is not a valid video. Please choose an MP4, MOV or WebM file." });
-    }
-
-    const result = await pool.query<{ id: string }>(
-      `INSERT INTO tgf_course_submissions
-         (programme_id, teacher_id, title, original_filename, content_type, file_size,
-          cloudinary_public_id, cloudinary_format, duration_seconds)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-      [assignment.rows[0].programme_id, teacher.id, title, originalFilename,
-        contentType, fileSize, publicId, format, durationSeconds],
-    );
-    uploadedPublicId = "";
-    return jsonResponse(201, {
-      submitted: true,
-      id: result.rows[0].id,
-      reviewStatus: "pending",
-    });
-  } catch (error) {
-    if (uploadedPublicId) await destroyPrivateCloudinaryAsset(uploadedPublicId);
-    if (error && typeof error === "object" && "status" in error) {
-      const status = Number((error as { status: unknown }).status);
-      if (status) return jsonResponse(status, {
-        error: error instanceof Error ? error.message : "The course video is invalid.",
-      });
-    }
-    safeLogFailure("Course video submission", error);
-    return jsonResponse(503, { error: "The course video could not be submitted." });
-  }
-}
-
-async function cancelTeacherCourseVideoUpload(
-  request: Request,
-  teacher: UserSessionRow,
-): Promise<Response> {
-  try {
-    const body = await readJson(request);
-    const publicId = typeof body.publicId === "string" ? body.publicId : "";
-    const publicIdPattern = new RegExp(
-      `^tgfvp/private/course-submissions/${teacher.id}/[0-9a-f-]{36}\\.(mp4|mov|webm)$`,
-      "i",
-    );
-    if (!publicIdPattern.test(publicId)) {
-      return jsonResponse(400, { error: "The video upload reference is invalid." });
-    }
-    await ensureSchema();
-    const saved = await pool.query(
-      "SELECT 1 FROM tgf_course_submissions WHERE cloudinary_public_id = $1 AND teacher_id = $2",
-      [publicId, teacher.id],
-    );
-    if (saved.rowCount) {
-      return jsonResponse(409, { error: "This video has already been submitted. Delete it from your submissions list." });
-    }
-    if (!(await destroyPrivateCloudinaryAsset(publicId))) {
-      return jsonResponse(503, { error: "The incomplete video upload could not be removed from secure storage." });
-    }
-    return jsonResponse(200, { deleted: true });
-  } catch (error) {
-    safeLogFailure("Incomplete course video cleanup", error);
-    return jsonResponse(503, { error: "The incomplete video upload could not be removed." });
   }
 }
 
@@ -7851,6 +7780,16 @@ async function serveMessageAttachment(request: Request, attachmentId: string): P
 async function handleRequest(request: Request): Promise<Response> {
   const { pathname } = new URL(request.url);
   const segments = pathname.split("/").filter(Boolean);
+  if (segments.length === 4 &&
+      segments.slice(0, 3).join("/") === "api/public/media" &&
+      request.method === "GET") {
+    return servePublicMedia(segments[3]);
+  }
+  if (segments.length === 5 &&
+      segments.slice(0, 4).join("/") === "api/public/media/legacy" &&
+      request.method === "GET") {
+    return servePublicMedia(segments[4]);
+  }
   const collaborationResponse = await handleCollaborationRequest(request, {
     pool,
     ensureSchema,
@@ -8097,41 +8036,6 @@ async function handleRequest(request: Request): Promise<Response> {
         : submitLearningMaterial(request, teacher);
     } catch (error) {
       safeLogFailure("Teacher materials access check", error);
-      return jsonResponse(503, { error: "Your teaching access could not be verified." });
-    }
-  }
-
-  if (pathname === "/api/teacher/course-submissions/upload-signature" && request.method === "POST") {
-    if (!hasSameOrigin(request)) {
-      return jsonResponse(403, { error: "This request must come from the TGFVP website." });
-    }
-    try {
-      const teacher = await requireTeacher(request);
-      if (!teacher || teacher.role !== "teacher") {
-        return jsonResponse(403, { error: "Teacher access is required." });
-      }
-      return createTeacherCourseVideoUploadSignature(request, teacher);
-    } catch (error) {
-      safeLogFailure("Teacher course video upload signature access check", error);
-      return jsonResponse(503, { error: "Your teaching access could not be verified." });
-    }
-  }
-
-  if (pathname === "/api/teacher/course-submissions/upload" &&
-      (request.method === "POST" || request.method === "DELETE")) {
-    if (!hasSameOrigin(request)) {
-      return jsonResponse(403, { error: "This request must come from the TGFVP website." });
-    }
-    try {
-      const teacher = await requireTeacher(request);
-      if (!teacher || teacher.role !== "teacher") {
-        return jsonResponse(403, { error: "Teacher access is required." });
-      }
-      return request.method === "POST"
-        ? completeTeacherCourseVideoUpload(request, teacher)
-        : cancelTeacherCourseVideoUpload(request, teacher);
-    } catch (error) {
-      safeLogFailure("Teacher course video upload access check", error);
       return jsonResponse(503, { error: "Your teaching access could not be verified." });
     }
   }
@@ -8901,8 +8805,8 @@ async function handleRequest(request: Request): Promise<Response> {
 
   const isAdminLocationCollection =
     segments.length === 3 && segments.join("/") === "api/admin/locations";
-  const isCloudinarySignature =
-    segments.length === 3 && segments.join("/") === "api/admin/cloudinary-signature";
+  const isAdminMediaUpload =
+    segments.length === 3 && segments.join("/") === "api/admin/media-upload";
   const isAdminSiteSettings =
     segments.length === 3 && segments.join("/") === "api/admin/site-settings";
   const isAdminOverview = segments.length === 3 && segments.join("/") === "api/admin/overview";
@@ -8914,7 +8818,7 @@ async function handleRequest(request: Request): Promise<Response> {
   const isAdminPendingAccounts = segments.length === 3 && segments.join("/") === "api/admin/pending-accounts";
   const isAdminStudents = segments.length === 3 && segments.join("/") === "api/admin/students";
   if (
-    isCloudinarySignature ||
+    isAdminMediaUpload ||
     isAdminLocationCollection ||
     isAdminSiteSettings ||
     isAdminOverview ||
@@ -8942,47 +8846,11 @@ async function handleRequest(request: Request): Promise<Response> {
       return jsonResponse(403, { error: "An administrator account is required to continue." });
     }
 
-    if (isCloudinarySignature && request.method === "POST") {
+    if (isAdminMediaUpload && request.method === "POST") {
       if (!hasSameOrigin(request)) {
         return jsonResponse(403, { error: "This request must come from the TGFVP website." });
       }
-      if (!isCloudinaryConfigured()) {
-        return jsonResponse(503, {
-          error: "Photo uploads are not configured on the server.",
-        });
-      }
-      let uploadRequest: Record<string, unknown>;
-      try {
-        uploadRequest = await readJson(request);
-      } catch (error) {
-        const status =
-          error && typeof error === "object" && "status" in error
-            ? Number((error as { status: unknown }).status)
-            : 400;
-        return jsonResponse(status, {
-          error: error instanceof Error ? error.message : "The upload request is invalid.",
-        });
-      }
-      const allowedFolders = ["tgfvp/locations", "tgfvp/flyers", "tgfvp/board"];
-      const folder =
-        typeof uploadRequest.folder === "string" && allowedFolders.includes(uploadRequest.folder)
-          ? uploadRequest.folder
-          : "tgfvp/locations";
-      const timestamp = Math.floor(Date.now() / 1000);
-      const uploadPreset = process.env.CLOUDINARY_UPLOAD_PRESET as string;
-      return jsonResponse(200, {
-        cloudName: process.env.CLOUDINARY_CLOUD_NAME,
-        apiKey: process.env.CLOUDINARY_API_KEY,
-        timestamp,
-        folder,
-        uploadPreset,
-        signature: createCloudinarySignature({
-          folder,
-          timestamp,
-          uploadPreset,
-          apiSecret: process.env.CLOUDINARY_API_SECRET as string,
-        }),
-      });
+      return uploadAdminPublicMedia(request, administrator);
     }
 
     if (isAdminSiteSettings && request.method === "GET") {
@@ -9295,40 +9163,6 @@ async function handleRequest(request: Request): Promise<Response> {
     } catch (error) {
       safeLogFailure("Teacher profile access check", error);
       return jsonResponse(503, { error: "Your teacher access could not be verified." });
-    }
-  }
-
-  if (pathname === "/api/teacher/profile-photo-signature" && request.method === "POST") {
-    if (!hasSameOrigin(request)) {
-      return jsonResponse(403, { error: "This request must come from the TGFVP website." });
-    }
-    try {
-      const teacher = await requireTeacher(request);
-      if (!teacher || teacher.role !== "teacher") {
-        return jsonResponse(403, { error: "Teacher access is required." });
-      }
-      if (!isCloudinaryConfigured()) {
-        return jsonResponse(503, { error: "Profile photo uploads are not configured." });
-      }
-      const timestamp = Math.floor(Date.now() / 1000);
-      const folder = `tgfvp/teacher-profiles/${teacher.id}`;
-      const uploadPreset = process.env.CLOUDINARY_UPLOAD_PRESET as string;
-      return jsonResponse(200, {
-        cloudName: process.env.CLOUDINARY_CLOUD_NAME,
-        apiKey: process.env.CLOUDINARY_API_KEY,
-        timestamp,
-        folder,
-        uploadPreset,
-        signature: createCloudinarySignature({
-          folder,
-          timestamp,
-          uploadPreset,
-          apiSecret: process.env.CLOUDINARY_API_SECRET as string,
-        }),
-      });
-    } catch (error) {
-      safeLogFailure("Teacher profile photo upload authorization", error);
-      return jsonResponse(503, { error: "Your profile photo upload could not be authorized." });
     }
   }
 

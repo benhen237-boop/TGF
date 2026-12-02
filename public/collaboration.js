@@ -1340,8 +1340,12 @@
         });
         await loadRecordings();
         if (result.message) showRecordingNotice(result.message);
-      } catch (error) {
-        card.append(element("p", "admin-message is-error", error.message));
+      } catch {
+        card.append(element(
+          "p",
+          "admin-message is-error",
+          "We couldn't delete this recording right now. Please try again or contact the admin.",
+        ));
         deleteButton.disabled = false;
       }
     });
@@ -1516,18 +1520,21 @@
       const deleteButton = element("button", "small-action small-action-danger", "Delete recording");
       deleteButton.type = "button";
       deleteButton.addEventListener("click", async () => {
-        if (!window.confirm(
-          "Remove this recording from your dashboard? The server will refuse if a stored video exists or cannot be checked. Stored files and local browser chunks are never deleted by this action.",
-        )) return;
+        if (!window.confirm("Delete this recording? An admin can restore it from Trash.")) return;
         deleteButton.disabled = true;
         try {
-          await request(`/api/collaboration/recordings/${encodeURIComponent(item.sessionId)}`, {
+          const result = await request(`/api/collaboration/recordings/${encodeURIComponent(item.sessionId)}`, {
             method: "DELETE",
             body: JSON.stringify({}),
           });
           await loadRecordings();
-        } catch (error) {
-          card.append(element("p", "admin-message is-error", error.message));
+          showRecordingNotice(result.message || "Recording deleted.");
+        } catch {
+          card.append(element(
+            "p",
+            "admin-message is-error",
+            "We couldn't delete this recording right now. Please try again or contact the admin.",
+          ));
           deleteButton.disabled = false;
         }
       });

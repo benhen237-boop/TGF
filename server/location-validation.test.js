@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { createCloudinarySignature, validateLocation } from "./location-validation.js";
+import { validateLocation } from "./location-validation.js";
 import {
   getPrivateCloudinaryUploadMismatches,
   getPrivateFileType,
@@ -64,7 +63,12 @@ test("rejects missing cities, oversized fields, and invalid ordering", () => {
   assert.ok(validateLocation({ ...validLocation, isActive: "true" }, "cloud").error);
 });
 
-test("accepts HTTPS images only from the configured Cloudinary account", () => {
+test("accepts first-party image routes and legacy images only from the configured account", () => {
+  const proxiedImageUrl = "/api/public/media/123e4567-e89b-12d3-a456-426614174000";
+  assert.equal(
+    validateLocation({ ...validLocation, imageUrl: proxiedImageUrl }, "demo-cloud").location.imageUrl,
+    proxiedImageUrl,
+  );
   const imageUrl = "https://res.cloudinary.com/demo-cloud/image/upload/v1/tgfvp/locations/buea.jpg";
   assert.equal(
     validateLocation({ ...validLocation, imageUrl }, "demo-cloud").location.imageUrl,
@@ -79,32 +83,6 @@ test("accepts HTTPS images only from the configured Cloudinary account", () => {
   );
   assert.ok(
     validateLocation({ ...validLocation, imageUrl: "javascript:alert(1)" }, "demo-cloud").error,
-  );
-});
-
-test("creates Cloudinary's signed-upload SHA-1 signature from sorted parameters", () => {
-  const apiSecret = "test-secret";
-  const expected = createHash("sha1")
-    .update(`folder=tgfvp/locations&timestamp=1700000000&upload_preset=test-upload-preset${apiSecret}`)
-    .digest("hex");
-  assert.equal(
-    createCloudinarySignature({
-      folder: "tgfvp/locations",
-      timestamp: 1700000000,
-      uploadPreset: "test-upload-preset",
-      apiSecret,
-    }),
-    expected,
-  );
-  assert.throws(
-    () =>
-      createCloudinarySignature({
-        folder: "tgfvp/locations",
-        timestamp: 1.5,
-        uploadPreset: "test-upload-preset",
-        apiSecret,
-      }),
-    TypeError,
   );
 });
 
@@ -275,6 +253,13 @@ test("validates resumption dates, readable colors, and account-owned flyer URLs"
       .settings.flyerImageUrl,
     SITE_SETTING_DEFAULTS.flyerImageUrl,
   );
+  assert.equal(
+    validateSiteSettings({
+      ...valid,
+      flyerImageUrl: "/api/public/media/legacy/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    }, "demo-cloud").settings.flyerImageUrl,
+    "/api/public/media/legacy/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  );
   assert.equal(isValidAccentColor("#F47D20"), true);
   assert.equal(isValidAccentColor("#FFFFFF"), false);
   assert.ok(validateSiteSettings({ ...valid, resumptionDate: "2027-02-30" }, "demo-cloud").error);
@@ -300,6 +285,13 @@ test("validates hierarchical board profiles and TGF-owned photos", () => {
     isActive: true,
   };
   assert.equal(validateBoardMember(member, "demo-cloud").member.fullName, "Board Member");
+  assert.equal(
+    validateBoardMember({
+      ...member,
+      photoUrl: "/api/public/media/123e4567-e89b-12d3-a456-426614174000",
+    }, "demo-cloud").member.photoUrl,
+    "/api/public/media/123e4567-e89b-12d3-a456-426614174000",
+  );
   assert.equal(getBoardGroups()[0], "Board of Directors");
   assert.ok(validateBoardMember({ ...member, hierarchyGroup: "Unlisted" }, "demo-cloud").error);
   assert.ok(

@@ -1,3 +1,5 @@
+import { isPublicMediaReference } from "./public-media.js";
+
 const boardGroups = [
   "Board of Directors",
   "Executive Leadership",
@@ -20,6 +22,7 @@ function boundedText(value, label, maximum, minimum = 0) {
 
 function validImageUrl(value, cloudName) {
   if (value === "") return true;
+  if (isPublicMediaReference(value)) return true;
   if (typeof value !== "string" || value.length > 1000 || !cloudName) return false;
   try {
     const url = new URL(value);

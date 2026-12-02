@@ -176,7 +176,7 @@ interface RecordingUploadTicket {
   fileFieldName: string;
   headers: Record<string, string>;
   method: string;
-  publicId: string;
+  sessionId: string;
   response: { doneField: string; assetIdField: string };
   url: string;
 }
@@ -191,8 +191,8 @@ interface RecordingUploadSignature {
   upload?: RecordingUploadTicket;
 }
 
-const STORAGE_PROVIDER_UNAVAILABLE_NOTICE =
-  "Storage provider unavailable. Your recording is safe on this device and will upload automatically.";
+const RECORDING_UPLOAD_UNAVAILABLE_NOTICE =
+  "Recording upload is temporarily unavailable. Your recording is safe on this device and will upload automatically.";
 
 function isStorageProviderUploadError(error: unknown): boolean {
   return error instanceof Error && error.name === "RecordingStorageProviderError";
@@ -963,7 +963,7 @@ export default function LiveClassRoom() {
           upload = signature.upload || null;
           if (!upload ||
               !upload.url ||
-              !upload.publicId ||
+              !upload.sessionId ||
               !upload.method ||
               !Number.isInteger(upload.alreadyUploadedStatus) ||
               !Number.isInteger(upload.chunkSizeBytes) ||
@@ -1067,7 +1067,7 @@ export default function LiveClassRoom() {
         const uploadDurationMs = Math.max(0, Math.round(performance.now() - requestStartedAt));
         const isCompletedUpload =
           result[upload.response.doneField] === true &&
-          result[upload.response.assetIdField] === upload.publicId;
+          result[upload.response.assetIdField] === upload.sessionId;
         session = await updateRecordingQueueSession(sessionId, {
           uploadedBytes: end,
           uploadConfirmed: isCompletedUpload,
@@ -1118,7 +1118,7 @@ export default function LiveClassRoom() {
         setRecordingUploadNeedsRetry(true);
         if (!recorderIsActive) setRecordingState("saved");
         setNotice(isStorageProviderUploadError(error)
-          ? STORAGE_PROVIDER_UNAVAILABLE_NOTICE
+          ? RECORDING_UPLOAD_UNAVAILABLE_NOTICE
           : !navigator.onLine
             ? "Waiting for connection - will resume automatically."
             : `${reason} Upload will retry automatically.`);
@@ -1166,8 +1166,6 @@ export default function LiveClassRoom() {
       progress?: number;
       speedBytesPerSecond?: number;
       etaSeconds?: number | null;
-      message?: string;
-      providerUnavailable?: boolean;
     }>) => {
       if (event.data?.sessionId !== info.sessionId) return;
       if (event.data.type === "recording-uploading") {
@@ -1200,9 +1198,7 @@ export default function LiveClassRoom() {
       if (event.data.type === "recording-upload-failed") {
         setRecordingState("saved");
         setRecordingUploadNeedsRetry(true);
-        setNotice(event.data.providerUnavailable
-          ? STORAGE_PROVIDER_UNAVAILABLE_NOTICE
-          : `${event.data.message || "The recording upload failed."} Local recording chunks have been kept. Use Retry upload when ready.`);
+        setNotice(`${RECORDING_UPLOAD_UNAVAILABLE_NOTICE} Local recording chunks have been kept. Use Retry upload when ready.`);
       }
       if (event.data.type === "class-ended" || event.data.type === "class-cancelled") {
         setInfo((current) => current ? {
