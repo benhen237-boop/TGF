@@ -395,10 +395,13 @@ export default function LiveClassRoom() {
   const [recordingUploadedBytes, setRecordingUploadedBytes] = useState(0);
   const [recordingTotalBytes, setRecordingTotalBytes] = useState(0);
   const [recordingUploadNeedsRetry, setRecordingUploadNeedsRetry] = useState(false);
+  const [recordingUploadDetailsExpanded, setRecordingUploadDetailsExpanded] = useState(false);
   const [recordedChunkCount, setRecordedChunkCount] = useState(0);
   const [isOnline, setIsOnline] = useState(true);
   const [recordingStream, setRecordingStream] = useState<MediaStream | null>(null);
   const [recordingDuration, setRecordingDuration] = useState(0);
+  const recordingUploadStatusVisible = recordingUploadActive ||
+    recordingState === "uploading" || recordingUploadNeedsRetry;
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chatMessagesRef = useRef<HTMLDivElement | null>(null);
   const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -1165,9 +1168,13 @@ export default function LiveClassRoom() {
       providerUnavailable?: boolean;
     }>) => {
       if (event.data?.sessionId !== info.sessionId) return;
-      if (event.data.type === "recording-uploading") setRecordingState("uploading");
+      if (event.data.type === "recording-uploading") {
+        setRecordingState("uploading");
+        setRecordingUploadNeedsRetry(false);
+      }
       if (event.data.type === "recording-progress") {
         setRecordingState("uploading");
+        setRecordingUploadNeedsRetry(false);
         if (typeof event.data.progress === "number") {
           setRecordingProgress(Math.max(0, Math.min(100, event.data.progress)));
         }
@@ -1190,6 +1197,7 @@ export default function LiveClassRoom() {
       }
       if (event.data.type === "recording-upload-failed") {
         setRecordingState("saved");
+        setRecordingUploadNeedsRetry(true);
         setNotice(event.data.providerUnavailable
           ? STORAGE_PROVIDER_UNAVAILABLE_NOTICE
           : `${event.data.message || "The recording upload failed."} Local recording chunks have been kept. Use Retry upload when ready.`);
@@ -1512,26 +1520,79 @@ export default function LiveClassRoom() {
               onRecordingAudioResume={setRecordingAudioResume}
             />
             {isTeacher && (recordingState !== "idle" || info.recordingStatus === "recording" || info.recordingStatus === "ready") && (
-              <span className={`${styles.recordingIndicator} livekit-recording-indicator`} role="status">
-                {recordingState === "uploading"
-                  ? `Uploading ${recordingProgress}%`
-                  : recordingState === "processing"
-                    ? "Processing"
-                  : recordingState === "ready"
-                    ? "Done"
-                    : info.recordingStatus === "ready"
-                      ? "Done"
-                    : recordingState === "saved"
-                      ? isOnline ? "Saved locally" : "Waiting for connection"
-                    : recordingState === "failed"
-                      ? "Recording unavailable"
-                      : "Recording"}
-                {recordingState === "recording" ? ` · ${formatDuration(recordingDuration)}` : ""}
-                {recordingState === "recording" && recordingUploadActive ? ` · Uploading ${recordingProgress}%` : ""}
-              </span>
+              recordingUploadStatusVisible && info.classStatus === "live"
+                ? (
+                    <div className={`${styles.recordingUploadStatus} livekit-recording-upload-status`}>
+                      <button
+                        type="button"
+                        className={`${styles.uploadToggle} ${recordingUploadNeedsRetry ? styles.uploadNeedsAttention : ""}`}
+                        aria-label={recordingUploadDetailsExpanded
+                          ? `Hide upload details (${recordingProgress}% uploaded)`
+                          : `Show upload details (${recordingProgress}% uploaded)`}
+                        aria-expanded={recordingUploadDetailsExpanded}
+                        aria-controls="recording-upload-details"
+                        onClick={() => setRecordingUploadDetailsExpanded((expanded) => !expanded)}
+                      >
+                        <span>
+                          {recordingUploadNeedsRetry
+                            ? `Upload needs attention · ${recordingProgress}%`
+                            : `Uploading ${recordingProgress}%`}
+                        </span>
+                        <progress value={recordingProgress} max={100} aria-hidden="true" />
+                      </button>
+                      <div
+                        id="recording-upload-details"
+                        className={`${styles.uploadDetails} ${recordingUploadDetailsExpanded ? styles.uploadDetailsExpanded : ""}`}
+                        aria-hidden={!recordingUploadDetailsExpanded}
+                        inert={!recordingUploadDetailsExpanded}
+                      >
+                        <p role="status">
+                          Uploading recorded data {recordingProgress}%
+                          {recordingUploadSpeed > 0 ? ` · ${formatUploadSpeed(recordingUploadSpeed)}` : ""}
+                          {recordingUploadEta !== null ? ` · ${formatUploadEta(recordingUploadEta)} to catch up` : ""}
+                        </p>
+                        <progress value={recordingProgress} max={100} aria-label="Recording upload progress" />
+                        {recordingUploadNeedsRetry && (
+                          <button
+                            type="button"
+                            onClick={() => void uploadRecordingRef.current?.(info.sessionId, true)}
+                            disabled={!isOnline}
+                          >
+                            Retry upload
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          aria-label="Minimize upload details"
+                          onClick={() => setRecordingUploadDetailsExpanded(false)}
+                        >
+                          Minimize
+                        </button>
+                      </div>
+                    </div>
+                )
+                : (
+                    <span className={`${styles.recordingIndicator} livekit-recording-indicator`} role="status">
+                      {recordingState === "uploading"
+                        ? `Uploading ${recordingProgress}%`
+                        : recordingState === "processing"
+                          ? "Processing"
+                        : recordingState === "ready"
+                          ? "Done"
+                        : info.recordingStatus === "ready"
+                            ? "Done"
+                          : recordingState === "saved"
+                            ? isOnline ? "Saved locally" : "Waiting for connection"
+                          : recordingState === "failed"
+                            ? "Recording unavailable"
+                            : "Recording"}
+                      {recordingState === "recording" ? ` · ${formatDuration(recordingDuration)}` : ""}
+                    </span>
+                )
             )}
             {isTeacher && info.classStatus === "live" &&
-              (recordingState !== "recording" || recordingUploadActive || recordingUploadNeedsRetry || !isOnline) && (
+              (recordingState !== "recording" || recordingUploadActive || recordingUploadNeedsRetry || !isOnline) &&
+              !recordingUploadStatusVisible && (
               <div className={`${styles.recordingControls} livekit-recording-controls`}>
                 {recordingState === "saved" && (
                   <>
@@ -1543,34 +1604,9 @@ export default function LiveClassRoom() {
                 {recordingState === "recording" && !isOnline && (
                   <p role="status">Waiting for connection - will resume automatically.</p>
                 )}
-                {recordingState === "recording" && recordingUploadActive && (
-                  <>
-                    <p role="status">
-                      Uploading recorded data {recordingProgress}%
-                      {recordingUploadSpeed > 0 ? ` · ${formatUploadSpeed(recordingUploadSpeed)}` : ""}
-                      {recordingUploadEta !== null ? ` · ${formatUploadEta(recordingUploadEta)} to catch up` : ""}
-                    </p>
-                    <progress value={recordingProgress} max={100} aria-label="Recording upload progress" />
-                  </>
-                )}
-                {recordingState === "recording" && recordingUploadNeedsRetry && (
-                  <button type="button" onClick={() => void uploadRecordingRef.current?.(info.sessionId, true)} disabled={!isOnline}>
-                    Retry upload
-                  </button>
-                )}
                 {recordingState === "processing" && <p role="status">Processing and attaching recording…</p>}
                 {recordingState === "ready" && <p role="status">Done. Recording uploaded and confirmed.</p>}
                 {recordingState === "failed" && <p role="status">Recording could not start. Previously saved chunks remain queued.</p>}
-                {recordingState === "uploading" && (
-                  <>
-                    <p role="status">
-                      Uploading {recordingProgress}%
-                      {recordingUploadSpeed > 0 ? ` · ${formatUploadSpeed(recordingUploadSpeed)}` : ""}
-                      {recordingUploadEta !== null ? ` · ${formatUploadEta(recordingUploadEta)}` : ""}
-                    </p>
-                    <progress value={recordingProgress} max={100} aria-label="Recording upload progress" />
-                  </>
-                )}
               </div>
             )}
           </div>

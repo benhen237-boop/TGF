@@ -1347,7 +1347,6 @@
         `Upload diagnostics: ${(Number(metrics.totalBytes) / (1024 * 1024)).toFixed(2)} MiB · ${metrics.rangeCount} ranges · sign ${seconds(metrics.signDurationMs)} · upload ${seconds(metrics.uploadDurationMs)} · finalize ${seconds(metrics.finalizeDurationMs)} · ready ${seconds(metrics.readyDurationMs)}`,
       ));
       if (metrics.notificationStatus === "failed") {
-        card.append(element("p", "admin-message is-error", "Some recording-ready notifications or emails failed; the recording itself is ready."));
         const retryNotifications = element("button", "small-action", "Retry notifications");
         retryNotifications.type = "button";
         retryNotifications.addEventListener("click", async () => {
