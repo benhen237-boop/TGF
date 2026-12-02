@@ -6684,24 +6684,6 @@ async function listTeacherClasses(teacherId: string): Promise<Response> {
   }
 }
 
-async function listTeacherLocations(): Promise<Response> {
-  try {
-    await ensureSchema();
-    const result = await pool.query<{ id: string; city: string; region: string }>(
-      `SELECT id, city, region FROM tgf_locations
-       WHERE is_active = TRUE ORDER BY sort_order, lower(city)`,
-    );
-    return jsonResponse(200, result.rows.map((location) => ({
-      id: location.id,
-      city: location.city,
-      region: location.region,
-    })));
-  } catch (error) {
-    safeLogFailure("Teacher location lookup", error);
-    return jsonResponse(503, { error: "Training locations are temporarily unavailable." });
-  }
-}
-
 async function getTeacherProfile(teacherId: string): Promise<Response> {
   try {
     await ensureSchema();
@@ -6985,69 +6967,6 @@ async function setAdminTeacherProfileVisibility(
   }
 }
 
-async function createTeacherClass(request: Request, teacherId: string): Promise<Response> {
-  try {
-    await ensureSchema();
-    const body = await readJson(request);
-    const validation = validateLiveClass(body);
-    if (validation.error || !validation.liveClass) {
-      return jsonResponse(400, { error: validation.error || "Enter valid live-class details." });
-    }
-    const liveClass = validation.liveClass;
-    if (liveClass.deliveryMode === "location") {
-      const location = await pool.query(
-        "SELECT 1 FROM tgf_locations WHERE id = $1 AND is_active = TRUE",
-        [liveClass.locationId],
-      );
-      if (!location.rowCount) return jsonResponse(400, { error: "Choose an active TGFVP training location." });
-    }
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-      const result = await client.query<LiveClassRow>(
-        `INSERT INTO tgf_live_classes
-           (teacher_id, module_id, title, starts_at, meeting_url, delivery_mode, location_id, venue)
-         SELECT $1, m.id, $3, $4, $5, $6, $7, $8
-         FROM tgf_modules m
-         JOIN tgf_programmes p ON p.id = m.programme_id AND p.is_active = TRUE
-         WHERE m.id = $2
-         RETURNING id, teacher_id, module_id, title, starts_at, meeting_url,
-                   approval_status, rejection_reason, delivery_mode, location_id, venue`,
-        [
-          teacherId,
-          liveClass.moduleId,
-          liveClass.title,
-          liveClass.startsAt,
-          liveClass.meetingUrl,
-          liveClass.deliveryMode,
-          liveClass.locationId,
-          liveClass.venue,
-        ],
-      );
-      if (!result.rows[0]) {
-        await client.query("ROLLBACK");
-        return jsonResponse(404, { error: "Select an active programme module for this class." });
-      }
-      await client.query(
-        `INSERT INTO tgf_live_class_review_history
-           (live_class_id, class_title, status, actor_user_id)
-         VALUES ($1, $2, 'pending', $3)`,
-        [result.rows[0].id, result.rows[0].title, databaseActorId(teacherId)],
-      );
-      await client.query("COMMIT");
-      return jsonResponse(201, serializeLiveClass(result.rows[0]));
-    } catch (error) {
-      await client.query("ROLLBACK");
-      throw error;
-    } finally {
-      client.release();
-    }
-  } catch (error) {
-    safeLogFailure("Live-class creation", error);
-    return jsonResponse(503, { error: "The live class could not be scheduled." });
-  }
-}
-
 async function updateTeacherClass(
   request: Request,
   teacherId: string,
@@ -7055,70 +6974,18 @@ async function updateTeacherClass(
 ): Promise<Response> {
   try {
     const body = await readJson(request);
+    if (body.isActive !== false || Object.keys(body).length !== 1) {
+      return jsonResponse(400, { error: "Only class cancellation is available here. Submit classes through the timetable." });
+    }
     await ensureSchema();
-    if (typeof body.isActive === "boolean" && body.title === undefined) {
-      const client = await pool.connect();
-      try {
-        await client.query("BEGIN");
-        const result = await client.query<{ title: string }>(
-          `UPDATE tgf_live_classes SET is_active = $3, updated_at = NOW()
-           WHERE id = $1 AND teacher_id = $2 AND deleted_at IS NULL
-           RETURNING title`,
-          [classId, teacherId, body.isActive],
-        );
-        if (!result.rowCount) {
-          await client.query("ROLLBACK");
-          return jsonResponse(404, { error: "This live class is not assigned to you." });
-        }
-        await client.query(
-          `INSERT INTO tgf_live_class_review_history
-             (live_class_id, class_title, status, actor_user_id)
-           VALUES ($1, $2, 'cancelled', $3)`,
-          [classId, result.rows[0].title, databaseActorId(teacherId)],
-        );
-        await client.query("COMMIT");
-        return jsonResponse(200, { updated: true });
-      } catch (error) {
-        await client.query("ROLLBACK");
-        throw error;
-      } finally {
-        client.release();
-      }
-    }
-    const validation = validateLiveClass(body);
-    if (validation.error || !validation.liveClass) {
-      return jsonResponse(400, { error: validation.error || "Enter valid live-class details." });
-    }
-    const liveClass = validation.liveClass;
-    if (liveClass.deliveryMode === "location") {
-      const location = await pool.query(
-        "SELECT 1 FROM tgf_locations WHERE id = $1 AND is_active = TRUE",
-        [liveClass.locationId],
-      );
-      if (!location.rowCount) return jsonResponse(400, { error: "Choose an active TGFVP training location." });
-    }
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      const result = await client.query<{ id: string; title: string }>(
-        `UPDATE tgf_live_classes
-         SET module_id = $3, title = $4, starts_at = $5, meeting_url = $6,
-             delivery_mode = $7, location_id = $8, venue = $9,
-             approval_status = 'pending', rejection_reason = '', is_active = TRUE,
-             updated_at = NOW()
+      const result = await client.query<{ title: string }>(
+        `UPDATE tgf_live_classes SET is_active = FALSE, updated_at = NOW()
          WHERE id = $1 AND teacher_id = $2 AND deleted_at IS NULL
-         RETURNING id, title`,
-        [
-          classId,
-          teacherId,
-          liveClass.moduleId,
-          liveClass.title,
-          liveClass.startsAt,
-          liveClass.meetingUrl,
-          liveClass.deliveryMode,
-          liveClass.locationId,
-          liveClass.venue,
-        ],
+         RETURNING title`,
+        [classId, teacherId],
       );
       if (!result.rowCount) {
         await client.query("ROLLBACK");
@@ -7127,11 +6994,11 @@ async function updateTeacherClass(
       await client.query(
         `INSERT INTO tgf_live_class_review_history
            (live_class_id, class_title, status, actor_user_id)
-         VALUES ($1, $2, 'pending', $3)`,
+         VALUES ($1, $2, 'cancelled', $3)`,
         [classId, result.rows[0].title, databaseActorId(teacherId)],
       );
       await client.query("COMMIT");
-      return jsonResponse(200, { updated: true, approvalStatus: "pending" });
+      return jsonResponse(200, { updated: true });
     } catch (error) {
       await client.query("ROLLBACK");
       throw error;
@@ -8407,16 +8274,15 @@ async function handleRequest(request: Request): Promise<Response> {
     }
   }
 
-  if (pathname === "/api/teacher/classes" && (request.method === "GET" || request.method === "POST")) {
-    if (request.method === "POST" && !hasSameOrigin(request)) {
-      return jsonResponse(403, { error: "This request must come from the TGFVP website." });
-    }
+  if (pathname === "/api/teacher/classes" && request.method === "POST") {
+    return jsonResponse(410, { error: "Live classes must be submitted through the timetable." });
+  }
+
+  if (pathname === "/api/teacher/classes" && request.method === "GET") {
     try {
       const teacher = await requireTeacher(request);
       if (!teacher) return jsonResponse(403, { error: "Teacher access is required." });
-      return request.method === "GET"
-        ? listTeacherClasses(teacher.id)
-        : createTeacherClass(request, teacher.id);
+      return listTeacherClasses(teacher.id);
     } catch (error) {
       safeLogFailure("Teacher live-class access check", error);
       return jsonResponse(503, { error: "Your teacher access could not be verified." });
@@ -9513,17 +9379,6 @@ async function handleRequest(request: Request): Promise<Response> {
       }
       safeLogFailure("Teacher profile photo upload", error);
       return jsonResponse(503, { error: "The profile photo could not be uploaded." });
-    }
-  }
-
-  if (pathname === "/api/teacher/locations" && request.method === "GET") {
-    try {
-      const teacher = await requireTeacher(request);
-      if (!teacher) return jsonResponse(403, { error: "Teacher access is required." });
-      return listTeacherLocations();
-    } catch (error) {
-      safeLogFailure("Teacher location access check", error);
-      return jsonResponse(503, { error: "Your teacher access could not be verified." });
     }
   }
 

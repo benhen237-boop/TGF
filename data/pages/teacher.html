@@ -134,7 +134,7 @@
               </div>
               <div class="teacher-welcome-actions">
                 <a class="button button-orange" href="#teacher-go-live">Go live now <span aria-hidden="true">↗</span></a>
-                <a class="button button-orange" href="#teacher-classes">Schedule a class <span aria-hidden="true">↗</span></a>
+                <a class="button button-orange" href="#teacher-weekly-timetable">Teaching timetable <span aria-hidden="true">↗</span></a>
                 <a class="button button-dark" href="/admin" id="teacher-admin-link" hidden>Manage courses <span aria-hidden="true">↗</span></a>
               </div>
             </header>
@@ -207,30 +207,6 @@
                 <button class="button button-orange" data-go-live-submit type="submit" disabled>Go live now</button>
               </form>
               <div class="live-class-list" id="teacher-class-list"></div>
-              <form class="admin-form teacher-class-form" id="teacher-class-form">
-                <h3 id="teacher-class-form-heading">Schedule a live class</h3>
-                <input id="teacher-class-edit-id" type="hidden">
-                <div class="admin-form-grid">
-                  <div><label for="live-module">Course module</label><select id="live-module" required></select></div>
-                  <div><label for="live-class-title">Class title</label><input id="live-class-title" maxlength="160" required></div>
-                  <div><label for="live-start-time">Start time</label><input id="live-start-time" type="datetime-local" required></div>
-                  <div>
-                    <label for="live-delivery-mode">Delivery method</label>
-                    <select id="live-delivery-mode">
-                      <option value="online">Online</option>
-                      <option value="location">TGFVP training location</option>
-                      <option value="venue">Other venue</option>
-                    </select>
-                  </div>
-                  <div data-teacher-class-field="online"><label for="live-meeting-url">Meeting link</label><input id="live-meeting-url" type="url" placeholder="https://..."></div>
-                  <div data-teacher-class-field="location" hidden><label for="live-location">Training location</label><select id="live-location"></select></div>
-                  <div data-teacher-class-field="venue" hidden><label for="live-venue">Venue details</label><input id="live-venue" maxlength="250"></div>
-                </div>
-                <p class="admin-field-hint">New and resubmitted classes remain private until approved. Learner module-access rules also apply.</p>
-                <p class="admin-message" id="teacher-class-edit-message" role="status" aria-live="polite"></p>
-                <button class="button button-orange" type="submit">Schedule class <span aria-hidden="true">↗</span></button>
-                <button class="button button-quiet" id="cancel-teacher-class-edit" type="button" hidden>Cancel edit</button>
-              </form>
             </section>
 
             <section class="student-dashboard-section" id="teacher-weekly-timetable" data-teacher-dashboard-view="teacher-weekly-timetable" data-collab-tutor-timetable aria-labelledby="teacher-weekly-timetable-title">

@@ -19,7 +19,6 @@ const teacherDashboard = document.querySelector("#teacher-dashboard");
 const teacherRoom = document.querySelector("#teacher-room");
 const teacherLiveRoom = document.querySelector("#teacher-live-room");
 const teacherProfileForm = document.querySelector("#teacher-profile-form");
-const teacherClassForm = document.querySelector("#teacher-class-form");
 const classroomSignOut = document.querySelector("#classroom-sign-out");
 const isStudentPage = Boolean(studentDashboard);
 const isTeacherPage = Boolean(teacherDashboard);
@@ -113,7 +112,6 @@ let activeStudentLiveClassId;
 let studentPresenceTimer;
 let studentPaymentStatusSnapshot = "";
 let studentPaymentRefreshInProgress = false;
-let teacherLocations = [];
 let teacherAccountRole = "";
 let teacherProfilePhotoFile = null;
 let teacherProfilePhotoPreviewUrl = "";
@@ -2088,12 +2086,11 @@ async function loadTeacherStudio() {
           requestJson("/api/teacher/daily-answers"),
         ])
       : Promise.resolve([[], [], [], []]);
-    const [modules, classes, materials, profile, locations, courseWorkflow] = await Promise.all([
+    const [modules, classes, materials, profile, courseWorkflow] = await Promise.all([
       requestJson("/api/teacher/modules"),
       requestJson("/api/teacher/classes"),
       requestJson("/api/teacher/materials"),
       profileRequest,
-      requestJson("/api/teacher/locations"),
       courseWorkflowRequest,
     ]);
     const [assignedProgrammes, courseSubmissions, capstones, dailyAnswers] = courseWorkflow;
@@ -2102,7 +2099,6 @@ async function loadTeacherStudio() {
     renderTeacherNextClass(upcomingClasses[0]);
     document.querySelector("#teacher-module-count").textContent = String(modules.length);
     document.querySelector("#teacher-material-count").textContent = String(materials.length);
-    teacherLocations = locations;
     if (profile) {
       document.querySelector("#teacher-profile-title").value = profile.title;
       document.querySelector("#teacher-profile-biography").value = profile.biography;
@@ -2118,27 +2114,6 @@ async function loadTeacherStudio() {
     } else {
       teacherProfileForm.hidden = true;
     }
-    const moduleSelect = document.querySelector("#live-module");
-    moduleSelect.replaceChildren(
-      ...modules.map((module) => {
-        const option = node("option", "", `${module.programmeTitle} · Module ${module.position}: ${module.title}`);
-        option.value = module.id;
-        return option;
-      }),
-    );
-    const scheduleButton = document.querySelector("#teacher-class-form button[type=submit]");
-    scheduleButton.disabled = modules.length === 0;
-    if (!modules.length) {
-      moduleSelect.append(node("option", "", "An administrator must add a course module first"));
-    }
-    const locationSelect = document.querySelector("#live-location");
-    const locationPlaceholder = node("option", "", locations.length ? "Choose a location" : "No active training locations");
-    locationPlaceholder.value = "";
-    locationSelect.replaceChildren(locationPlaceholder, ...locations.map((location) => {
-      const option = node("option", "", `${location.city} · ${location.region}`);
-      option.value = location.id;
-      return option;
-    }));
     document.querySelector("#material-assigned-course").textContent =
       assignedProgrammes[0]?.title || "No active course is assigned to your account.";
     document.querySelector("#teacher-material-form button[type=submit]").disabled =
@@ -2192,13 +2167,10 @@ async function loadTeacherStudio() {
         item.append(createButton("Open class", () => void openTeacherClass(liveClass), "button button-orange"));
       }
       item.append(
-        createButton("Edit / resubmit", () => editTeacherClass(liveClass), "small-action"),
         createButton("Cancel", () => void cancelTeacherClass(liveClass), "small-action small-action-danger"),
       );
       classList.append(item);
     }
-    resetTeacherClassEditor();
-    syncTeacherClassFields();
     showMessage(document.querySelector("#teacher-class-message"), "");
   } catch (error) {
     showMessage(document.querySelector("#teacher-class-message"), error.message, true);
@@ -2640,78 +2612,6 @@ async function submitTeacherMaterial(event) {
     showMessage(message, "Material submitted. The administrator will choose its module and weekly block before approval.");
   } catch (error) {
     showMessage(message, error.message, true);
-  } finally {
-    button.disabled = false;
-  }
-}
-
-function syncTeacherClassFields() {
-  const mode = document.querySelector("#live-delivery-mode").value;
-  for (const field of teacherClassForm.querySelectorAll("[data-teacher-class-field]")) {
-    field.hidden = field.dataset.teacherClassField !== mode;
-  }
-  document.querySelector("#live-meeting-url").required = mode === "online";
-  document.querySelector("#live-location").required = mode === "location";
-  document.querySelector("#live-venue").required = mode === "venue";
-}
-
-function resetTeacherClassEditor() {
-  teacherClassForm.reset();
-  document.querySelector("#teacher-class-edit-id").value = "";
-  document.querySelector("#teacher-class-form-heading").textContent = "Schedule a live class";
-  document.querySelector("#cancel-teacher-class-edit").hidden = true;
-  teacherClassForm.querySelector('button[type="submit"]').textContent = "Schedule class";
-  showMessage(document.querySelector("#teacher-class-edit-message"), "");
-}
-
-function editTeacherClass(liveClass) {
-  const date = new Date(liveClass.startsAt);
-  date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
-  document.querySelector("#teacher-class-edit-id").value = liveClass.id;
-  document.querySelector("#teacher-class-form-heading").textContent =
-    liveClass.approvalStatus === "rejected" ? "Update and resubmit declined class" : "Edit and resubmit class";
-  document.querySelector("#live-module").value = liveClass.moduleId;
-  document.querySelector("#live-class-title").value = liveClass.title;
-  document.querySelector("#live-start-time").value = date.toISOString().slice(0, 16);
-  document.querySelector("#live-delivery-mode").value = liveClass.deliveryMode || "online";
-  document.querySelector("#live-meeting-url").value = liveClass.meetingUrl || "";
-  document.querySelector("#live-location").value = liveClass.locationId || "";
-  document.querySelector("#live-venue").value = liveClass.venue || "";
-  document.querySelector("#cancel-teacher-class-edit").hidden = false;
-  teacherClassForm.querySelector('button[type="submit"]').textContent = "Save and resubmit";
-  syncTeacherClassFields();
-  teacherClassForm.scrollIntoView({ behavior: "smooth", block: "center" });
-}
-
-async function scheduleTeacherClass(event) {
-  event.preventDefault();
-  const form = event.currentTarget;
-  if (!form.reportValidity()) return;
-  const button = form.querySelector("button[type=submit]");
-  button.disabled = true;
-  const editId = document.querySelector("#teacher-class-edit-id").value;
-  const mode = document.querySelector("#live-delivery-mode").value;
-  showMessage(document.querySelector("#teacher-class-message"), editId ? "Updating class for review…" : "Scheduling live class…");
-  try {
-    await requestJson(editId
-      ? `/api/teacher/classes/${encodeURIComponent(editId)}`
-      : "/api/teacher/classes", {
-      method: editId ? "PATCH" : "POST",
-      body: JSON.stringify({
-        moduleId: document.querySelector("#live-module").value,
-        title: document.querySelector("#live-class-title").value,
-        startsAt: new Date(document.querySelector("#live-start-time").value).toISOString(),
-        deliveryMode: mode,
-        meetingUrl: mode === "online" ? document.querySelector("#live-meeting-url").value : "",
-        locationId: mode === "location" ? document.querySelector("#live-location").value : "",
-        venue: mode === "venue" ? document.querySelector("#live-venue").value : "",
-      }),
-    });
-    await loadTeacherStudio();
-    showMessage(document.querySelector("#teacher-class-message"),
-      editId ? "Class updated and resubmitted for administrator approval." : "Class submitted for administrator approval.");
-  } catch (error) {
-    showMessage(document.querySelector("#teacher-class-message"), error.message, true);
   } finally {
     button.disabled = false;
   }
@@ -3233,11 +3133,8 @@ if (isTeacherPage) {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") void refreshTeacherDailyAnswers();
   });
-  teacherClassForm.addEventListener("submit", scheduleTeacherClass);
   teacherProfileForm.addEventListener("submit", saveTeacherProfile);
   document.querySelector("#teacher-profile-photo").addEventListener("change", handleTeacherProfilePhotoChange);
-  document.querySelector("#live-delivery-mode").addEventListener("change", syncTeacherClassFields);
-  document.querySelector("#cancel-teacher-class-edit").addEventListener("click", resetTeacherClassEditor);
   document.querySelector("#teacher-material-form").addEventListener("submit", submitTeacherMaterial);
   document.querySelector("#teacher-course-submission-form").addEventListener("submit", submitTeacherCourseContent);
   document.querySelector("#board-save").addEventListener("click", () => void saveTeacherBoard());
