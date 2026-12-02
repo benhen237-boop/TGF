@@ -1315,6 +1315,34 @@
     if (item.durationSeconds > 0) {
       card.append(element("p", "admin-location-subtitle", `Recording duration: ${formatRecordingDuration(item.durationSeconds)}`));
     }
+    if (state.account?.role === "administrator" && item.uploadMetrics) {
+      const metrics = item.uploadMetrics;
+      const seconds = (value) => `${(Number(value || 0) / 1000).toFixed(1)} s`;
+      card.append(element(
+        "p",
+        "admin-location-subtitle",
+        `Upload diagnostics: ${(Number(metrics.totalBytes) / (1024 * 1024)).toFixed(2)} MiB · ${metrics.rangeCount} ranges · sign ${seconds(metrics.signDurationMs)} · upload ${seconds(metrics.uploadDurationMs)} · finalize ${seconds(metrics.finalizeDurationMs)} · ready ${seconds(metrics.readyDurationMs)}`,
+      ));
+      if (metrics.notificationStatus === "failed") {
+        card.append(element("p", "admin-message is-error", "Some recording-ready notifications or emails failed; the recording itself is ready."));
+        const retryNotifications = element("button", "small-action", "Retry notifications");
+        retryNotifications.type = "button";
+        retryNotifications.addEventListener("click", async () => {
+          retryNotifications.disabled = true;
+          try {
+            await request(
+              `/api/collaboration/admin/recordings/${encodeURIComponent(item.sessionId)}/retry-notifications`,
+              { method: "POST", body: JSON.stringify({}) },
+            );
+            await loadRecordings();
+          } catch (error) {
+            card.append(element("p", "admin-message is-error", error.message));
+            retryNotifications.disabled = false;
+          }
+        });
+        card.append(retryNotifications);
+      }
+    }
     const hasPlayback = Boolean(item.recordingParts?.length || item.playbackUrl);
     if (item.legacyUnavailable) {
       card.append(element(

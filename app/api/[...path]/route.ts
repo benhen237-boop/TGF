@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID, scryptSync, timingSafe
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { v2 as cloudinary } from "cloudinary";
+import { after } from "next/server";
 import { Pool } from "pg";
 import type { PoolClient } from "pg";
 import { createCloudinarySignature, validateLocation } from "../../../server/location-validation.js";
@@ -7750,6 +7751,7 @@ async function handleRequest(request: Request): Promise<Response> {
   const collaborationResponse = await handleCollaborationRequest(request, {
     pool,
     ensureSchema,
+    scheduleBackgroundTask: (task) => after(task),
     getAccountForSession,
     hasSameOrigin,
     jsonResponse,

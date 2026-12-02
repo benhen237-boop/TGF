@@ -50,6 +50,7 @@ interface CollaborationAccount {
 interface CollaborationServices {
   pool: Pool;
   ensureSchema: () => Promise<void>;
+  scheduleBackgroundTask: (task: () => Promise<void>) => void;
   getAccountForSession: (request: Request) => Promise<CollaborationAccount | null>;
   hasSameOrigin: (request: Request) => boolean;
   jsonResponse: (status: number, value: object, headers?: HeadersInit) => Response;
@@ -1473,6 +1474,14 @@ async function listRecordings(
     programme_title: string;
     teacher_id: string;
     teacher_name: string;
+    upload_total_bytes: string | number | null;
+    upload_range_count: number | null;
+    upload_sign_duration_ms: string | number | null;
+    upload_duration_ms: string | number | null;
+    upload_finalize_duration_ms: string | number | null;
+    upload_ready_duration_ms: string | number | null;
+    notification_status: string | null;
+    notification_error: string | null;
   }>(
     `SELECT session.id, session.class_date, session.recording_status,
             session.recording_error, session.started_at, session.recording_url,
@@ -1489,11 +1498,21 @@ async function listRecordings(
               WHERE part.recording_id = recording.id AND part.upload_status = 'ready'
             ), '[]'::json) AS recording_parts,
             programme.id AS programme_id, programme.title AS programme_title,
-            teacher.id AS teacher_id, teacher.full_name AS teacher_name
+            teacher.id AS teacher_id, teacher.full_name AS teacher_name,
+            CASE WHEN $2 = 'administrator' THEN metrics.total_bytes END AS upload_total_bytes,
+            CASE WHEN $2 = 'administrator' THEN metrics.range_count END AS upload_range_count,
+            CASE WHEN $2 = 'administrator' THEN metrics.sign_duration_ms END AS upload_sign_duration_ms,
+            CASE WHEN $2 = 'administrator' THEN metrics.upload_duration_ms END AS upload_duration_ms,
+            CASE WHEN $2 = 'administrator' THEN metrics.finalize_duration_ms END AS upload_finalize_duration_ms,
+            CASE WHEN $2 = 'administrator' THEN metrics.ready_duration_ms END AS upload_ready_duration_ms,
+            CASE WHEN $2 = 'administrator' THEN notification_job.status END AS notification_status,
+            CASE WHEN $2 = 'administrator' THEN notification_job.last_error END AS notification_error
      FROM tgf_live_sessions session
      JOIN tgf_programmes programme ON programme.id = session.programme_id
      JOIN tgf_users teacher ON teacher.id = session.teacher_id
      LEFT JOIN tgf_live_recordings recording ON recording.session_id = session.id
+     LEFT JOIN tgf_live_recording_upload_metrics metrics ON metrics.session_id = session.id
+     LEFT JOIN tgf_live_recording_notification_jobs notification_job ON notification_job.session_id = session.id
      WHERE (
        $2 = 'administrator' OR
        ($2 = 'teacher' AND session.teacher_id = $1) OR
@@ -1539,6 +1558,20 @@ async function listRecordings(
             playbackUrl: `/api/collaboration/sessions/${encodeURIComponent(row.id)}/recording-parts/${part.partNumber}`,
           }))
           : [],
+        ...(account.role === "administrator" && row.upload_total_bytes !== null
+          ? {
+            uploadMetrics: {
+              totalBytes: Number(row.upload_total_bytes),
+              rangeCount: Number(row.upload_range_count || 0),
+              signDurationMs: Number(row.upload_sign_duration_ms || 0),
+              uploadDurationMs: Number(row.upload_duration_ms || 0),
+              finalizeDurationMs: Number(row.upload_finalize_duration_ms || 0),
+              readyDurationMs: Number(row.upload_ready_duration_ms || 0),
+              notificationStatus: row.notification_status || "pending",
+              notificationError: row.notification_error || "",
+            },
+          }
+          : {}),
       };
     }),
   });
@@ -3502,16 +3535,49 @@ async function sendRecordingReadyEmails(
   programmeTitle: string,
   recipients: Array<{ email: string; name: string }>,
   services: CollaborationServices,
-): Promise<void> {
+): Promise<number> {
+  if (recipients.length === 0) return 0;
+  const values: string[] = [];
+  const rows = recipients.map((recipient, index) => {
+    values.push(recipient.email, recipient.name);
+    return `($1, $${index * 2 + 2}, $${index * 2 + 3})`;
+  });
+  await services.pool.query(
+    `INSERT INTO tgf_live_recording_notification_emails
+       (session_id, recipient_email, recipient_name)
+     VALUES ${rows.join(", ")}
+     ON CONFLICT (session_id, recipient_email) DO UPDATE
+       SET recipient_name = EXCLUDED.recipient_name, updated_at = NOW()
+       WHERE tgf_live_recording_notification_emails.status <> 'sent'`,
+    [sessionId, ...values],
+  );
+  const pending = await services.pool.query<{
+    recipient_email: string;
+    recipient_name: string;
+  }>(
+    `SELECT recipient_email, recipient_name
+     FROM tgf_live_recording_notification_emails
+     WHERE session_id = $1 AND status IN ('pending', 'failed')
+       AND next_attempt_at <= NOW()
+     ORDER BY recipient_email`,
+    [sessionId],
+  );
+  if (pending.rowCount === 0) return 0;
+
   const host = process.env.SMTP_HOST?.trim();
   const from = process.env.MAIL_FROM?.trim();
   const baseUrl = process.env.APP_BASE_URL?.trim();
   if (!host || !from || !baseUrl) {
-    services.safeLogFailure(
-      "Live recording email notifications",
-      new Error("SMTP_HOST, MAIL_FROM, and APP_BASE_URL must be configured."),
+    await services.pool.query(
+      `UPDATE tgf_live_recording_notification_emails
+       SET status = 'failed', attempts = attempts + 1,
+           next_attempt_at = NOW() + INTERVAL '60 seconds',
+           last_error = 'SMTP_CONFIGURATION_MISSING', updated_at = NOW()
+       WHERE session_id = $1 AND recipient_email = ANY($2::text[])`,
+      [sessionId, pending.rows.map((row) => row.recipient_email)],
     );
-    return;
+    services.safeLogFailure("Live recording email configuration", new Error("SMTP configuration is incomplete."));
+    return pending.rows.length;
   }
 
   let recordingLink: string;
@@ -3520,31 +3586,51 @@ async function sendRecordingReadyEmails(
       `/api/collaboration/sessions/${encodeURIComponent(sessionId)}/video`,
       baseUrl,
     ).toString();
-  } catch (error) {
-    services.safeLogFailure("Live recording email URL", error);
-    return;
+  } catch {
+    await services.pool.query(
+      `UPDATE tgf_live_recording_notification_emails
+       SET status = 'failed', attempts = attempts + 1,
+           next_attempt_at = NOW() + INTERVAL '60 seconds',
+           last_error = 'APP_BASE_URL_INVALID', updated_at = NOW()
+       WHERE session_id = $1 AND recipient_email = ANY($2::text[])`,
+      [sessionId, pending.rows.map((row) => row.recipient_email)],
+    );
+    services.safeLogFailure("Live recording email URL", new Error("APP_BASE_URL is invalid."));
+    return pending.rows.length;
   }
 
   const port = Number(process.env.SMTP_PORT || 587);
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    services.safeLogFailure(
-      "Live recording email configuration",
-      new Error("SMTP_PORT must be a valid port number."),
+    await services.pool.query(
+      `UPDATE tgf_live_recording_notification_emails
+       SET status = 'failed', attempts = attempts + 1,
+           next_attempt_at = NOW() + INTERVAL '60 seconds',
+           last_error = 'SMTP_PORT_INVALID', updated_at = NOW()
+       WHERE session_id = $1 AND recipient_email = ANY($2::text[])`,
+      [sessionId, pending.rows.map((row) => row.recipient_email)],
     );
-    return;
+    services.safeLogFailure("Live recording email configuration", new Error("SMTP_PORT is invalid."));
+    return pending.rows.length;
   }
   if (Boolean(process.env.SMTP_USER) !== Boolean(process.env.SMTP_PASS)) {
-    services.safeLogFailure(
-      "Live recording email configuration",
-      new Error("SMTP_USER and SMTP_PASS must be configured together."),
+    await services.pool.query(
+      `UPDATE tgf_live_recording_notification_emails
+       SET status = 'failed', attempts = attempts + 1,
+           next_attempt_at = NOW() + INTERVAL '60 seconds',
+           last_error = 'SMTP_AUTH_CONFIGURATION_INCOMPLETE', updated_at = NOW()
+       WHERE session_id = $1 AND recipient_email = ANY($2::text[])`,
+      [sessionId, pending.rows.map((row) => row.recipient_email)],
     );
-    return;
+    services.safeLogFailure("Live recording email configuration", new Error("SMTP authentication configuration is incomplete."));
+    return pending.rows.length;
   }
 
   const transporter = nodemailer.createTransport({
     host,
     port,
     secure: process.env.SMTP_SECURE === "true",
+    pool: true,
+    maxConnections: 3,
     ...(process.env.SMTP_USER && process.env.SMTP_PASS
       ? { auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS } }
       : {}),
@@ -3554,22 +3640,63 @@ async function sendRecordingReadyEmails(
   const html = `<p>The <strong>${safeTitle}</strong> class recording is ready.</p><p>Sign in to your TGF Vocational Pathways account to watch it: <a href="${escapeEmailHtml(recordingLink)}">Watch the private recording</a></p>`;
 
   try {
-    for (const recipient of recipients) {
+    let failed = 0;
+    await mapWithConcurrency(pending.rows, 3, async (recipient) => {
       try {
         await transporter.sendMail({
           from,
-          to: recipient.email,
+          to: recipient.recipient_email,
           subject: `Class recording ready: ${programmeTitle}`,
-          text: `Hello ${recipient.name},\n\n${text}`,
-          html: `<p>Hello ${escapeEmailHtml(recipient.name)},</p>${html}`,
+          text: `Hello ${recipient.recipient_name},\n\n${text}`,
+          html: `<p>Hello ${escapeEmailHtml(recipient.recipient_name)},</p>${html}`,
         });
+        await services.pool.query(
+          `UPDATE tgf_live_recording_notification_emails
+           SET status = 'sent', attempts = attempts + 1, sent_at = NOW(),
+               last_error = '', updated_at = NOW()
+           WHERE session_id = $1 AND recipient_email = $2`,
+          [sessionId, recipient.recipient_email],
+        );
       } catch (error) {
+        failed += 1;
+        const code = isRecord(error) && typeof error.code === "string"
+          ? error.code.slice(0, 100)
+          : "SMTP_DELIVERY_FAILED";
+        await services.pool.query(
+          `UPDATE tgf_live_recording_notification_emails
+           SET status = 'failed', attempts = attempts + 1,
+               next_attempt_at = NOW() + INTERVAL '60 seconds',
+               last_error = $3, updated_at = NOW()
+           WHERE session_id = $1 AND recipient_email = $2`,
+          [sessionId, recipient.recipient_email, code],
+        );
         services.safeLogFailure("Live recording email delivery", error);
       }
-    }
+    });
+    return failed;
   } finally {
     transporter.close();
   }
+}
+
+async function mapWithConcurrency<T>(
+  values: T[],
+  concurrency: number,
+  operation: (value: T) => Promise<void>,
+): Promise<void> {
+  let nextIndex = 0;
+  let firstError: unknown = null;
+  await Promise.all(Array.from({ length: Math.min(concurrency, values.length) }, async () => {
+    while (nextIndex < values.length) {
+      const currentIndex = nextIndex++;
+      try {
+        await operation(values[currentIndex]);
+      } catch (error) {
+        firstError ||= error;
+      }
+    }
+  }));
+  if (firstError) throw firstError;
 }
 
 async function distributeCompletedRecording(
@@ -3592,7 +3719,7 @@ async function distributeCompletedRecording(
     [session.programme_id],
   );
   const data = { sessionId, programmeId: session.programme_id };
-  await Promise.all(students.rows.map((student) =>
+  await mapWithConcurrency(students.rows, 5, (student) =>
     createRecordingReadyNotification(
       services,
       sessionId,
@@ -3602,7 +3729,7 @@ async function distributeCompletedRecording(
       "A class recording is ready",
       `The ${session.programme_title} class recording is ready. Sign in to your student dashboard to watch it.`,
       data,
-    )));
+    ));
   await createRecordingReadyNotification(
     services,
     sessionId,
@@ -3645,9 +3772,104 @@ async function distributeCompletedRecording(
     const email = recipient.email.trim();
     if (email) recipients.set(email.toLowerCase(), { email, name: recipient.name });
   }
-  await sendRecordingReadyEmails(sessionId, session.programme_title, [...recipients.values()], services);
-  await Promise.all(students.rows.map((student) =>
-    publishCollaborationEvent(services.pool, student.id, "recording-ready", sessionId)));
+  const failedEmails = await sendRecordingReadyEmails(
+    sessionId,
+    session.programme_title,
+    [...recipients.values()],
+    services,
+  );
+  if (failedEmails > 0) throw new Error("Some recording-ready emails could not be delivered.");
+  await mapWithConcurrency(students.rows, 5, (student) =>
+    publishCollaborationEvent(services.pool, student.id, "recording-ready", sessionId));
+}
+
+async function processRecordingNotificationJob(
+  sessionId: string,
+  services: CollaborationServices,
+): Promise<void> {
+  const claimed = await services.pool.query<{ attempts: number }>(
+    `UPDATE tgf_live_recording_notification_jobs
+     SET status = 'processing', attempts = attempts + 1,
+         locked_at = NOW(), updated_at = NOW()
+     WHERE session_id = $1 AND (
+       (status IN ('pending', 'failed') AND available_at <= NOW()) OR
+       (status = 'processing' AND locked_at < NOW() - INTERVAL '15 minutes')
+     )
+     RETURNING attempts`,
+    [sessionId],
+  );
+  if (!claimed.rowCount) return;
+
+  try {
+    const result = await services.pool.query<{
+      programme_id: string;
+      programme_title: string;
+      teacher_id: string;
+      teacher_name: string;
+    }>(
+      `SELECT session.programme_id, programme.title AS programme_title,
+              session.teacher_id, teacher.full_name AS teacher_name
+       FROM tgf_live_sessions session
+       JOIN tgf_programmes programme ON programme.id = session.programme_id
+       JOIN tgf_users teacher ON teacher.id = session.teacher_id
+       WHERE session.id = $1 AND session.recording_status = 'ready'`,
+      [sessionId],
+    );
+    const session = result.rows[0];
+    if (!session) throw new Error("The completed recording is no longer available.");
+    await distributeCompletedRecording(sessionId, session, services);
+    await publishCollaborationEvent(services.pool, session.teacher_id, "recording-ready", sessionId);
+    await publishCollaborationEvent(services.pool, "administrator", "recording-ready", sessionId);
+    await services.pool.query(
+      `UPDATE tgf_live_recording_notification_jobs
+       SET status = 'complete', locked_at = NULL, last_error = '', updated_at = NOW()
+       WHERE session_id = $1`,
+      [sessionId],
+    );
+  } catch (error) {
+    const attempts = Number(claimed.rows[0].attempts || 1);
+    const delaySeconds = Math.min(3600, 60 * (2 ** Math.min(attempts - 1, 5)));
+    await services.pool.query(
+      `UPDATE tgf_live_recording_notification_jobs
+       SET status = 'failed', locked_at = NULL,
+           available_at = NOW() + ($2 * INTERVAL '1 second'),
+           last_error = 'DELIVERY_FAILED', updated_at = NOW()
+       WHERE session_id = $1`,
+      [sessionId, delaySeconds],
+    );
+    services.safeLogFailure("Live recording notification job", error);
+  }
+}
+
+async function retryRecordingNotificationJob(
+  sessionId: string,
+  account: CollaborationAccount,
+  services: CollaborationServices,
+): Promise<Response> {
+  if (account.role !== "administrator") {
+    return services.jsonResponse(403, { error: "Administrator access is required." });
+  }
+  const reset = await services.pool.query(
+    `UPDATE tgf_live_recording_notification_jobs job
+     SET status = 'pending', available_at = NOW(), locked_at = NULL,
+         last_error = '', updated_at = NOW()
+     FROM tgf_live_sessions session
+     WHERE job.session_id = $1 AND session.id = job.session_id
+       AND session.recording_status = 'ready' AND job.status = 'failed'
+     RETURNING job.session_id`,
+    [sessionId],
+  );
+  if (!reset.rowCount) {
+    return services.jsonResponse(409, { error: "There is no failed recording notification job to retry." });
+  }
+  await services.pool.query(
+    `UPDATE tgf_live_recording_notification_emails
+     SET status = 'pending', next_attempt_at = NOW(), last_error = '', updated_at = NOW()
+     WHERE session_id = $1 AND status = 'failed'`,
+    [sessionId],
+  );
+  services.scheduleBackgroundTask(() => processRecordingNotificationJob(sessionId, services));
+  return services.jsonResponse(202, { queued: true });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -3731,12 +3953,51 @@ async function createBrowserRecordingSignature(
 }
 
 async function completeBrowserRecording(
+  request: Request,
   sessionId: string,
   account: CollaborationAccount,
   services: CollaborationServices,
 ): Promise<Response> {
   if (account.role !== "teacher") {
     return services.jsonResponse(403, { error: "Only the assigned tutor can complete this recording." });
+  }
+  let clientMetrics: {
+    totalBytes: number;
+    rangeCount: number;
+    signDurationMs: number;
+    uploadDurationMs: number;
+  } | null = null;
+  const requestBody = await request.text();
+  if (requestBody.trim()) {
+    let payload: unknown;
+    try {
+      payload = JSON.parse(requestBody);
+    } catch {
+      return services.jsonResponse(400, { error: "Recording upload metrics must be valid JSON." });
+    }
+    if (!isRecord(payload) || !isRecord(payload.metrics)) {
+      return services.jsonResponse(400, { error: "Recording upload metrics are invalid." });
+    }
+    const metrics = payload.metrics;
+    const values = [
+      metrics.totalBytes,
+      metrics.rangeCount,
+      metrics.signDurationMs,
+      metrics.uploadDurationMs,
+    ];
+    if (values.some((value) => typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) ||
+        Number(metrics.totalBytes) > 5_000_000_000_000 ||
+        Number(metrics.rangeCount) > 1_000_000 ||
+        Number(metrics.signDurationMs) > 86_400_000 ||
+        Number(metrics.uploadDurationMs) > 86_400_000) {
+      return services.jsonResponse(400, { error: "Recording upload metrics are outside the allowed range." });
+    }
+    clientMetrics = {
+      totalBytes: Number(metrics.totalBytes),
+      rangeCount: Number(metrics.rangeCount),
+      signDurationMs: Number(metrics.signDurationMs),
+      uploadDurationMs: Number(metrics.uploadDurationMs),
+    };
   }
   const sessionResult = await services.pool.query<{
     programme_id: string;
@@ -3771,6 +4032,15 @@ async function completeBrowserRecording(
       session.recording_url && session.cloudinary_public_id === publicId &&
       !isLegacyCloudinaryRecordingUrl(session.recording_url) &&
       !session.recording_purge_started_at) {
+    const queued = await services.pool.query(
+      `INSERT INTO tgf_live_recording_notification_jobs (session_id)
+       VALUES ($1) ON CONFLICT (session_id) DO NOTHING
+       RETURNING session_id`,
+      [sessionId],
+    );
+    if (queued.rowCount) {
+      services.scheduleBackgroundTask(() => processRecordingNotificationJob(sessionId, services));
+    }
     return services.jsonResponse(200, { ready: true, alreadyFinalized: true });
   }
   if (!session.ended_at || session.recording_purge_started_at ||
@@ -3787,7 +4057,8 @@ async function completeBrowserRecording(
     });
   }
 
-  let uploaded: { secureUrl: string; format: "mp4" | "webm" } | null;
+  const finalizeStartedAt = performance.now();
+  let uploaded: { secureUrl: string; format: "mp4" | "webm"; bytes: number } | null;
   try {
     uploaded = await recordingStorage.verifyAsset(publicId);
   } catch (error) {
@@ -3806,24 +4077,72 @@ async function completeBrowserRecording(
     return services.jsonResponse(422, { error: "The storage service did not return a valid class recording." });
   }
 
-  const saved = await services.pool.query(
-    `UPDATE tgf_live_sessions
-     SET recording_status = 'ready', recording_url = $2, cloudinary_public_id = $3,
-         recording_format = $4, recording_error = '',
-         recording_hidden_from_admin_at = NULL, recording_hidden_from_teacher_at = NULL,
-         updated_at = NOW()
-     WHERE id = $1 AND teacher_id = $5 AND ended_at IS NOT NULL
-       AND recording_status IN ('uploading', 'failed', 'ready')
-       AND recording_purge_started_at IS NULL
-     RETURNING id`,
-    [sessionId, uploaded.secureUrl, publicId, uploaded.format, account.id],
-  );
-  if (!saved.rowCount) {
-    return services.jsonResponse(409, { error: "The class recording could not be saved." });
+  const client = await services.pool.connect();
+  try {
+    await client.query("BEGIN");
+    const saved = await client.query<{ started_at: Date | null; created_at: Date }>(
+      `UPDATE tgf_live_sessions
+       SET recording_status = 'ready', recording_url = $2, cloudinary_public_id = $3,
+           recording_format = $4, recording_error = '',
+           recording_hidden_from_admin_at = NULL, recording_hidden_from_teacher_at = NULL,
+           updated_at = NOW()
+       WHERE id = $1 AND teacher_id = $5 AND ended_at IS NOT NULL
+         AND recording_status IN ('uploading', 'failed', 'ready')
+         AND recording_purge_started_at IS NULL
+       RETURNING started_at, created_at`,
+      [sessionId, uploaded.secureUrl, publicId, uploaded.format, account.id],
+    );
+    if (!saved.rowCount) {
+      await client.query("ROLLBACK");
+      return services.jsonResponse(409, { error: "The class recording could not be saved." });
+    }
+    const metrics = clientMetrics || {
+      totalBytes: uploaded.bytes,
+      rangeCount: 0,
+      signDurationMs: 0,
+      uploadDurationMs: 0,
+    };
+    const finalizeDurationMs = Math.max(0, Math.round(performance.now() - finalizeStartedAt));
+    const readyDurationMs = Math.max(
+      0,
+      Date.now() - new Date(saved.rows[0].started_at || saved.rows[0].created_at).getTime(),
+    );
+    await client.query(
+      `INSERT INTO tgf_live_recording_upload_metrics
+         (session_id, total_bytes, range_count, sign_duration_ms,
+          upload_duration_ms, finalize_duration_ms, ready_duration_ms, ready_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW())
+       ON CONFLICT (session_id) DO UPDATE
+         SET total_bytes = EXCLUDED.total_bytes,
+             range_count = EXCLUDED.range_count,
+             sign_duration_ms = EXCLUDED.sign_duration_ms,
+             upload_duration_ms = EXCLUDED.upload_duration_ms,
+             finalize_duration_ms = EXCLUDED.finalize_duration_ms,
+             ready_duration_ms = EXCLUDED.ready_duration_ms,
+             ready_at = NOW(), updated_at = NOW()`,
+      [
+        sessionId,
+        Math.max(metrics.totalBytes, uploaded.bytes),
+        metrics.rangeCount,
+        metrics.signDurationMs,
+        metrics.uploadDurationMs,
+        finalizeDurationMs,
+        readyDurationMs,
+      ],
+    );
+    await client.query(
+      `INSERT INTO tgf_live_recording_notification_jobs (session_id)
+       VALUES ($1) ON CONFLICT (session_id) DO NOTHING`,
+      [sessionId],
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
   }
-  await distributeCompletedRecording(sessionId, session, services);
-  await publishCollaborationEvent(services.pool, session.teacher_id, "recording-ready", sessionId);
-  await publishCollaborationEvent(services.pool, "administrator", "recording-ready", sessionId);
+  services.scheduleBackgroundTask(() => processRecordingNotificationJob(sessionId, services));
   return services.jsonResponse(200, { ready: true });
 }
 
@@ -4200,6 +4519,12 @@ export async function handleCollaborationRequest(
       if (request.method !== "GET") return services.jsonResponse(405, { error: "Method not allowed." });
       return await previewRecordingCleanup(account, services);
     }
+    if (segments.length === 6 &&
+        segments.slice(0, 4).join("/") === "api/collaboration/admin/recordings" &&
+        segments[5] === "retry-notifications" && request.method === "POST") {
+      if (!isUuid(segments[4])) return services.jsonResponse(404, { error: "This recording was not found." });
+      return await retryRecordingNotificationJob(segments[4], account, services);
+    }
     if (pathname === "/api/collaboration/events" && request.method === "GET") {
       return openRealtimeStream(request, account, services);
     }
@@ -4346,7 +4671,7 @@ export async function handleCollaborationRequest(
         segments.slice(0, 3).join("/") === "api/collaboration/sessions" &&
         segments[4] === "recording-complete" && request.method === "POST") {
       if (!isUuid(segments[3])) return services.jsonResponse(404, { error: "This live class was not found." });
-      return await completeBrowserRecording(segments[3], account, services);
+        return await completeBrowserRecording(request, segments[3], account, services);
     }
     if (segments.length === 5 &&
         segments.slice(0, 3).join("/") === "api/collaboration/sessions" &&

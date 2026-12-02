@@ -140,6 +140,7 @@ interface ChatMessage {
 
 const MAX_CHAT_MESSAGE_LENGTH = 1000;
 const CHAT_COUNTER_THRESHOLD = 900;
+const RECORDING_UPLOAD_CHUNK_SIZE = 6 * 1024 * 1024;
 const QUICK_CHAT_EMOJIS = [
   "😂", "🤣", "😆", "😄", "😅", "😁", "😹",
   "👍", "👏", "🙌", "❤️", "🔥", "🎉", "🙏", "😍", "😊", "🤔", "😮", "😢",
@@ -180,6 +181,11 @@ interface RecordingUploadTicket {
   url: string;
 }
 
+interface RecordingUploadChunk {
+  chunkNumber: number;
+  blob: Blob;
+}
+
 interface RecordingUploadSignature {
   alreadyFinalized?: boolean;
   upload?: RecordingUploadTicket;
@@ -217,6 +223,102 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return result;
 }
 
+function blobRangeFromChunks(
+  chunks: RecordingUploadChunk[],
+  start: number,
+  end: number,
+  mimeType: string,
+): Blob {
+  const parts: Blob[] = [];
+  let offset = 0;
+  for (const chunk of chunks) {
+    const chunkEnd = offset + chunk.blob.size;
+    const sliceStart = Math.max(start, offset);
+    const sliceEnd = Math.min(end, chunkEnd);
+    if (sliceStart < sliceEnd) {
+      parts.push(chunk.blob.slice(sliceStart - offset, sliceEnd - offset));
+    }
+    offset = chunkEnd;
+    if (offset >= end) break;
+  }
+  if (offset < end || parts.reduce((size, part) => size + part.size, 0) !== end - start) {
+    throw new Error("Saved recording chunks do not cover the requested upload range.");
+  }
+  return new Blob(parts, { type: mimeType });
+}
+
+function uploadCloudinaryRange(
+  upload: RecordingUploadTicket,
+  uploadId: string,
+  start: number,
+  filePart: Blob,
+  total: number,
+  filename: string,
+  onProgress: (sentBytes: number) => void,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const form = new FormData();
+  form.append(upload.fileFieldName, filePart, filename);
+  for (const [name, value] of Object.entries(upload.fields)) form.append(name, value);
+  const end = start + filePart.size - 1;
+  const templateValues: Record<string, string> = {
+    start: String(start),
+    end: String(end),
+    total: String(total),
+    uploadId,
+  };
+  const headers = Object.fromEntries(
+    Object.entries(upload.headers).map(([name, value]) => [
+      name,
+      value.replace(/\{(start|end|total|uploadId)\}/g, (_match, key: string) => templateValues[key]),
+    ]),
+  );
+
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(upload.method, upload.url);
+    xhr.timeout = 15 * 60 * 1000;
+    for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
+    xhr.upload.onprogress = (event) => {
+      if (!event.lengthComputable || event.total <= 0) return;
+      onProgress(Math.min(filePart.size, Math.round((event.loaded / event.total) * filePart.size)));
+    };
+    xhr.onload = () => {
+      let body: Record<string, unknown> = {};
+      try {
+        const parsed: unknown = JSON.parse(xhr.responseText);
+        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+          body = parsed as Record<string, unknown>;
+        }
+      } catch {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          reject(new Error("Recording storage returned an invalid upload response."));
+          return;
+        }
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const providerError = body.error &&
+            typeof body.error === "object" &&
+            "message" in body.error &&
+            typeof body.error.message === "string"
+          ? body.error.message
+          : null;
+        const error = new Error(
+          providerError || `Storage provider rejected the upload (${xhr.status}).`,
+        );
+        error.name = "RecordingStorageProviderError";
+        reject(error);
+        return;
+      }
+      resolve({ status: xhr.status, body });
+    };
+    xhr.onerror = () => reject(new Error("The Cloudinary upload connection was interrupted."));
+    xhr.ontimeout = () => reject(new Error("The Cloudinary upload timed out. The saved chunks will be retried."));
+    xhr.onabort = () => reject(new Error("The Cloudinary upload was interrupted."));
+    onProgress(0);
+    xhr.send(form);
+  });
+}
+
 async function requestBackgroundRecordingSync() {
   if (!("serviceWorker" in navigator)) return;
   try {
@@ -243,6 +345,18 @@ function formatDuration(totalSeconds: number): string {
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+function formatUploadSpeed(bytesPerSecond: number): string {
+  if (bytesPerSecond <= 0) return "";
+  const megabytesPerSecond = bytesPerSecond / 1_000_000;
+  return `${megabytesPerSecond.toFixed(1)} MB/s`;
+}
+
+function formatUploadEta(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds)) return "";
+  if (seconds < 60) return `about ${Math.max(1, Math.ceil(seconds))} seconds left`;
+  return `about ${Math.ceil(seconds / 60)} minutes left`;
 }
 
 function mergeMessages(current: ChatMessage[], incoming: ChatMessage[]): ChatMessage[] {
@@ -275,6 +389,12 @@ export default function LiveClassRoom() {
   const [busy, setBusy] = useState(false);
   const [recordingState, setRecordingState] = useState<"idle" | "recording" | "saved" | "uploading" | "processing" | "ready" | "failed">("idle");
   const [recordingProgress, setRecordingProgress] = useState(0);
+  const [recordingUploadActive, setRecordingUploadActive] = useState(false);
+  const [recordingUploadSpeed, setRecordingUploadSpeed] = useState(0);
+  const [recordingUploadEta, setRecordingUploadEta] = useState<number | null>(null);
+  const [recordingUploadedBytes, setRecordingUploadedBytes] = useState(0);
+  const [recordingTotalBytes, setRecordingTotalBytes] = useState(0);
+  const [recordingUploadNeedsRetry, setRecordingUploadNeedsRetry] = useState(false);
   const [recordedChunkCount, setRecordedChunkCount] = useState(0);
   const [isOnline, setIsOnline] = useState(true);
   const [recordingStream, setRecordingStream] = useState<MediaStream | null>(null);
@@ -289,7 +409,11 @@ export default function LiveClassRoom() {
   const previousChatMessageCountRef = useRef(0);
   const sendingChatMessageRef = useRef(false);
   const uploadInProgressRef = useRef(false);
-  const uploadRecordingRef = useRef<((sessionId: string) => Promise<void>) | null>(null);
+  const pendingRecordingUploadsRef = useRef(new Map<string, boolean>());
+  const uncertainUploadSessionsRef = useRef(new Set<string>());
+  const uploadTicketsRef = useRef(new Map<string, { ticket: RecordingUploadTicket; expiresAt: number }>());
+  const uploadSpeedSampleRef = useRef({ lastAt: 0, lastBytes: 0, smoothedBytesPerSecond: 0 });
+  const uploadRecordingRef = useRef<((sessionId: string, force?: boolean) => Promise<void>) | null>(null);
   const recordingAudioResumeRef = useRef<(() => Promise<void>) | null>(null);
   const stopRecordingPromiseRef = useRef<Promise<void> | null>(null);
   const chunkWritesRef = useRef<Promise<void>>(Promise.resolve());
@@ -348,7 +472,7 @@ export default function LiveClassRoom() {
       `/api/collaboration/sessions/${encodeURIComponent(sessionId)}/attendance`,
     );
     setAttendees(result.attendees);
-  }, [info?.role]);
+  }, [info?.role, info?.sessionId]);
 
   const refreshChat = useCallback(async (sessionId: string) => {
     const result = await requestJson<{ messages: ChatMessage[] }>(
@@ -506,13 +630,15 @@ export default function LiveClassRoom() {
     ]).then(([session, chunks]) => {
       if (!active || !session || chunks.length === 0) return;
       setRecordedChunkCount(chunks.length);
+      setRecordingTotalBytes(chunks.reduce((total, chunk) => total + chunk.blob.size, 0));
+      setRecordingUploadedBytes(session.uploadedBytes || 0);
       nextChunkNumberRef.current = session.lastChunkNumber + 1;
       recordingStartedAtRef.current = session.startedAt;
       setRecordingDuration(session.lastElapsedSeconds);
       if (session.finalizePending || info.classStatus === "ended" || info.classStatus === "cancelled") {
         if (!session.finalizePending && info.classStatus === "ended") {
           void markRecordingQueueFinalizing(info.sessionId).then(() => {
-            void uploadRecordingRef.current?.(info.sessionId);
+            void uploadRecordingRef.current?.(info.sessionId, true);
             void requestBackgroundRecordingSync();
           }).catch((error: unknown) => logLiveClass("recovered recording finalization failed", { error: String(error) }));
         }
@@ -553,13 +679,15 @@ export default function LiveClassRoom() {
       await updateRecordingQueueSession(sessionId, { finalizePending: false });
     }
     const supportedTypes = [
-      "video/mp4",
       "video/webm;codecs=vp9,opus",
       "video/webm;codecs=vp8,opus",
-      "video/webm",
     ];
     const mimeType = supportedTypes.find((type) => MediaRecorder.isTypeSupported(type));
-    const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+    const recorder = new MediaRecorder(stream, {
+      ...(mimeType ? { mimeType } : {}),
+      videoBitsPerSecond: 1_350_000,
+      audioBitsPerSecond: 96_000,
+    });
     chunkWritesRef.current = Promise.resolve();
     nextChunkNumberRef.current = queueSession.lastChunkNumber + 1;
     recordingStartedAtRef.current = queueSession.startedAt;
@@ -573,9 +701,11 @@ export default function LiveClassRoom() {
       const elapsedSeconds = Math.floor((Date.now() - queueSession.startedAt) / 1000);
       chunkWritesRef.current = chunkWritesRef.current.then(async () => {
         await queueRecordingChunk(sessionId, chunkNumber, elapsedSeconds, event.data);
-        await updateRecordingQueueSession(sessionId, { mimeType: recorder.mimeType });
+        const updatedSession = await updateRecordingQueueSession(sessionId, { mimeType: recorder.mimeType });
         setRecordedChunkCount(chunkNumber);
+        setRecordingTotalBytes(updatedSession.totalBytes || 0);
         logLiveClass("recording chunk persisted", { sessionId, chunkNumber, bytes: event.data.size });
+        if (navigator.onLine) void uploadRecordingRef.current?.(sessionId);
       }).catch((error: unknown) => {
         setRecordingState("failed");
         setNotice(error instanceof Error ? error.message : "A recording chunk could not be saved locally.");
@@ -590,7 +720,12 @@ export default function LiveClassRoom() {
     recorderRef.current = recorder;
     recorder.start(5000);
     setRecordingState("recording");
-    logLiveClass("automatic class recording started", { sessionId, mimeType: recorder.mimeType });
+    logLiveClass("automatic class recording started", {
+      sessionId,
+      mimeType: recorder.mimeType,
+      videoBitsPerSecond: recorder.videoBitsPerSecond,
+      audioBitsPerSecond: recorder.audioBitsPerSecond,
+    });
   };
 
   const stopBrowserRecording = async (sessionId?: string) => {
@@ -621,20 +756,39 @@ export default function LiveClassRoom() {
     }
   };
 
-  const uploadRecording = async (sessionId: string) => {
-    if (uploadInProgressRef.current) return;
+  const uploadRecording = async (sessionId: string, force = false) => {
+    if (uploadInProgressRef.current) {
+      pendingRecordingUploadsRef.current.set(
+        sessionId,
+        pendingRecordingUploadsRef.current.get(sessionId) === true || force,
+      );
+      return;
+    }
     uploadInProgressRef.current = true;
     let claimed = false;
     try {
       if (!navigator.onLine) {
-        if (sessionId === info?.sessionId) setRecordingState("saved");
+        if (sessionId === info?.sessionId && recorderRef.current?.state !== "recording") setRecordingState("saved");
+        if (sessionId === info?.sessionId) setNotice("Waiting for connection - will resume automatically.");
         return;
       }
       claimed = await claimRecordingQueueUpload(sessionId);
       if (!claimed) return;
       let session = await getRecordingQueueSession(sessionId);
       if (!session) return;
-      const chunks = await getQueuedRecordingChunks(sessionId);
+      if (!force && (session.nextRetryAt || 0) > Date.now()) return;
+      if ((session.uploadId && session.uploadProtocolVersion !== 1) ||
+          (session.uploadPendingStart !== null && session.uploadPendingStart !== undefined &&
+          !uncertainUploadSessionsRef.current.has(sessionId))) {
+        session = await updateRecordingQueueSession(sessionId, {
+          uploadId: crypto.randomUUID(),
+          uploadProtocolVersion: 1,
+          uploadedBytes: 0,
+          uploadConfirmed: false,
+          uploadPendingStart: null,
+        });
+      }
+      let chunks = await getQueuedRecordingChunks(sessionId);
       const endAction = session.cancelClassPending ? "cancel" : session.endClassPending ? "end" : null;
       if (endAction) {
         if (chunks.length === 0 && session.classWasLive) {
@@ -651,16 +805,30 @@ export default function LiveClassRoom() {
           setStatus("failed");
         }
       }
-      if (!session.finalizePending) return;
-      if (chunks.length === 0) {
+      if (chunks.length === 0 && session.finalizePending) {
         if (session.lastChunkNumber > 0) {
+          const finalizeStartedAt = performance.now();
           await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
             method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              metrics: {
+                totalBytes: session.totalBytes || 0,
+                rangeCount: session.uploadRangeCount || 0,
+                signDurationMs: session.signatureDurationMs || 0,
+                uploadDurationMs: session.uploadDurationMs || 0,
+              },
+            }),
           });
           await clearRecordingQueueSession(sessionId);
+          logLiveClass("recording finalization confirmed", {
+            sessionId,
+            finalizeDurationMs: Math.round(performance.now() - finalizeStartedAt),
+          });
           if (sessionId === info?.sessionId) {
             setRecordingState("ready");
             setRecordingProgress(100);
+            setRecordingUploadEta(null);
             setNotice("Recording uploaded and confirmed.");
           }
           return;
@@ -669,158 +837,268 @@ export default function LiveClassRoom() {
         if (sessionId === info?.sessionId) setRecordingState("idle");
         return;
       }
+      if (!chunks.length) return;
       const mimeType = session.mimeType || chunks.find((chunk) => chunk.blob.type)?.blob.type || "video/webm";
-      const file = new Blob(chunks.map((chunk) => chunk.blob), { type: mimeType });
-      if (!file.size) throw new Error("The saved class recording is empty.");
-      const signature = await requestJson<RecordingUploadSignature>(
-        `/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-signature`,
-        { method: "POST" },
-      );
-      if (signature.alreadyFinalized) {
+      const totalBytes = chunks.reduce((total, chunk) => total + chunk.blob.size, 0);
+      if (!totalBytes) throw new Error("The saved class recording is empty.");
+      setRecordingTotalBytes(totalBytes);
+
+      const finishRecording = async (
+        currentSession: NonNullable<typeof session>,
+        currentTotalBytes: number,
+      ) => {
+        if (sessionId === info?.sessionId) {
+          setRecordingState("processing");
+          setRecordingProgress(100);
+          setRecordingUploadedBytes(currentTotalBytes);
+          setRecordingUploadEta(null);
+          setNotice("Upload complete. Confirming the recording…");
+        }
+        const finalizeStartedAt = performance.now();
         await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
           method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            metrics: {
+              totalBytes: currentTotalBytes,
+              rangeCount: currentSession.uploadRangeCount || 0,
+              signDurationMs: currentSession.signatureDurationMs || 0,
+              uploadDurationMs: currentSession.uploadDurationMs || 0,
+            },
+          }),
+        });
+        logLiveClass("recording finalization confirmed", {
+          sessionId,
+          localFinalizeDurationMs: Math.round(performance.now() - finalizeStartedAt),
         });
         await clearRecordingQueueSession(sessionId);
+        uncertainUploadSessionsRef.current.delete(sessionId);
+        uploadTicketsRef.current.delete(sessionId);
         if (sessionId === info?.sessionId) {
           setRecordingState("ready");
           setRecordedChunkCount(0);
           setRecordingProgress(100);
+          setRecordingUploadedBytes(currentTotalBytes);
+          setRecordingUploadEta(null);
           setNotice("Recording uploaded and confirmed.");
         }
-        return;
-      }
-      const upload = signature.upload;
-      if (!upload ||
-          !upload.url ||
-          !upload.publicId ||
-          !upload.method ||
-          !Number.isInteger(upload.alreadyUploadedStatus) ||
-          !Number.isInteger(upload.chunkSizeBytes) ||
-          upload.chunkSizeBytes <= 0 ||
-          !upload.fileFieldName ||
-          !upload.fields ||
-          !upload.headers ||
-          !upload.response?.doneField ||
-          !upload.response?.assetIdField) {
-        throw new Error("Recording storage returned an invalid upload instruction.");
-      }
-      const uploadId = session.uploadId || crypto.randomUUID();
-      let uploadedBytes = Math.min(session.uploadedBytes || 0, file.size);
-      let uploadResult: Record<string, unknown> | null =
-        session.uploadConfirmed && uploadedBytes === file.size
-          ? {
-            [upload.response.assetIdField]: upload.publicId,
-            [upload.response.doneField]: true,
-          }
-          : null;
-      await updateRecordingQueueSession(sessionId, {
-        uploadId,
-        uploadedBytes,
-        mimeType,
-        uploadLeaseUntil: Date.now() + 900_000,
-      });
-      const chunkSize = upload.chunkSizeBytes;
-      if (sessionId === info?.sessionId) {
-        setRecordingState("uploading");
-        setRecordingProgress(Math.round((uploadedBytes / file.size) * 100));
-      }
+      };
 
-      while (uploadedBytes < file.size) {
-        const start = uploadedBytes;
-        const end = Math.min(start + chunkSize, file.size);
-        const form = new FormData();
-        form.append(upload.fileFieldName, file.slice(start, end, mimeType), mimeType.includes("mp4") ? "recording.mp4" : "recording.webm");
-        for (const [name, value] of Object.entries(upload.fields)) form.append(name, value);
-        const templateValues: Record<string, string> = {
-          start: String(start),
-          end: String(end - 1),
-          total: String(file.size),
-          uploadId,
-        };
-        const headers = Object.fromEntries(
-          Object.entries(upload.headers).map(([name, value]) => [
-            name,
-            value.replace(/\{(start|end|total|uploadId)\}/g, (_match, key: string) => templateValues[key]),
-          ]),
-        );
-        const response = await fetch(upload.url, {
-          method: upload.method,
-          headers,
-          body: form,
-        });
-        if (response.status === upload.alreadyUploadedStatus) {
-          await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
+      while (true) {
+        session = await getRecordingQueueSession(sessionId);
+        if (!session) return;
+        chunks = await getQueuedRecordingChunks(sessionId);
+        const currentTotalBytes = chunks.reduce((total, chunk) => total + chunk.blob.size, 0);
+        const uploadedBytes = Math.min(session.uploadedBytes || 0, currentTotalBytes);
+        setRecordingTotalBytes(currentTotalBytes);
+        setRecordingUploadedBytes(uploadedBytes);
+        setRecordingProgress(currentTotalBytes > 0
+          ? Math.min(99, Math.round((uploadedBytes / currentTotalBytes) * 100))
+          : 0);
+
+        const pendingEndAction = session.cancelClassPending ? "cancel" : session.endClassPending ? "end" : null;
+        if (pendingEndAction) {
+          if (chunks.length === 0 && session.classWasLive) {
+            await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/start`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ recordingAvailable: false }),
+            });
+          }
+          await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/${pendingEndAction}`, {
             method: "POST",
           });
-          await clearRecordingQueueSession(sessionId);
+          session = await updateRecordingQueueSession(sessionId, {
+            endClassPending: false,
+            cancelClassPending: false,
+          });
           if (sessionId === info?.sessionId) {
-            setRecordingState("ready");
-            setRecordedChunkCount(0);
-            setRecordingProgress(100);
-            setNotice("Recording uploaded and confirmed.");
+            setInfo((current) => current ? {
+              ...current,
+              classStatus: pendingEndAction === "cancel" ? "cancelled" : "ended",
+            } : current);
+            setStatus("failed");
+          }
+        }
+
+        if (!chunks.length) {
+          if (session.finalizePending && session.lastChunkNumber > 0) {
+            await finishRecording(session, session.totalBytes || 0);
+          } else if (session.finalizePending) {
+            await clearRecordingQueueSession(sessionId);
+            if (sessionId === info?.sessionId) setRecordingState("idle");
           }
           return;
         }
-        let result: Record<string, unknown> = {};
-        try {
-          result = await response.json() as Record<string, unknown>;
-        } catch {
-          if (response.ok) throw new Error("Recording storage returned an invalid upload response.");
-        }
-        if (!response.ok) {
-          const providerError = result.error &&
-              typeof result.error === "object" &&
-              "message" in result.error &&
-              typeof result.error.message === "string"
-            ? result.error.message
-            : null;
-          const error = new Error(
-            typeof providerError === "string" && providerError
-              ? providerError
-              : `Storage provider rejected the upload (${response.status}).`,
+
+        const finalizing = session.finalizePending;
+        let chunkSize = RECORDING_UPLOAD_CHUNK_SIZE;
+        const availableBytes = Math.max(0, currentTotalBytes - uploadedBytes);
+        if (!finalizing && availableBytes < chunkSize * 2) return;
+
+        const cachedTicket = uploadTicketsRef.current.get(sessionId);
+        let upload = cachedTicket && cachedTicket.expiresAt > Date.now() + 60_000
+          ? cachedTicket.ticket
+          : null;
+        if (!upload) {
+          const signStartedAt = performance.now();
+          const signature = await requestJson<RecordingUploadSignature>(
+            `/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-signature`,
+            { method: "POST" },
           );
-          error.name = "RecordingStorageProviderError";
-          throw error;
+          const signDurationMs = Math.round(performance.now() - signStartedAt);
+          session = await updateRecordingQueueSession(sessionId, {
+            signatureDurationMs: (session.signatureDurationMs || 0) + signDurationMs,
+          });
+          logLiveClass("recording signature received", { sessionId, signDurationMs });
+          if (signature.alreadyFinalized) {
+            await finishRecording(session, currentTotalBytes);
+            return;
+          }
+          upload = signature.upload || null;
+          if (!upload ||
+              !upload.url ||
+              !upload.publicId ||
+              !upload.method ||
+              !Number.isInteger(upload.alreadyUploadedStatus) ||
+              !Number.isInteger(upload.chunkSizeBytes) ||
+              upload.chunkSizeBytes < 5_000_000 ||
+              !upload.fileFieldName ||
+              !upload.fields ||
+              !upload.headers ||
+              !upload.response?.doneField ||
+              !upload.response?.assetIdField) {
+            throw new Error("Recording storage returned an invalid upload instruction.");
+          }
+          chunkSize = upload.chunkSizeBytes;
+          const timestamp = Number(upload.fields.timestamp);
+          uploadTicketsRef.current.set(sessionId, {
+            ticket: upload,
+            expiresAt: Number.isFinite(timestamp) ? timestamp * 1000 + 55 * 60 * 1000 : Date.now() + 50 * 60 * 1000,
+          });
+        } else {
+          chunkSize = upload.chunkSizeBytes;
         }
-        uploadResult = result;
-        uploadedBytes = end;
-        await updateRecordingQueueSession(sessionId, {
+
+        if (currentTotalBytes <= uploadedBytes) {
+          if (finalizing && session.uploadConfirmed && uploadedBytes === currentTotalBytes) {
+            await finishRecording(session, currentTotalBytes);
+          }
+          return;
+        }
+
+        if (finalizing && uploadedBytes === currentTotalBytes && !session.uploadConfirmed) {
+          session = await updateRecordingQueueSession(sessionId, {
+            uploadId: crypto.randomUUID(),
+            uploadedBytes: 0,
+            uploadConfirmed: false,
+            uploadPendingStart: null,
+          });
+          continue;
+        }
+
+        const start = uploadedBytes;
+        const end = Math.min(start + chunkSize, currentTotalBytes);
+        const filePart = blobRangeFromChunks(chunks, start, end, mimeType);
+        const uploadId = session.uploadId || crypto.randomUUID();
+        session = await updateRecordingQueueSession(sessionId, {
+          uploadId,
+          uploadProtocolVersion: 1,
           uploadedBytes,
-          uploadConfirmed:
-            result[upload.response.doneField] === true &&
-            result[upload.response.assetIdField] === upload.publicId,
+          uploadPendingStart: start,
           uploadLeaseUntil: Date.now() + 900_000,
         });
-        if (sessionId === info?.sessionId) setRecordingProgress(Math.round((end / file.size) * 100));
-        logLiveClass("recording upload chunk confirmed", { sessionId, start, end });
+        uncertainUploadSessionsRef.current.add(sessionId);
+        if (finalizing) {
+          setRecordingState("uploading");
+        } else {
+          setRecordingUploadActive(true);
+        }
+        uploadSpeedSampleRef.current = {
+          lastAt: performance.now(),
+          lastBytes: 0,
+          smoothedBytesPerSecond: uploadSpeedSampleRef.current.smoothedBytesPerSecond,
+        };
+        const requestStartedAt = performance.now();
+        const response = await uploadCloudinaryRange(
+          upload,
+          uploadId,
+          start,
+          filePart,
+          finalizing && end === currentTotalBytes ? currentTotalBytes : -1,
+          mimeType.includes("mp4") ? "recording.mp4" : "recording.webm",
+          (sentBytes) => {
+            const now = performance.now();
+            const sample = uploadSpeedSampleRef.current;
+            const elapsed = now - sample.lastAt;
+            const deltaBytes = sentBytes - sample.lastBytes;
+            if (elapsed >= 200 && deltaBytes > 0) {
+              const measured = (deltaBytes * 1000) / elapsed;
+              sample.smoothedBytesPerSecond = sample.smoothedBytesPerSecond > 0
+                ? sample.smoothedBytesPerSecond * 0.7 + measured * 0.3
+                : measured;
+              sample.lastAt = now;
+              sample.lastBytes = sentBytes;
+            }
+            const absoluteSentBytes = Math.min(currentTotalBytes, start + sentBytes);
+            const totalForProgress = Math.max(currentTotalBytes, end);
+            const progress = totalForProgress > 0
+              ? Math.min(99, Math.round((absoluteSentBytes / totalForProgress) * 100))
+              : 0;
+            setRecordingProgress(progress);
+            setRecordingUploadedBytes(absoluteSentBytes);
+            setRecordingUploadSpeed(sample.smoothedBytesPerSecond);
+            setRecordingUploadEta(sample.smoothedBytesPerSecond > 0
+              ? Math.max(0, (totalForProgress - absoluteSentBytes) / sample.smoothedBytesPerSecond)
+              : null);
+          },
+        );
+        setRecordingUploadNeedsRetry(false);
+        if (response.status === upload.alreadyUploadedStatus) {
+          await finishRecording(session, currentTotalBytes);
+          return;
+        }
+        const result = response.body;
+        const uploadDurationMs = Math.max(0, Math.round(performance.now() - requestStartedAt));
+        const isCompletedUpload =
+          result[upload.response.doneField] === true &&
+          result[upload.response.assetIdField] === upload.publicId;
+        session = await updateRecordingQueueSession(sessionId, {
+          uploadedBytes: end,
+          uploadConfirmed: isCompletedUpload,
+          uploadPendingStart: null,
+          uploadRangeCount: (session.uploadRangeCount || 0) + 1,
+          uploadDurationMs: (session.uploadDurationMs || 0) + uploadDurationMs,
+          retryCount: 0,
+          nextRetryAt: 0,
+          uploadLeaseUntil: Date.now() + 900_000,
+        });
+        uncertainUploadSessionsRef.current.delete(sessionId);
+        setRecordingUploadedBytes(end);
+        setRecordingTotalBytes(currentTotalBytes);
+        setRecordingProgress(currentTotalBytes > 0
+          ? Math.min(99, Math.round((end / currentTotalBytes) * 100))
+          : 0);
+        logLiveClass("recording upload range confirmed", {
+          sessionId,
+          start,
+          end,
+          totalBytes: currentTotalBytes,
+          rangeCount: session.uploadRangeCount,
+          uploadDurationMs,
+        });
+        if (finalizing && end === currentTotalBytes) {
+          if (!isCompletedUpload) throw new Error("Recording storage did not confirm the completed upload.");
+          await finishRecording(session, currentTotalBytes);
+          return;
+        }
       }
-
-      if (!uploadResult ||
-          uploadResult[upload.response.doneField] !== true ||
-          uploadResult[upload.response.assetIdField] !== upload.publicId) {
-        throw new Error("Recording storage did not confirm the completed upload.");
-      }
-      if (sessionId === info?.sessionId) {
-        setRecordingState("processing");
-        setRecordingProgress(100);
-        setNotice("Upload complete. Processing and attaching the recording to this class…");
-      }
-      await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
-        method: "POST",
-      });
-      await clearRecordingQueueSession(sessionId);
-      if (sessionId === info?.sessionId) {
-        setRecordingState("ready");
-        setRecordedChunkCount(0);
-        setNotice("Recording uploaded and confirmed.");
-      }
-      logLiveClass("recording upload confirmed by server", { sessionId });
     } catch (error) {
       const reason = error instanceof Error ? error.message : "The recording upload failed.";
       const session = await getRecordingQueueSession(sessionId).catch(() => null);
       if (session) {
         const retryCount = (session.retryCount || 0) + 1;
-        const delay = Math.min(30_000 * (2 ** Math.min(retryCount - 1, 7)), 60 * 60 * 1000);
+        const delay = Math.min(1000 * (2 ** Math.min(retryCount - 1, 5)), 30_000);
         await updateRecordingQueueSession(sessionId, {
           retryCount,
           nextRetryAt: Date.now() + delay,
@@ -831,10 +1109,14 @@ export default function LiveClassRoom() {
         }, delay);
       }
       if (sessionId === info?.sessionId) {
-        setRecordingState("saved");
+        const recorderIsActive = recorderRef.current?.state === "recording";
+        setRecordingUploadNeedsRetry(true);
+        if (!recorderIsActive) setRecordingState("saved");
         setNotice(isStorageProviderUploadError(error)
           ? STORAGE_PROVIDER_UNAVAILABLE_NOTICE
-          : `${reason} Upload will retry automatically when the connection is available.`);
+          : !navigator.onLine
+            ? "Waiting for connection - will resume automatically."
+            : `${reason} Upload will retry automatically.`);
       }
       logLiveClass("recording upload queued for retry", { sessionId, error: reason });
       void requestBackgroundRecordingSync();
@@ -843,6 +1125,12 @@ export default function LiveClassRoom() {
         await updateRecordingQueueSession(sessionId, { uploadLeaseUntil: 0 }).catch(() => undefined);
       }
       uploadInProgressRef.current = false;
+      setRecordingUploadActive(false);
+      const pendingUpload = pendingRecordingUploadsRef.current.entries().next().value as [string, boolean] | undefined;
+      if (pendingUpload) {
+        pendingRecordingUploadsRef.current.delete(pendingUpload[0]);
+        window.setTimeout(() => void uploadRecordingRef.current?.(pendingUpload[0], pendingUpload[1]), 0);
+      }
     }
   };
   uploadRecordingRef.current = uploadRecording;
@@ -871,6 +1159,8 @@ export default function LiveClassRoom() {
       type?: string;
       sessionId?: string;
       progress?: number;
+      speedBytesPerSecond?: number;
+      etaSeconds?: number | null;
       message?: string;
       providerUnavailable?: boolean;
     }>) => {
@@ -881,6 +1171,12 @@ export default function LiveClassRoom() {
         if (typeof event.data.progress === "number") {
           setRecordingProgress(Math.max(0, Math.min(100, event.data.progress)));
         }
+        if (typeof event.data.speedBytesPerSecond === "number") {
+          setRecordingUploadSpeed(event.data.speedBytesPerSecond);
+        }
+        if (typeof event.data.etaSeconds === "number") {
+          setRecordingUploadEta(event.data.etaSeconds);
+        }
       }
       if (event.data.type === "recording-processing") {
         setRecordingState("processing");
@@ -889,6 +1185,7 @@ export default function LiveClassRoom() {
       if (event.data.type === "recording-uploaded") {
         setRecordingState("ready");
         setRecordedChunkCount(0);
+        setRecordingUploadNeedsRetry(false);
         setNotice("Recording uploaded and confirmed.");
       }
       if (event.data.type === "recording-upload-failed") {
@@ -912,7 +1209,7 @@ export default function LiveClassRoom() {
         for (const session of sessions) {
           if (!active || !session.finalizePending ||
               (!force && (session.nextRetryAt || 0) > Date.now())) continue;
-          await uploadRecordingRef.current?.(session.sessionId);
+          await uploadRecordingRef.current?.(session.sessionId, force);
         }
       } catch (error) {
         logLiveClass("pending recording scan failed", { error: String(error) });
@@ -920,6 +1217,7 @@ export default function LiveClassRoom() {
     };
     const onOnline = () => {
       setIsOnline(true);
+      void uploadRecordingRef.current?.(info.sessionId, true);
       void retryPendingRecordings(true);
     };
     const onOffline = () => setIsOnline(false);
@@ -949,7 +1247,7 @@ export default function LiveClassRoom() {
       window.removeEventListener("offline", onOffline);
       navigator.serviceWorker?.removeEventListener("message", onServiceWorkerMessage);
     };
-  }, [info?.role]);
+  }, [info?.role, info?.sessionId]);
 
   const startClass = async () => {
     if (!info) return;
@@ -995,7 +1293,7 @@ export default function LiveClassRoom() {
 
     const chunks = await getQueuedRecordingChunks(sessionId);
     if (!navigator.onLine) {
-      setRecordingState(chunks.length ? "saved" : "idle");
+      setRecordingState(chunks.length || nextChunkNumberRef.current > 1 ? "saved" : "idle");
       setNotice(chunks.length
         ? "Recording saved locally. Upload and class finalization will resume automatically online."
         : "Class finalization is queued and will retry automatically online.");
@@ -1004,25 +1302,7 @@ export default function LiveClassRoom() {
     }
 
     try {
-      if (chunks.length === 0 && classWasLive) {
-        await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/start`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ recordingAvailable: false }),
-        });
-      }
-      await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/${action}`, {
-        method: "POST",
-      });
-      await updateRecordingQueueSession(sessionId, { endClassPending: false, cancelClassPending: false });
-      setInfo((current) => current ? { ...current, classStatus: action === "cancel" ? "cancelled" : "ended" } : current);
-      setStatus("failed");
-      if (chunks.length) {
-        await uploadRecording(sessionId);
-      } else {
-        await clearRecordingQueueSession(sessionId);
-        setRecordingState("idle");
-      }
+      await uploadRecording(sessionId, true);
     } catch (error) {
       setRecordingState(chunks.length ? "saved" : "idle");
       setNotice(chunks.length
@@ -1247,23 +1527,47 @@ export default function LiveClassRoom() {
                       ? "Recording unavailable"
                       : "Recording"}
                 {recordingState === "recording" ? ` · ${formatDuration(recordingDuration)}` : ""}
+                {recordingState === "recording" && recordingUploadActive ? ` · Uploading ${recordingProgress}%` : ""}
               </span>
             )}
-            {isTeacher && info.classStatus === "live" && recordingState !== "recording" && (
+            {isTeacher && info.classStatus === "live" &&
+              (recordingState !== "recording" || recordingUploadActive || recordingUploadNeedsRetry || !isOnline) && (
               <div className={`${styles.recordingControls} livekit-recording-controls`}>
                 {recordingState === "saved" && (
                   <>
-                    <p role="status">{isOnline ? "Saved locally. Upload retries automatically." : "Waiting for connection… will resume automatically."}</p>
+                    <p role="status">{isOnline ? "Saved locally. Upload retries automatically." : "Waiting for connection - will resume automatically."}</p>
                     <progress value={recordingProgress} max={100} aria-label="Recording upload progress" />
-                    <button type="button" onClick={() => void uploadRecordingRef.current?.(info.sessionId)} disabled={!isOnline}>Retry upload</button>
+                    <button type="button" onClick={() => void uploadRecordingRef.current?.(info.sessionId, true)} disabled={!isOnline}>Retry upload</button>
                   </>
+                )}
+                {recordingState === "recording" && !isOnline && (
+                  <p role="status">Waiting for connection - will resume automatically.</p>
+                )}
+                {recordingState === "recording" && recordingUploadActive && (
+                  <>
+                    <p role="status">
+                      Uploading recorded data {recordingProgress}%
+                      {recordingUploadSpeed > 0 ? ` · ${formatUploadSpeed(recordingUploadSpeed)}` : ""}
+                      {recordingUploadEta !== null ? ` · ${formatUploadEta(recordingUploadEta)} to catch up` : ""}
+                    </p>
+                    <progress value={recordingProgress} max={100} aria-label="Recording upload progress" />
+                  </>
+                )}
+                {recordingState === "recording" && recordingUploadNeedsRetry && (
+                  <button type="button" onClick={() => void uploadRecordingRef.current?.(info.sessionId, true)} disabled={!isOnline}>
+                    Retry upload
+                  </button>
                 )}
                 {recordingState === "processing" && <p role="status">Processing and attaching recording…</p>}
                 {recordingState === "ready" && <p role="status">Done. Recording uploaded and confirmed.</p>}
                 {recordingState === "failed" && <p role="status">Recording could not start. Previously saved chunks remain queued.</p>}
                 {recordingState === "uploading" && (
                   <>
-                    <p role="status">Uploading {recordingProgress}%</p>
+                    <p role="status">
+                      Uploading {recordingProgress}%
+                      {recordingUploadSpeed > 0 ? ` · ${formatUploadSpeed(recordingUploadSpeed)}` : ""}
+                      {recordingUploadEta !== null ? ` · ${formatUploadEta(recordingUploadEta)}` : ""}
+                    </p>
                     <progress value={recordingProgress} max={100} aria-label="Recording upload progress" />
                   </>
                 )}
@@ -1483,7 +1787,13 @@ export default function LiveClassRoom() {
                   ? "Done. Recording uploaded and attached to this class."
                   : isOnline
                     ? `Saved locally (${recordedChunkCount} chunks). Upload retries automatically.`
-                    : "Waiting for connection… will resume automatically."}
+                    : "Waiting for connection - will resume automatically."}
+            {recordingState === "uploading" && recordingUploadSpeed > 0
+              ? ` · ${formatUploadSpeed(recordingUploadSpeed)}`
+              : ""}
+            {recordingState === "uploading" && recordingUploadEta !== null
+              ? ` · ${formatUploadEta(recordingUploadEta)}`
+              : ""}
           </p>
           {(recordingState === "saved" || recordingState === "uploading" || recordingState === "processing") && (
             <div className="livekit-recording-upload-progress">
@@ -1492,7 +1802,7 @@ export default function LiveClassRoom() {
             </div>
           )}
           {recordingState === "saved" && (
-            <button type="button" onClick={() => void uploadRecordingRef.current?.(info.sessionId)} disabled={!isOnline}>
+            <button type="button" onClick={() => void uploadRecordingRef.current?.(info.sessionId, true)} disabled={!isOnline}>
               Retry upload
             </button>
           )}

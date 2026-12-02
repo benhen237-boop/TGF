@@ -140,6 +140,7 @@ async function restoreSessionFromChunks(sessionId, chunks) {
           sessionId,
           lastChunkNumber: chunks.reduce((latest, chunk) => Math.max(latest, chunk.chunkNumber), 0),
           lastElapsedSeconds: chunks.reduce((latest, chunk) => Math.max(latest, chunk.elapsedSeconds), 0),
+          totalBytes: chunks.reduce((total, chunk) => total + chunk.blob.size, 0),
           startedAt: Date.now(),
           finalizePending: true,
           mimeType: chunks.find((chunk) => chunk.blob.type)?.blob.type || "video/webm",
@@ -186,6 +187,23 @@ async function notifyClients(type, sessionId, details = {}) {
   for (const client of windows) client.postMessage({ type, sessionId, ...details });
 }
 
+function getRecordingMetrics(session, totalBytes) {
+  return {
+    totalBytes,
+    rangeCount: session.uploadRangeCount || 0,
+    signDurationMs: session.signatureDurationMs || 0,
+    uploadDurationMs: session.uploadDurationMs || 0,
+  };
+}
+
+async function completeRecording(sessionId, session, totalBytes) {
+  await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ metrics: getRecordingMetrics(session, totalBytes) }),
+  });
+}
+
 async function requestJson(url, init = {}) {
   const response = await fetch(url, {
     credentials: "include",
@@ -209,6 +227,16 @@ async function uploadSession(sessionId, force = false) {
     if (!session) return;
     if (!session.finalizePending) return;
     if (!force && (session.nextRetryAt || 0) > Date.now()) return;
+    if ((session.uploadId && session.uploadProtocolVersion !== 1) ||
+        (session.uploadPendingStart !== null && session.uploadPendingStart !== undefined)) {
+      session = await updateSession(sessionId, {
+        uploadId: crypto.randomUUID(),
+        uploadProtocolVersion: 1,
+        uploadedBytes: 0,
+        uploadConfirmed: false,
+        uploadPendingStart: null,
+      });
+    }
     const chunks = await getChunks(sessionId);
     const endAction = session.cancelClassPending ? "cancel" : session.endClassPending ? "end" : null;
     if (endAction) {
@@ -226,9 +254,7 @@ async function uploadSession(sessionId, force = false) {
     await notifyClients("recording-uploading", sessionId);
     if (chunks.length === 0) {
       if (session.lastChunkNumber > 0) {
-        await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
-          method: "POST",
-        });
+        await completeRecording(sessionId, session, session.totalBytes || 0);
         await clearSession(sessionId);
         await notifyClients("recording-uploaded", sessionId);
         return;
@@ -238,14 +264,17 @@ async function uploadSession(sessionId, force = false) {
     }
     const mimeType = session.mimeType || chunks.find((chunk) => chunk.blob.type)?.blob.type || "video/webm";
     const file = new Blob(chunks.map((chunk) => chunk.blob), { type: mimeType });
+    const signStartedAt = performance.now();
     const signature = await requestJson(
       `/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-signature`,
       { method: "POST" },
     );
+    const signatureDurationMs = Math.round(performance.now() - signStartedAt);
+    session = await updateSession(sessionId, {
+      signatureDurationMs: (session.signatureDurationMs || 0) + signatureDurationMs,
+    });
     if (signature.alreadyFinalized) {
-      await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
-        method: "POST",
-      });
+      await completeRecording(sessionId, session, session.totalBytes || 0);
       await clearSession(sessionId);
       await notifyClients("recording-uploaded", sessionId);
       return;
@@ -257,7 +286,7 @@ async function uploadSession(sessionId, force = false) {
         !upload.method ||
         !Number.isInteger(upload.alreadyUploadedStatus) ||
         !Number.isInteger(upload.chunkSizeBytes) ||
-        upload.chunkSizeBytes <= 0 ||
+        upload.chunkSizeBytes < 5000000 ||
         !upload.fileFieldName ||
         !upload.fields ||
         !upload.headers ||
@@ -273,20 +302,27 @@ async function uploadSession(sessionId, force = false) {
         [upload.response.doneField]: true,
       }
       : null;
-    await updateSession(sessionId, { uploadId, uploadedBytes, mimeType, uploadLeaseUntil: Date.now() + 900_000 });
+    session = await updateSession(sessionId, {
+      uploadId,
+      uploadProtocolVersion: 1,
+      uploadedBytes,
+      mimeType,
+      uploadLeaseUntil: Date.now() + 900_000,
+    });
     const chunkSize = upload.chunkSizeBytes;
     await notifyClients("recording-progress", sessionId, { progress: Math.round((uploadedBytes / file.size) * 100) });
 
     while (uploadedBytes < file.size) {
       const start = uploadedBytes;
       const end = Math.min(start + chunkSize, file.size);
+      const filePart = file.slice(start, end, mimeType);
       const form = new FormData();
-      form.append(upload.fileFieldName, file.slice(start, end, mimeType), mimeType.includes("mp4") ? "recording.mp4" : "recording.webm");
+      form.append(upload.fileFieldName, filePart, mimeType.includes("mp4") ? "recording.mp4" : "recording.webm");
       for (const [name, value] of Object.entries(upload.fields)) form.append(name, value);
       const templateValues = {
         start: String(start),
         end: String(end - 1),
-        total: String(file.size),
+        total: String(end === file.size ? file.size : -1),
         uploadId,
       };
       const headers = Object.fromEntries(
@@ -295,15 +331,18 @@ async function uploadSession(sessionId, force = false) {
           value.replace(/\{(start|end|total|uploadId)\}/g, (_match, key) => templateValues[key]),
         ]),
       );
+      session = await updateSession(sessionId, {
+        uploadPendingStart: start,
+        uploadLeaseUntil: Date.now() + 900_000,
+      });
+      const rangeStartedAt = performance.now();
       const response = await fetch(upload.url, {
         method: upload.method,
         headers,
         body: form,
       });
       if (response.status === upload.alreadyUploadedStatus) {
-        await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
-          method: "POST",
-        });
+        await completeRecording(sessionId, session, file.size);
         await clearSession(sessionId);
         await notifyClients("recording-uploaded", sessionId);
         return;
@@ -331,14 +370,25 @@ async function uploadSession(sessionId, force = false) {
       }
       uploadResult = result;
       uploadedBytes = end;
-      await updateSession(sessionId, {
+      const uploadDurationMs = Math.max(0, Math.round(performance.now() - rangeStartedAt));
+      session = await updateSession(sessionId, {
         uploadedBytes,
         uploadConfirmed:
           result[upload.response.doneField] === true &&
           result[upload.response.assetIdField] === upload.publicId,
+        uploadPendingStart: null,
+        uploadRangeCount: (session.uploadRangeCount || 0) + 1,
+        uploadDurationMs: (session.uploadDurationMs || 0) + uploadDurationMs,
+        retryCount: 0,
+        nextRetryAt: 0,
         uploadLeaseUntil: Date.now() + 900_000,
       });
-      await notifyClients("recording-progress", sessionId, { progress: Math.round((uploadedBytes / file.size) * 100) });
+      const speedBytesPerSecond = uploadDurationMs > 0 ? Math.round((end - start) * 1000 / uploadDurationMs) : 0;
+      await notifyClients("recording-progress", sessionId, {
+        progress: Math.round((uploadedBytes / file.size) * 100),
+        speedBytesPerSecond,
+        etaSeconds: speedBytesPerSecond > 0 ? Math.ceil((file.size - uploadedBytes) / speedBytesPerSecond) : null,
+      });
     }
 
     if (!uploadResult ||
@@ -347,9 +397,7 @@ async function uploadSession(sessionId, force = false) {
       throw new Error("Recording storage did not confirm the completed upload.");
     }
     await notifyClients("recording-processing", sessionId);
-    await requestJson(`/api/collaboration/sessions/${encodeURIComponent(sessionId)}/recording-complete`, {
-      method: "POST",
-    });
+    await completeRecording(sessionId, session, file.size);
     await clearSession(sessionId);
     await notifyClients("recording-uploaded", sessionId);
   } catch (error) {
@@ -359,7 +407,7 @@ async function uploadSession(sessionId, force = false) {
     let retryAt = 0;
     if (session) {
       const retryCount = (session.retryCount || 0) + 1;
-      const delay = Math.min(30_000 * (2 ** Math.min(retryCount - 1, 7)), 60 * 60 * 1000);
+      const delay = Math.min(1000 * (2 ** Math.min(retryCount - 1, 5)), 30_000);
       retryAt = Date.now() + delay;
       await updateSession(sessionId, {
         retryCount,

@@ -101,6 +101,7 @@ function parseRecordingAsset(asset, expectedPublicId) {
   return {
     secureUrl: asset.secure_url,
     format,
+    bytes: asset.bytes,
   };
 }
 

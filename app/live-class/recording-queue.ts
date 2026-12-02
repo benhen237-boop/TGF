@@ -12,10 +12,16 @@ export interface RecordingQueueSession {
   lastElapsedSeconds: number;
   startedAt: number;
   finalizePending: boolean;
+  totalBytes?: number;
   mimeType?: string;
   uploadId?: string;
+  uploadProtocolVersion?: number;
   uploadedBytes?: number;
   uploadConfirmed?: boolean;
+  uploadRangeCount?: number;
+  signatureDurationMs?: number;
+  uploadDurationMs?: number;
+  uploadPendingStart?: number | null;
   retryCount?: number;
   nextRetryAt?: number;
   uploadLeaseUntil?: number;
@@ -96,33 +102,43 @@ export async function queueRecordingChunk(
     await new Promise<void>((resolve, reject) => {
       const transaction = database.transaction([CHUNKS_STORE, SESSIONS_STORE], "readwrite");
       const sessionStore = transaction.objectStore(SESSIONS_STORE);
+      const chunkStore = transaction.objectStore(CHUNKS_STORE);
       let failure: Error | DOMException | null = null;
-      const chunkRequest = transaction.objectStore(CHUNKS_STORE).put({
-        key: chunkKey(sessionId, chunkNumber),
-        sessionId,
-        chunkNumber,
-        elapsedSeconds,
-        blob,
-      } satisfies QueuedRecordingChunk);
-      chunkRequest.onerror = () => {
-        failure = chunkRequest.error;
+      const key = chunkKey(sessionId, chunkNumber);
+      const existingRequest = chunkStore.get(key);
+      existingRequest.onerror = () => {
+        failure = existingRequest.error;
       };
-      const sessionRequest = sessionStore.get(sessionId);
-      sessionRequest.onerror = () => {
-        failure = sessionRequest.error;
-      };
-      sessionRequest.onsuccess = () => {
-        const session = sessionRequest.result as RecordingQueueSession | undefined;
-        if (!session) {
-          failure = new Error("The recording session is missing from local storage.");
-          transaction.abort();
-          return;
-        }
-        session.lastChunkNumber = Math.max(session.lastChunkNumber, chunkNumber);
-        session.lastElapsedSeconds = Math.max(session.lastElapsedSeconds, elapsedSeconds);
-        const updateRequest = sessionStore.put(session);
-        updateRequest.onerror = () => {
-          failure = updateRequest.error;
+      existingRequest.onsuccess = () => {
+        const isNewChunk = !existingRequest.result;
+        const chunkRequest = chunkStore.put({
+          key,
+          sessionId,
+          chunkNumber,
+          elapsedSeconds,
+          blob,
+        } satisfies QueuedRecordingChunk);
+        chunkRequest.onerror = () => {
+          failure = chunkRequest.error;
+        };
+        const sessionRequest = sessionStore.get(sessionId);
+        sessionRequest.onerror = () => {
+          failure = sessionRequest.error;
+        };
+        sessionRequest.onsuccess = () => {
+          const session = sessionRequest.result as RecordingQueueSession | undefined;
+          if (!session) {
+            failure = new Error("The recording session is missing from local storage.");
+            transaction.abort();
+            return;
+          }
+          session.lastChunkNumber = Math.max(session.lastChunkNumber, chunkNumber);
+          session.lastElapsedSeconds = Math.max(session.lastElapsedSeconds, elapsedSeconds);
+          if (isNewChunk) session.totalBytes = (session.totalBytes || 0) + blob.size;
+          const updateRequest = sessionStore.put(session);
+          updateRequest.onerror = () => {
+            failure = updateRequest.error;
+          };
         };
       };
       transaction.oncomplete = () => resolve();
@@ -239,6 +255,7 @@ export async function restoreOrphanedRecordingSessions(): Promise<number> {
       const orphanedSessions = new Map<string, {
         lastChunkNumber: number;
         lastElapsedSeconds: number;
+        totalBytes: number;
         mimeType: string;
       }>();
       let restoredSessions = 0;
@@ -268,6 +285,7 @@ export async function restoreOrphanedRecordingSessions(): Promise<number> {
             orphanedSessions.set(chunk.sessionId, {
               lastChunkNumber: Math.max(existing?.lastChunkNumber || 0, chunk.chunkNumber),
               lastElapsedSeconds: Math.max(existing?.lastElapsedSeconds || 0, chunk.elapsedSeconds),
+              totalBytes: (existing?.totalBytes || 0) + chunk.blob.size,
               mimeType: existing?.mimeType || chunk.blob.type || "video/webm",
             });
           }

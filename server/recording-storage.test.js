@@ -100,6 +100,7 @@ test("validates the recording asset and classifies a missing asset", async () =>
   assert.deepEqual(await successStorage.verifyAsset("recordings/session"), {
     secureUrl: "https://media.example/recording.mp4",
     format: "mp4",
+    bytes: 42,
   });
   assert.deepEqual(await successStorage.inspectAsset("recordings/session"), {
     exists: true,
