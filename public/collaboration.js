@@ -1379,11 +1379,12 @@
           )) return;
           deleteButton.disabled = true;
           try {
-            await request(`/api/collaboration/recordings/${encodeURIComponent(item.sessionId)}`, {
+            const result = await request(`/api/collaboration/recordings/${encodeURIComponent(item.sessionId)}`, {
               method: "DELETE",
               body: JSON.stringify({}),
             });
             await loadRecordings();
+            if (result.message) showRecordingNotice(result.message);
           } catch (error) {
             card.append(element("p", "admin-message is-error", error.message));
             deleteButton.disabled = false;
@@ -1468,11 +1469,12 @@
             )) return;
             deleteButton.disabled = true;
             try {
-              await request(`/api/collaboration/recordings/${encodeURIComponent(item.sessionId)}`, {
+              const result = await request(`/api/collaboration/recordings/${encodeURIComponent(item.sessionId)}`, {
                 method: "DELETE",
                 body: JSON.stringify({}),
               });
               await loadRecordings();
+              if (result.message) showRecordingNotice(result.message);
             } catch (error) {
               card.append(element("p", "admin-message is-error", error.message));
               deleteButton.disabled = false;
@@ -1526,6 +1528,43 @@
             setEmpty(list, "No class recordings are available yet.");
             continue;
           }
+          const cleanupButton = element(
+            "button",
+            "small-action small-action-danger",
+            "Delete all failed and legacy entries",
+          );
+          cleanupButton.type = "button";
+          cleanupButton.addEventListener("click", async () => {
+            cleanupButton.disabled = true;
+            try {
+              const preview = await request("/api/collaboration/admin/recording-cleanup-preview");
+              const sessionIds = Array.isArray(preview.cleanupCandidateSessionIds)
+                ? preview.cleanupCandidateSessionIds
+                : [];
+              if (!sessionIds.length) {
+                showRecordingNotice("No failed or legacy entries are eligible for cleanup.");
+                return;
+              }
+              if (!window.confirm(
+                `Permanently remove ${sessionIds.length} failed or legacy entries? ` +
+                "Playable files in the current Cloudinary account are excluded. Files in old accounts and local browser chunks will not be touched; class history and attendance will be kept.",
+              )) return;
+              const result = await request("/api/collaboration/admin/recording-cleanup", {
+                method: "POST",
+                body: JSON.stringify({ sessionIds }),
+              });
+              await loadRecordings();
+              showRecordingNotice(
+                `Removed ${result.deletedCount} entries; ${result.skippedCount} skipped and ${result.failedCount} failed.`,
+                result.failedCount > 0,
+              );
+            } catch (error) {
+              showRecordingNotice(error.message, true);
+            } finally {
+              cleanupButton.disabled = false;
+            }
+          });
+          list.append(cleanupButton);
           for (const [courseId, items] of courses) {
             const group = element("details", "collaboration-recording-group");
             const heading = element("summary", "", `${items[0].programmeTitle} · ${items.length} classes`);
@@ -1543,6 +1582,14 @@
     } catch (error) {
       lists.forEach((list) => setEmpty(list, error.message));
     }
+  }
+
+  function showRecordingNotice(message, isError = false) {
+    const list = document.querySelector("[data-collab-admin-recordings]");
+    if (!list) return;
+    const notice = element("p", `admin-message${isError ? " is-error" : ""}`, message);
+    notice.setAttribute("role", isError ? "alert" : "status");
+    list.prepend(notice);
   }
 
   function notificationContainer() {

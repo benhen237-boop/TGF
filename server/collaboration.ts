@@ -19,6 +19,7 @@ import {
 import {
   moveRecordingToTrash,
   permanentlyDeleteFailedRecording,
+  permanentlyDeleteRecordingFromTrash,
 } from "./recording-trash.js";
 import {
   listLiveSessionAttendees,
@@ -306,6 +307,35 @@ export async function publishCollaborationEvent(
   }
 }
 
+async function publishRecordingListsChanged(pool: Pool, sessionId: string): Promise<void> {
+  try {
+    const session = await pool.query<{ teacher_id: string; programme_id: string }>(
+      `SELECT teacher_id, programme_id
+       FROM tgf_live_sessions
+       WHERE id = $1`,
+      [sessionId],
+    );
+    const row = session.rows[0];
+    if (!row) return;
+    const learners = await pool.query<{ user_id: string }>(
+      `SELECT user_id
+       FROM tgf_enrollments
+       WHERE programme_id = $1 AND approval_status = 'approved'`,
+      [row.programme_id],
+    );
+    const recipients = new Set([
+      "administrator",
+      row.teacher_id,
+      ...learners.rows.map((learner) => learner.user_id),
+    ]);
+    await Promise.all([...recipients].map((recipient) =>
+      publishCollaborationEvent(pool, recipient, "recording-dismissed", sessionId)));
+  } catch (error) {
+    const code = isRecord(error) && typeof error.code === "string" ? error.code : "unexpected";
+    console.error(`Recording list refresh notification failed (error code: ${code}).`);
+  }
+}
+
 async function createNotification(
   services: CollaborationServices,
   recipient: string,
@@ -359,6 +389,38 @@ function errorResponse(
   }
   services.safeLogFailure(operation, error);
   return services.jsonResponse(503, { error: fallback });
+}
+
+function getRecordingDeleteErrorDetails(error: unknown) {
+  const record = isRecord(error) ? error : null;
+  const code = typeof record?.code === "string"
+    ? record.code.slice(0, 100)
+    : typeof record?.providerCode === "string"
+      ? record.providerCode.slice(0, 100)
+      : "RECORDING_DELETE_FAILED";
+  let message = typeof record?.message === "string"
+    ? record.message
+    : "The recording delete operation failed.";
+  if (record?.name === "RecordingStorageError") {
+    message = getRecordingStorageErrorDetails(error).message;
+  }
+  const secrets = [
+    process.env.CLOUDINARY_API_SECRET,
+    process.env.CLOUDINARY_API_KEY,
+    process.env.DATABASE_URL,
+  ].filter((value): value is string => Boolean(value));
+  for (const secret of secrets) message = message.split(secret).join("[REDACTED]");
+  message = message
+    .replace(/(password|secret|token|authorization|api[_-]?key)\s*[:=]\s*[^,\s;]+/gi, "$1=[REDACTED]")
+    .replace(/(?:postgres|postgresql):\/\/[^\s]+/gi, "[REDACTED_DATABASE_URL]")
+    .slice(0, 500);
+  return { code, message };
+}
+
+function logRecordingDeleteFailure(operation: string, error: unknown) {
+  const details = getRecordingDeleteErrorDetails(error);
+  console.error(`[recording-delete] ${operation} failed ${JSON.stringify(details)}`);
+  return details;
 }
 
 async function notifyConversationParticipants(
@@ -1588,26 +1650,43 @@ async function dismissFailedRecording(
   const existing = await services.pool.query<{
     recording_status: string;
     teacher_id: string;
+    recording_hidden_from_admin_at: Date | null;
   }>(
-    "SELECT recording_status, teacher_id FROM tgf_live_sessions WHERE id = $1",
+    `SELECT recording_status, teacher_id, recording_hidden_from_admin_at
+     FROM tgf_live_sessions WHERE id = $1`,
     [sessionId],
   );
   if (!existing.rows[0]) {
-    return services.jsonResponse(404, { error: "This failed class recording was not found." });
+    return services.jsonResponse(200, { deleted: true, alreadyGone: true });
   }
   if (account.role === "teacher" && existing.rows[0].teacher_id !== account.id) {
     return services.jsonResponse(403, { error: "Only the assigned tutor can delete this failed recording." });
+  }
+  if (account.role === "administrator" && existing.rows[0].recording_hidden_from_admin_at) {
+    return services.jsonResponse(200, { deleted: true, alreadyGone: true });
   }
   if (existing.rows[0].recording_status !== "failed") {
     return services.jsonResponse(409, { error: "Only failed class recordings can be deleted from this list." });
   }
   const deleted = await permanentlyDeleteFailedRecording(services.pool, sessionId);
-  if (!deleted) return services.jsonResponse(409, { error: "This failed class recording is no longer available." });
-  await Promise.all([
-    publishCollaborationEvent(services.pool, "administrator", "recording-dismissed", sessionId),
-    publishCollaborationEvent(services.pool, deleted.teacherId, "recording-dismissed", sessionId),
-  ]);
-  return services.jsonResponse(200, { deleted: true });
+  if (!deleted) return services.jsonResponse(200, { deleted: true, alreadyGone: true });
+  await publishRecordingListsChanged(services.pool, sessionId);
+  const message = deleted.skippedLegacyPublicIds.length
+    ? "Record removed. The file in the old Cloudinary account was not touched."
+    : deleted.providerRejectedPublicIds.length
+      ? "Record removed. Cloudinary rejected the delete; the file was not touched."
+      : deleted.unidentifiedAssetCount
+        ? "Record removed. A storage file could not be identified and was not touched."
+        : deleted.notFoundPublicIds.length
+          ? "Record removed. The Cloudinary file was already missing."
+          : "Record removed.";
+  return services.jsonResponse(200, {
+    deleted: true,
+    cloudinaryFilesDeleted: deleted.deletedPublicIds.length,
+    cloudinaryFilesNotFound: deleted.notFoundPublicIds.length,
+    cloudinaryFilesNotTouched: deleted.skippedPublicIds.length + deleted.unidentifiedAssetCount,
+    message,
+  });
 }
 
 async function removeTeacherRecordingMetadata(
@@ -1629,11 +1708,13 @@ async function removeTeacherRecordingMetadata(
       recording_status: string;
       recording_url: string;
       cloudinary_public_id: string;
+      recording_hidden_from_teacher_at: Date | null;
       recording_deleted_at: Date | null;
       recording_purge_started_at: Date | null;
     }>(
       `SELECT teacher_id, ended_at, recording_status, recording_url,
-              cloudinary_public_id, recording_deleted_at, recording_purge_started_at
+              cloudinary_public_id, recording_hidden_from_teacher_at,
+              recording_deleted_at, recording_purge_started_at
        FROM tgf_live_sessions WHERE id = $1 FOR UPDATE`,
       [sessionId],
     );
@@ -1641,12 +1722,17 @@ async function removeTeacherRecordingMetadata(
     if (!session) {
       await client.query("ROLLBACK");
       transactionOpen = false;
-      return services.jsonResponse(404, { error: "This class recording was not found." });
+      return services.jsonResponse(200, { deleted: true, alreadyGone: true });
     }
     if (session.teacher_id !== account.id) {
       await client.query("ROLLBACK");
       transactionOpen = false;
       return services.jsonResponse(403, { error: "Only the assigned tutor can remove this recording." });
+    }
+    if (session.recording_hidden_from_teacher_at) {
+      await client.query("ROLLBACK");
+      transactionOpen = false;
+      return services.jsonResponse(200, { deleted: true, alreadyGone: true });
     }
     if (!session.ended_at || session.recording_deleted_at || session.recording_purge_started_at ||
         !["pending", "uploading", "ready", "failed"].includes(session.recording_status)) {
@@ -1718,14 +1804,12 @@ async function removeTeacherRecordingMetadata(
     }
     await client.query("COMMIT");
     transactionOpen = false;
-    await Promise.all([
-      publishCollaborationEvent(services.pool, "administrator", "recording-dismissed", sessionId),
-      publishCollaborationEvent(services.pool, account.id, "recording-dismissed", sessionId),
-    ]);
+    await publishRecordingListsChanged(services.pool, sessionId);
     return services.jsonResponse(200, {
       deleted: true,
       cloudinaryFilesDeleted: 0,
       browserChunksTouched: false,
+      message: "Recording metadata removed. Cloudinary files and local browser chunks were not touched.",
     });
   } catch (error) {
     if (transactionOpen) await client.query("ROLLBACK");
@@ -1743,23 +1827,28 @@ async function removeRecordingFromList(
   if (account.role === "administrator") {
     const trashed = await moveRecordingToTrash(services.pool, sessionId, account.id);
     if (trashed) {
-      await publishCollaborationEvent(services.pool, "administrator", "recording-dismissed", sessionId);
-      return services.jsonResponse(200, { deleted: true, movedToTrash: true });
+      await publishRecordingListsChanged(services.pool, sessionId);
+      return services.jsonResponse(200, {
+        deleted: true,
+        movedToTrash: true,
+        message: "Recording moved to Trash.",
+      });
     }
 
     const existing = await services.pool.query<{
       recording_status: string;
       recording_deleted_at: Date | null;
+      recording_hidden_from_admin_at: Date | null;
     }>(
-      `SELECT recording_status, recording_deleted_at
+      `SELECT recording_status, recording_deleted_at, recording_hidden_from_admin_at
        FROM tgf_live_sessions WHERE id = $1`,
       [sessionId],
     );
     if (!existing.rows[0]) {
-      return services.jsonResponse(404, { error: "This class recording was not found." });
+      return services.jsonResponse(200, { deleted: true, alreadyGone: true });
     }
-    if (existing.rows[0].recording_deleted_at) {
-      return services.jsonResponse(409, { error: "This recording is already in Trash." });
+    if (existing.rows[0].recording_deleted_at || existing.rows[0].recording_hidden_from_admin_at) {
+      return services.jsonResponse(200, { deleted: true, alreadyGone: true });
     }
     if (existing.rows[0].recording_status !== "failed") {
       return services.jsonResponse(409, { error: "Only an uploaded class recording can be moved to Trash." });
@@ -1981,7 +2070,7 @@ async function previewRecordingCleanup(
     recording_hidden_from_admin_at: Date | null;
     recording_id: string | null;
     upload_status: string | null;
-    parts: Array<{ publicId: string; status: string }> | null;
+    parts: Array<{ publicId: string | null; secureUrl: string; status: string }> | null;
   }>(
     `SELECT session.id::text AS session_id, session.recording_status,
             session.ended_at, session.recording_url, session.cloudinary_public_id,
@@ -1993,6 +2082,7 @@ async function previewRecordingCleanup(
             COALESCE((
               SELECT json_agg(json_build_object(
                 'publicId', NULLIF(part.cloudinary_public_id, ''),
+                'secureUrl', part.secure_url,
                 'status', part.upload_status
               ) ORDER BY part.part_number)
               FROM tgf_live_recording_parts part
@@ -2004,10 +2094,15 @@ async function previewRecordingCleanup(
   );
   const recordings = [];
   for (const row of result.rows) {
-    const legacyUnavailable = isLegacyCloudinaryRecordingUrl(row.recording_url);
-    const partAssets = Array.isArray(row.parts)
-      ? row.parts.filter((part) => typeof part.publicId === "string" && part.publicId)
-      : [];
+    const parts = Array.isArray(row.parts) ? row.parts : [];
+    const partAssets = parts.filter((part) => typeof part.publicId === "string" && part.publicId);
+    const legacyUnavailable = isLegacyCloudinaryRecordingUrl(row.recording_url) ||
+      parts.some((part) => isLegacyCloudinaryRecordingUrl(part.secureUrl));
+    const unidentifiedCurrentAsset = Boolean(
+      row.recording_url && !row.cloudinary_public_id &&
+      !isLegacyCloudinaryRecordingUrl(row.recording_url),
+    ) || parts.some((part) =>
+      part.secureUrl && !part.publicId && !isLegacyCloudinaryRecordingUrl(part.secureUrl));
     const publicIds = [...new Set([
       row.cloudinary_public_id,
       ...partAssets.map((part) => part.publicId),
@@ -2076,9 +2171,9 @@ async function previewRecordingCleanup(
       row.ended_at &&
       !row.recording_deleted_at &&
       !row.recording_purge_started_at &&
-      !row.recording_hidden_from_teacher_at &&
-      !row.recording_hidden_from_admin_at &&
       hasSafeStatus &&
+      (row.recording_status === "failed" || (row.recording_status === "ready" && legacyUnavailable)) &&
+      !unidentifiedCurrentAsset &&
       assetExists === false,
     );
     recordings.push({
@@ -2103,11 +2198,115 @@ async function previewRecordingCleanup(
     dryRun: true,
     deleted: 0,
     count: recordings.length,
+    cleanupCandidateCount: recordings.filter((recording) => recording.cleanupCandidate).length,
     recordings,
     cleanupCandidateSessionIds: recordings
       .filter((recording) => recording.cleanupCandidate)
       .map((recording) => recording.sessionId),
   }, { "Cache-Control": "no-store" });
+}
+
+async function deleteAllFailedAndLegacyRecordings(
+  request: Request,
+  account: CollaborationAccount,
+  services: CollaborationServices,
+): Promise<Response> {
+  if (account.role !== "administrator") {
+    return services.jsonResponse(403, { error: "Administrator access is required." });
+  }
+  let payload: Record<string, unknown>;
+  try {
+    payload = await readJson(request);
+  } catch {
+    return services.jsonResponse(400, { error: "Choose valid recording entries from the cleanup preview." });
+  }
+  if (!Array.isArray(payload.sessionIds) ||
+      payload.sessionIds.length > 500 ||
+      payload.sessionIds.some((sessionId) => typeof sessionId !== "string" || !isUuid(sessionId))) {
+    return services.jsonResponse(400, { error: "Choose valid recording entries from the cleanup preview." });
+  }
+  const requestedIds = [...new Set(payload.sessionIds as string[])];
+  if (requestedIds.length === 0) {
+    return services.jsonResponse(200, { deletedCount: 0, skippedCount: 0, results: [] });
+  }
+
+  const previewResponse = await previewRecordingCleanup(account, services);
+  if (!previewResponse.ok) return previewResponse;
+  const preview = await previewResponse.json() as {
+    cleanupCandidateSessionIds?: string[];
+    recordings?: Array<{ sessionId: string; status: string; cleanupCandidate: boolean }>;
+  };
+  const safeCandidates = new Set(preview.cleanupCandidateSessionIds || []);
+  const candidateDetails = new Map(
+    (preview.recordings || [])
+      .filter((recording) => recording.cleanupCandidate)
+      .map((recording) => [recording.sessionId, recording]),
+  );
+  const results: Array<{ sessionId: string; status: "deleted" | "skipped" | "failed"; message: string }> = [];
+  const leaveCloudinaryAssetsUntouched = async (publicIds: string[]) => ({
+    deletedPublicIds: [],
+    notFoundPublicIds: [],
+    skippedPublicIds: publicIds,
+    skippedLegacyPublicIds: [],
+    providerRejectedPublicIds: publicIds,
+  });
+
+  for (const sessionId of requestedIds) {
+    if (!safeCandidates.has(sessionId)) {
+      results.push({
+        sessionId,
+        status: "skipped",
+        message: "The recording is no longer eligible or a current-account asset could not be ruled out.",
+      });
+      continue;
+    }
+    const candidate = candidateDetails.get(sessionId);
+    try {
+      let deleted = null;
+      if (candidate?.status === "failed") {
+        deleted = await permanentlyDeleteFailedRecording(
+          services.pool,
+          sessionId,
+          leaveCloudinaryAssetsUntouched,
+        );
+      } else if (candidate?.status === "ready") {
+        const trashed = await moveRecordingToTrash(services.pool, sessionId, account.id);
+        if (trashed) {
+          deleted = await permanentlyDeleteRecordingFromTrash(
+            services.pool,
+            sessionId,
+            leaveCloudinaryAssetsUntouched,
+          );
+        }
+      }
+      if (!deleted) {
+        results.push({
+          sessionId,
+          status: "skipped",
+          message: "The recording changed before cleanup and was kept.",
+        });
+        continue;
+      }
+      await publishRecordingListsChanged(services.pool, sessionId);
+      results.push({
+        sessionId,
+        status: "deleted",
+        message: deleted.skippedPublicIds.length || deleted.unidentifiedAssetCount
+          ? "Database entry removed; Cloudinary files were not touched."
+          : "Database entry removed; no playable current-account asset was found.",
+      });
+    } catch (error) {
+      const details = logRecordingDeleteFailure("Bulk recording cleanup", error);
+      results.push({ sessionId, status: "failed", message: details.message });
+    }
+  }
+
+  return services.jsonResponse(200, {
+    deletedCount: results.filter((result) => result.status === "deleted").length,
+    skippedCount: results.filter((result) => result.status === "skipped").length,
+    failedCount: results.filter((result) => result.status === "failed").length,
+    results,
+  });
 }
 
 async function listTeacherLiveGroups(
@@ -4519,6 +4718,10 @@ export async function handleCollaborationRequest(
       if (request.method !== "GET") return services.jsonResponse(405, { error: "Method not allowed." });
       return await previewRecordingCleanup(account, services);
     }
+    if (pathname === "/api/collaboration/admin/recording-cleanup") {
+      if (request.method !== "POST") return services.jsonResponse(405, { error: "Method not allowed." });
+      return await deleteAllFailedAndLegacyRecordings(request, account, services);
+    }
     if (segments.length === 6 &&
         segments.slice(0, 4).join("/") === "api/collaboration/admin/recordings" &&
         segments[5] === "retry-notifications" && request.method === "POST") {
@@ -4726,6 +4929,15 @@ export async function handleCollaborationRequest(
     const databaseErrorCode = error && typeof error === "object" && "code" in error
       ? String((error as { code: unknown }).code)
       : "";
+    if (request.method === "DELETE" && segments[2] === "recordings") {
+      const details = logRecordingDeleteFailure("DELETE recording", error);
+      const schemaError = ["42703", "42P01", "42704"].includes(databaseErrorCode);
+      return services.jsonResponse(schemaError ? 503 : 500, {
+        error: details.message,
+        code: details.code,
+        ...(schemaError ? { category: "recording_schema_out_of_date" } : {}),
+      });
+    }
     if (isRecordingRoute && ["42703", "42P01", "42704"].includes(databaseErrorCode)) {
       logBrowserRecordingFailure(`${request.method} ${segments[4] || "recordings"} schema check`, error);
       return services.jsonResponse(503, {

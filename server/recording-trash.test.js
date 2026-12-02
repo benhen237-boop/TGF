@@ -114,6 +114,12 @@ test("permanently deletes failed recording assets from both dashboards", async (
     id: sessionId,
     title: "Software Engineering · Nov 24, 2026",
     teacherId: "teacher-id",
+    deletedPublicIds: ["legacy-video", "partial-video"],
+    notFoundPublicIds: [],
+    skippedPublicIds: [],
+    skippedLegacyPublicIds: [],
+    providerRejectedPublicIds: [],
+    unidentifiedAssetCount: 0,
   });
   assert.ok(statements.some((sql) => sql.includes("DELETE FROM tgf_live_recordings")));
   assert.ok(statements.some((sql) => sql.includes("recording_hidden_from_admin_at")));

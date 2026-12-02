@@ -318,8 +318,13 @@ export function createCloudinaryRecordingStorage({
       const uniquePublicIds = [...new Set(
         publicIds.filter((publicId) => typeof publicId === "string" && publicId),
       )];
-      if (!uniquePublicIds.length) return;
+      if (!uniquePublicIds.length) {
+        return { deletedPublicIds: [], notFoundPublicIds: [], skippedPublicIds: [] };
+      }
       const { apiKey, apiSecret } = getCredentials();
+      const deletedPublicIds = [];
+      const notFoundPublicIds = [];
+      const skippedPublicIds = [];
       for (const publicId of uniquePublicIds) {
         let result;
         try {
@@ -329,18 +334,32 @@ export function createCloudinaryRecordingStorage({
             invalidate: true,
           });
         } catch (error) {
-          throw normalizeProviderError(
+          const normalized = normalizeProviderError(
             error,
             "Recording asset deletion failed",
             [apiSecret, apiKey, environment.DATABASE_URL],
           );
+          if (normalized.providerStatus === 404) {
+            notFoundPublicIds.push(publicId);
+            continue;
+          }
+          if (normalized.providerStatus === 401) {
+            skippedPublicIds.push(publicId);
+            continue;
+          }
+          throw normalized;
         }
-        if (result?.result !== "ok" && result?.result !== "not found") {
+        if (result?.result === "ok") {
+          deletedPublicIds.push(publicId);
+        } else if (result?.result === "not found") {
+          notFoundPublicIds.push(publicId);
+        } else {
           throw new RecordingStorageError("A recording video could not be permanently deleted.", {
             code: "RECORDING_ASSET_DELETE_FAILED",
           });
         }
       }
+      return { deletedPublicIds, notFoundPublicIds, skippedPublicIds };
     },
   };
 }

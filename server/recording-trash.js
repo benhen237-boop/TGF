@@ -1,4 +1,7 @@
-import { recordingStorage } from "./recording-storage.js";
+import {
+  isLegacyCloudinaryRecordingUrl,
+  recordingStorage,
+} from "./recording-storage.js";
 
 const EXPIRED_RECORDING_BATCH_SIZE = 50;
 
@@ -8,17 +11,6 @@ export async function moveRecordingToTrash(pool, sessionId, administratorId) {
      SET recording_deleted_at = NOW(), recording_deleted_by = $2, updated_at = NOW()
      WHERE session.id = $1 AND session.recording_deleted_at IS NULL
        AND session.recording_status = 'ready'
-       AND (
-         COALESCE(session.recording_url, '') <> '' OR EXISTS (
-           SELECT 1
-           FROM tgf_live_recordings recording
-           JOIN tgf_live_recording_parts part ON part.recording_id = recording.id
-           WHERE recording.session_id = session.id
-             AND recording.upload_status = 'ready'
-             AND part.upload_status = 'ready'
-             AND part.cloudinary_public_id <> ''
-         )
-       )
      RETURNING session.id`,
     [sessionId, administratorId],
   );
@@ -42,11 +34,73 @@ export async function deletePrivateRecordingAssets(
   publicIds,
   {
     deleteAssets = (ids) => recordingStorage.deleteAssets(ids),
+    legacyPublicIds = [],
   } = {},
 ) {
   const uniquePublicIds = [...new Set(publicIds.filter((publicId) => typeof publicId === "string" && publicId))];
-  if (!uniquePublicIds.length) return;
-  await deleteAssets(uniquePublicIds);
+  const legacyIds = new Set(legacyPublicIds);
+  const skippedLegacyPublicIds = uniquePublicIds.filter((publicId) => legacyIds.has(publicId));
+  const activePublicIds = uniquePublicIds.filter((publicId) => !legacyIds.has(publicId));
+  const providerResult = activePublicIds.length
+    ? await deleteAssets(activePublicIds)
+    : null;
+  const providerRejectedPublicIds = providerResult?.skippedPublicIds || [];
+  return {
+    deletedPublicIds: providerResult?.deletedPublicIds || activePublicIds,
+    notFoundPublicIds: providerResult?.notFoundPublicIds || [],
+    skippedPublicIds: [...skippedLegacyPublicIds, ...providerRejectedPublicIds],
+    skippedLegacyPublicIds,
+    providerRejectedPublicIds,
+  };
+}
+
+async function removeRecordingRowsAndMetadata(client, sessionId) {
+  await client.query(
+    `DELETE FROM tgf_notifications
+     WHERE notification_type = 'recording-ready'
+       AND data ->> 'liveSessionId' = $1`,
+    [sessionId],
+  );
+  await client.query("DELETE FROM tgf_live_recording_jobs WHERE session_id = $1", [sessionId]);
+  await client.query("DELETE FROM tgf_live_recording_distributions WHERE session_id = $1", [sessionId]);
+  await client.query("DELETE FROM tgf_live_recording_notification_emails WHERE session_id = $1", [sessionId]);
+  await client.query("DELETE FROM tgf_live_recording_notification_jobs WHERE session_id = $1", [sessionId]);
+  await client.query("DELETE FROM tgf_live_recording_upload_metrics WHERE session_id = $1", [sessionId]);
+  await client.query("DELETE FROM tgf_live_recordings WHERE session_id = $1", [sessionId]);
+  await client.query(
+    `UPDATE tgf_live_sessions
+     SET recording_status = 'failed', recording_url = '', cloudinary_public_id = '',
+         recording_error = '',
+         recording_hidden_from_admin_at = COALESCE(recording_hidden_from_admin_at, NOW()),
+         recording_hidden_from_teacher_at = COALESCE(recording_hidden_from_teacher_at, NOW()),
+         recording_deleted_at = NULL, recording_deleted_by = NULL,
+         recording_purge_started_at = NULL, updated_at = NOW()
+     WHERE id = $1`,
+    [sessionId],
+  );
+}
+
+function collectRecordingAssets(recordingUrl, publicId, parts) {
+  const assets = [];
+  if (publicId) assets.push({ publicId, secureUrl: recordingUrl || "" });
+  for (const part of parts) {
+    if (part.cloudinary_public_id) {
+      assets.push({
+        publicId: part.cloudinary_public_id,
+        secureUrl: part.secure_url || "",
+      });
+    }
+  }
+  const unique = new Map(assets.map((asset) => [asset.publicId, asset]));
+  const values = [...unique.values()];
+  return {
+    publicIds: values.map((asset) => asset.publicId),
+    unidentifiedAssetCount: Number(Boolean(recordingUrl && !publicId)) +
+      parts.filter((part) => part.secure_url && !part.cloudinary_public_id).length,
+    legacyPublicIds: values
+      .filter((asset) => isLegacyCloudinaryRecordingUrl(asset.secureUrl))
+      .map((asset) => asset.publicId),
+  };
 }
 
 export async function permanentlyDeleteRecordingFromTrash(
@@ -58,6 +112,8 @@ export async function permanentlyDeleteRecordingFromTrash(
   let transactionOpen = false;
   let session;
   let publicIds;
+  let legacyPublicIds;
+  let unidentifiedAssetCount;
   try {
     await client.query("BEGIN");
     transactionOpen = true;
@@ -85,20 +141,14 @@ export async function permanentlyDeleteRecordingFromTrash(
        WHERE recording.session_id = $1`,
       [sessionId],
     );
-    publicIds = [];
-    if (session.recording_url && !session.cloudinary_public_id) {
-      throw new Error("The legacy recording asset identifier is missing.");
-    }
-    if (session.cloudinary_public_id) publicIds.push(session.cloudinary_public_id);
-    for (const part of partsResult.rows) {
-      if (part.secure_url && !part.cloudinary_public_id) {
-        throw new Error("A recording part asset identifier is missing.");
-      }
-      if (part.cloudinary_public_id) publicIds.push(part.cloudinary_public_id);
-    }
-    if (session.recording_status === "ready" && publicIds.length === 0) {
-      throw new Error("The recording video assets could not be identified.");
-    }
+    const assets = collectRecordingAssets(
+      session.recording_url,
+      session.cloudinary_public_id,
+      partsResult.rows,
+    );
+    publicIds = assets.publicIds;
+    legacyPublicIds = assets.legacyPublicIds;
+    unidentifiedAssetCount = assets.unidentifiedAssetCount;
 
     await client.query(
       `UPDATE tgf_live_sessions
@@ -115,7 +165,10 @@ export async function permanentlyDeleteRecordingFromTrash(
     client.release();
   }
 
-  await deleteAssets(publicIds);
+  const assetResult = await deletePrivateRecordingAssets(publicIds, {
+    deleteAssets,
+    legacyPublicIds,
+  });
 
   const finalizeClient = await pool.connect();
   transactionOpen = false;
@@ -136,21 +189,19 @@ export async function permanentlyDeleteRecordingFromTrash(
       return null;
     }
 
-    await finalizeClient.query("DELETE FROM tgf_live_recordings WHERE session_id = $1", [sessionId]);
-    await finalizeClient.query(
-      `UPDATE tgf_live_sessions
-       SET recording_status = 'failed', recording_url = '', cloudinary_public_id = '',
-           recording_error = '',
-           recording_hidden_from_admin_at = COALESCE(recording_hidden_from_admin_at, NOW()),
-           recording_hidden_from_teacher_at = COALESCE(recording_hidden_from_teacher_at, NOW()),
-           recording_deleted_at = NULL, recording_deleted_by = NULL,
-           recording_purge_started_at = NULL, updated_at = NOW()
-       WHERE id = $1`,
-      [sessionId],
-    );
+    await removeRecordingRowsAndMetadata(finalizeClient, sessionId);
     await finalizeClient.query("COMMIT");
     transactionOpen = false;
-    return { id: session.id, title: session.title };
+    return {
+      id: session.id,
+      title: session.title,
+      deletedPublicIds: assetResult.deletedPublicIds,
+      notFoundPublicIds: assetResult.notFoundPublicIds,
+      skippedPublicIds: assetResult.skippedPublicIds,
+      skippedLegacyPublicIds: assetResult.skippedLegacyPublicIds,
+      providerRejectedPublicIds: assetResult.providerRejectedPublicIds,
+      unidentifiedAssetCount,
+    };
   } catch (error) {
     if (transactionOpen) await finalizeClient.query("ROLLBACK");
     throw error;
@@ -167,6 +218,8 @@ export async function permanentlyDeleteFailedRecording(
   const client = await pool.connect();
   let session;
   let publicIds;
+  let legacyPublicIds;
+  let unidentifiedAssetCount;
   try {
     await client.query("BEGIN");
     const result = await client.query(
@@ -192,17 +245,14 @@ export async function permanentlyDeleteFailedRecording(
        WHERE recording.session_id = $1`,
       [sessionId],
     );
-    publicIds = [];
-    if (session.recording_url && !session.cloudinary_public_id) {
-      throw new Error("The failed recording asset identifier is missing.");
-    }
-    if (session.cloudinary_public_id) publicIds.push(session.cloudinary_public_id);
-    for (const part of partsResult.rows) {
-      if (part.secure_url && !part.cloudinary_public_id) {
-        throw new Error("A failed recording part asset identifier is missing.");
-      }
-      if (part.cloudinary_public_id) publicIds.push(part.cloudinary_public_id);
-    }
+    const assets = collectRecordingAssets(
+      session.recording_url,
+      session.cloudinary_public_id,
+      partsResult.rows,
+    );
+    publicIds = assets.publicIds;
+    legacyPublicIds = assets.legacyPublicIds;
+    unidentifiedAssetCount = assets.unidentifiedAssetCount;
     await client.query(
       `UPDATE tgf_live_sessions
        SET recording_purge_started_at = COALESCE(recording_purge_started_at, NOW())
@@ -217,7 +267,10 @@ export async function permanentlyDeleteFailedRecording(
     client.release();
   }
 
-  await deleteAssets(publicIds);
+  const assetResult = await deletePrivateRecordingAssets(publicIds, {
+    deleteAssets,
+    legacyPublicIds,
+  });
 
   const finalizeClient = await pool.connect();
   try {
@@ -234,19 +287,19 @@ export async function permanentlyDeleteFailedRecording(
       await finalizeClient.query("COMMIT");
       return null;
     }
-    await finalizeClient.query("DELETE FROM tgf_live_recordings WHERE session_id = $1", [sessionId]);
-    await finalizeClient.query(
-      `UPDATE tgf_live_sessions
-       SET recording_url = '', cloudinary_public_id = '', recording_error = '',
-           recording_hidden_from_admin_at = COALESCE(recording_hidden_from_admin_at, NOW()),
-           recording_hidden_from_teacher_at = COALESCE(recording_hidden_from_teacher_at, NOW()),
-           recording_deleted_at = NULL, recording_deleted_by = NULL,
-           recording_purge_started_at = NULL, updated_at = NOW()
-       WHERE id = $1`,
-      [sessionId],
-    );
+    await removeRecordingRowsAndMetadata(finalizeClient, sessionId);
     await finalizeClient.query("COMMIT");
-    return { id: session.id, title: session.title, teacherId: session.teacher_id };
+    return {
+      id: session.id,
+      title: session.title,
+      teacherId: session.teacher_id,
+      deletedPublicIds: assetResult.deletedPublicIds,
+      notFoundPublicIds: assetResult.notFoundPublicIds,
+      skippedPublicIds: assetResult.skippedPublicIds,
+      skippedLegacyPublicIds: assetResult.skippedLegacyPublicIds,
+      providerRejectedPublicIds: assetResult.providerRejectedPublicIds,
+      unidentifiedAssetCount,
+    };
   } catch (error) {
     await finalizeClient.query("ROLLBACK");
     throw error;
