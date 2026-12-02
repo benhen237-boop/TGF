@@ -109,6 +109,7 @@ const attendanceStatusFilter = document.querySelector("#attendance-status-filter
 const attendanceSearch = document.querySelector("#attendance-search");
 const trashList = document.querySelector("#admin-trash-list");
 const trashMessage = document.querySelector("#trash-message");
+const emptyTrashButton = document.querySelector("#empty-trash");
 const pendingAccountList = document.querySelector("#pending-accounts-list");
 const pendingAccountCount = document.querySelector("#pending-accounts-count");
 const pendingAccountNavCount = document.querySelector("#pending-accounts-nav-count");
@@ -445,6 +446,7 @@ async function loadAdminTrash() {
   try {
     const result = await requestJson("/api/admin/trash");
     trashList.replaceChildren();
+    emptyTrashButton.hidden = result.items.length === 0;
     if (!result.items.length) {
       trashList.append(makeTag("p", "admin-empty", "The trash is empty."));
       setMessage(trashMessage, "");
@@ -497,6 +499,9 @@ async function loadAdminTrash() {
                   ? `/api/admin/trash/recordings/${encodeURIComponent(item.id)}/restore`
                   : `/api/admin/trash/${encodeURIComponent(item.id)}/restore`;
             await requestJson(restoreUrl, { method: "POST" });
+            if (item.entityType === "class-recording") {
+              document.querySelector('[data-collab-refresh="recordings"]')?.click();
+            }
             if (item.entityType === "programme") await loadProgrammes();
             if (item.entityType === "weekly-timetable") {
               const refreshTimetables = document.querySelector('[data-collab-refresh="timetable"]');
@@ -510,25 +515,30 @@ async function loadAdminTrash() {
         });
         controls.append(restore);
       }
-      if (item.entityType === "live-class" || item.entityType === "class-recording") {
-        const purge = makeTag("button", "small-action small-action-danger", "Delete permanently");
-        purge.type = "button";
-        purge.addEventListener("click", async () => {
-          if (!window.confirm(`Permanently delete "${item.title}" from trash? This cannot be undone.`)) return;
-          try {
-            const deleteUrl = item.entityType === "class-recording"
-              ? `/api/admin/trash/recordings/${encodeURIComponent(item.id)}`
-              : `/api/admin/trash/${encodeURIComponent(item.id)}`;
-            await requestJson(deleteUrl, { method: "DELETE" });
-            await loadAdminTrash();
-            setMessage(trashMessage, `${item.title} was permanently deleted.`);
-          } catch (error) {
-            await loadAdminTrash();
-            setMessage(trashMessage, error.message, true);
+      const purge = makeTag("button", "small-action small-action-danger", "Delete permanently");
+      purge.type = "button";
+      purge.addEventListener("click", async () => {
+        if (!window.confirm(`Permanently delete "${item.title}" from trash? This cannot be undone.`)) return;
+        try {
+          const deleteUrl = item.entityType === "class-recording"
+            ? `/api/admin/trash/recordings/${encodeURIComponent(item.id)}`
+            : `/api/admin/trash/${encodeURIComponent(item.id)}?entityType=${encodeURIComponent(item.entityType)}`;
+          await requestJson(deleteUrl, { method: "DELETE" });
+          if (item.entityType === "class-recording") {
+            document.querySelector('[data-collab-refresh="recordings"]')?.click();
           }
-        });
-        controls.append(purge);
-      }
+          if (item.entityType === "programme") await loadProgrammes();
+          if (item.entityType === "weekly-timetable") {
+            document.querySelector('[data-collab-refresh="timetable"]')?.click();
+          }
+          await loadAdminTrash();
+          setMessage(trashMessage, `${item.title} was permanently deleted.`);
+        } catch (error) {
+          await loadAdminTrash();
+          setMessage(trashMessage, error.message, true);
+        }
+      });
+      controls.append(purge);
       row.append(details, controls);
       trashList.append(row);
     }
@@ -3669,6 +3679,30 @@ document.querySelector("#refresh-timetables").addEventListener("click", () => vo
 document.querySelector("#refresh-teacher-profiles").addEventListener("click", () => void loadAdminTeacherProfiles());
 document.querySelector("#refresh-attendance").addEventListener("click", () => void loadAdminActivity());
 document.querySelector("#refresh-trash").addEventListener("click", () => void loadAdminTrash());
+emptyTrashButton.addEventListener("click", async () => {
+  if (!window.confirm(
+    "Permanently delete every item currently in Trash, including courses, timetables, class recordings, and their related data? This cannot be undone.",
+  )) return;
+  emptyTrashButton.disabled = true;
+  try {
+    const result = await requestJson("/api/admin/trash", { method: "DELETE" });
+    document.querySelector('[data-collab-refresh="recordings"]')?.click();
+    document.querySelector('[data-collab-refresh="timetable"]')?.click();
+    await loadProgrammes();
+    await loadAdminTrash();
+    setMessage(
+      trashMessage,
+      result.failedCount
+        ? `Permanently deleted ${result.deletedCount} item(s); ${result.failedCount} could not be deleted and remain in Trash.`
+        : `Trash emptied. ${result.deletedCount} item(s) permanently deleted.`,
+      result.failedCount > 0,
+    );
+  } catch (error) {
+    setMessage(trashMessage, error.message, true);
+  } finally {
+    emptyTrashButton.disabled = false;
+  }
+});
 attendanceCategoryFilter.addEventListener("change", () => void loadAdminActivity());
 attendancePeriodFilter.addEventListener("change", () => void loadAdminActivity());
 attendanceStatusFilter.addEventListener("change", () => void loadAdminActivity());

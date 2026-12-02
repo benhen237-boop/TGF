@@ -5,12 +5,38 @@ import {
 
 const EXPIRED_RECORDING_BATCH_SIZE = 50;
 
+export function isRecordingCleanupCandidate({
+  ended,
+  recordingStatus,
+  inTrash,
+  purgeStarted,
+  legacyUnavailable,
+  unidentifiedAsset,
+  assetExists,
+  videoRouteWorks,
+  videoRouteStatus,
+}) {
+  const missingVideo = videoRouteWorks !== true && videoRouteStatus === 404;
+  return Boolean(
+    ended &&
+    !inTrash &&
+    !purgeStarted &&
+    ["pending", "uploading", "failed", "ready"].includes(recordingStatus) &&
+    (recordingStatus === "failed" ||
+      (recordingStatus === "ready" && (legacyUnavailable || missingVideo))) &&
+    !unidentifiedAsset &&
+    assetExists === false,
+  );
+}
+
 export async function moveRecordingToTrash(pool, sessionId, administratorId) {
   const result = await pool.query(
     `UPDATE tgf_live_sessions session
      SET recording_deleted_at = NOW(), recording_deleted_by = $2, updated_at = NOW()
      WHERE session.id = $1 AND session.recording_deleted_at IS NULL
-       AND session.recording_status = 'ready'
+       AND session.recording_purge_started_at IS NULL
+       AND session.ended_at IS NOT NULL
+       AND session.recording_status <> 'recording'
      RETURNING session.id`,
     [sessionId, administratorId],
   );
@@ -169,6 +195,9 @@ export async function permanentlyDeleteRecordingFromTrash(
     deleteAssets,
     legacyPublicIds,
   });
+  if (assetResult.skippedPublicIds.length || unidentifiedAssetCount) {
+    throw new Error("Recording files could not all be verified and deleted. The database entry remains in Trash.");
+  }
 
   const finalizeClient = await pool.connect();
   transactionOpen = false;
@@ -271,6 +300,9 @@ export async function permanentlyDeleteFailedRecording(
     deleteAssets,
     legacyPublicIds,
   });
+  if (assetResult.skippedPublicIds.length || unidentifiedAssetCount) {
+    throw new Error("Recording files could not all be verified and deleted. The database entry was kept.");
+  }
 
   const finalizeClient = await pool.connect();
   try {

@@ -2,12 +2,53 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   deletePrivateRecordingAssets,
+  isRecordingCleanupCandidate,
+  moveRecordingToTrash,
   permanentlyDeleteFailedRecording,
   permanentlyDeleteRecordingFromTrash,
   restoreRecordingFromTrash,
 } from "./recording-trash.js";
 
 const sessionId = "bb77777d-4c1a-4a2d-b0e6-107b686c275d";
+
+test("flags ready recordings with confirmed missing playback and storage", () => {
+  assert.equal(isRecordingCleanupCandidate({
+    ended: true,
+    recordingStatus: "ready",
+    inTrash: false,
+    purgeStarted: false,
+    legacyUnavailable: false,
+    unidentifiedAsset: false,
+    assetExists: false,
+    videoRouteWorks: false,
+    videoRouteStatus: 404,
+  }), true);
+  assert.equal(isRecordingCleanupCandidate({
+    ended: true,
+    recordingStatus: "ready",
+    inTrash: false,
+    purgeStarted: false,
+    legacyUnavailable: false,
+    unidentifiedAsset: false,
+    assetExists: null,
+    videoRouteWorks: false,
+    videoRouteStatus: 404,
+  }), false);
+});
+
+test("allows ended failed recordings to move to Trash", async () => {
+  let statement = "";
+  const result = await moveRecordingToTrash({
+    async query(sql) {
+      statement = sql;
+      return { rows: [{ id: sessionId }] };
+    },
+  }, sessionId, "admin-id");
+
+  assert.equal(result.id, sessionId);
+  assert.match(statement, /session\.ended_at IS NOT NULL/);
+  assert.match(statement, /session\.recording_status <> 'recording'/);
+});
 
 test("passes unique recording assets to the configured storage provider", async () => {
   const deleted = [];
@@ -66,6 +107,88 @@ test("permanent deletion removes video metadata but preserves the class session"
   assert.ok(statements.some((sql) => sql.includes("DELETE FROM tgf_live_recordings")));
   assert.ok(statements.some((sql) => sql.includes("recording_deleted_at = NULL")));
   assert.ok(!statements.some((sql) => /^\s*DELETE FROM tgf_live_sessions/i.test(sql)));
+});
+
+test("supports move to Trash, restore, re-trash, and permanent deletion", async () => {
+  const state = {
+    inTrash: false,
+    purgeStarted: false,
+    recordingRow: true,
+    assetExists: true,
+    hiddenFromAdmin: false,
+  };
+  const pool = {
+    async query(sql) {
+      if (sql.includes("SET recording_deleted_at = NOW()")) {
+        state.inTrash = true;
+        return { rows: [{ id: sessionId }] };
+      }
+      if (sql.includes("SET recording_deleted_at = NULL")) {
+        state.inTrash = false;
+        return { rows: [{ id: sessionId }] };
+      }
+      throw new Error(`Unexpected pool query: ${sql}`);
+    },
+    async connect() {
+      return {
+        async query(sql) {
+          if (sql.includes("SELECT session.id, session.recording_status")) {
+            return {
+              rows: state.inTrash
+                ? [{
+                  id: sessionId,
+                  recording_status: "ready",
+                  recording_url: "",
+                  cloudinary_public_id: "recording-video",
+                  title: "Software Engineering · Nov 24, 2026",
+                }]
+                : [],
+            };
+          }
+          if (sql.includes("SELECT part.cloudinary_public_id")) return { rows: [] };
+          if (sql.includes("recording_purge_started_at = COALESCE")) {
+            state.purgeStarted = true;
+            return { rows: [] };
+          }
+          if (sql.includes("recording_purge_started_at IS NOT NULL")) {
+            return { rows: state.inTrash && state.purgeStarted ? [{ id: sessionId }] : [] };
+          }
+          if (sql.includes("DELETE FROM tgf_live_recordings")) {
+            state.recordingRow = false;
+            return { rows: [] };
+          }
+          if (sql.includes("recording_hidden_from_admin_at = COALESCE")) {
+            state.inTrash = false;
+            state.purgeStarted = false;
+            state.hiddenFromAdmin = true;
+            return { rows: [] };
+          }
+          return { rows: [] };
+        },
+        release() {},
+      };
+    },
+  };
+
+  assert.ok(await moveRecordingToTrash(pool, sessionId, "admin-id"));
+  assert.equal(state.inTrash, true);
+  assert.ok(await restoreRecordingFromTrash(pool, sessionId));
+  assert.equal(state.inTrash, false);
+  assert.ok(await moveRecordingToTrash(pool, sessionId, "admin-id"));
+
+  await permanentlyDeleteRecordingFromTrash(
+    pool,
+    sessionId,
+    async (publicIds) => {
+      state.assetExists = false;
+      return { deletedPublicIds: publicIds, notFoundPublicIds: [], skippedPublicIds: [] };
+    },
+  );
+
+  assert.equal(state.assetExists, false);
+  assert.equal(state.recordingRow, false);
+  assert.equal(state.inTrash, false);
+  assert.equal(state.hiddenFromAdmin, true);
 });
 
 test("permanently deletes failed recording assets from both dashboards", async () => {
@@ -161,6 +284,42 @@ test("keeps failed permanent deletions in Trash and prevents restore", async () 
   assert.ok(statements.includes("COMMIT"));
   assert.ok(statements.some((sql) => sql.includes("recording_purge_started_at = COALESCE")));
   assert.ok(!statements.includes("ROLLBACK"));
+  assert.ok(!statements.some((sql) => sql.includes("DELETE FROM tgf_live_recordings")));
+});
+
+test("keeps recording metadata when storage deletion is skipped", async () => {
+  const statements = [];
+  const client = {
+    async query(sql) {
+      statements.push(sql);
+      if (sql.includes("SELECT session.id")) {
+        return {
+          rows: [{
+            id: sessionId,
+            recording_status: "ready",
+            recording_url: "https://media/recording",
+            cloudinary_public_id: "recording-video",
+            title: "Software Engineering · Nov 24, 2026",
+          }],
+        };
+      }
+      return { rows: [] };
+    },
+    release() {},
+  };
+
+  await assert.rejects(
+    permanentlyDeleteRecordingFromTrash(
+      { connect: async () => client },
+      sessionId,
+      async (publicIds) => ({
+        deletedPublicIds: [],
+        notFoundPublicIds: [],
+        skippedPublicIds: publicIds,
+      }),
+    ),
+    /could not all be verified and deleted/,
+  );
   assert.ok(!statements.some((sql) => sql.includes("DELETE FROM tgf_live_recordings")));
 });
 

@@ -340,9 +340,12 @@
             <section class="admin-panel enrollment-panel" id="admin-trash" data-admin-view-panel="trash" aria-labelledby="trash-heading" hidden>
               <div class="admin-panel-heading">
                 <div><p class="micro-label">Recoverable records</p><h2 id="trash-heading">Trash</h2></div>
-                <button class="small-action" id="refresh-trash" type="button">Refresh</button>
+                <div class="admin-panel-actions">
+                  <button class="small-action small-action-danger" id="empty-trash" type="button" hidden>Empty Trash</button>
+                  <button class="small-action" id="refresh-trash" type="button">Refresh</button>
+                </div>
               </div>
-              <p class="admin-intro">Restore deleted records from here. Class recording videos stay in Trash for 30 days before automatic permanent deletion. Restore them during that window or delete them permanently sooner. Class and attendance history are kept.</p>
+              <p class="admin-intro">Restore deleted records from here. Class recording videos stay in Trash for 30 days before automatic permanent deletion. Permanently deleting a recording keeps its class and attendance history; permanently deleting a course or timetable also deletes its related data.</p>
               <p class="admin-message" id="trash-message" role="status" aria-live="polite"></p>
               <div class="admin-user-list" id="admin-trash-list" aria-live="polite"></div>
             </section>

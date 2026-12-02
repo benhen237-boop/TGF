@@ -2362,6 +2362,14 @@
   margin-bottom: 18px;
 }
 
+.admin-panel-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .admin-panel-heading .micro-label,
 .editor-heading .micro-label {
   color: #75604f;

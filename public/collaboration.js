@@ -1295,7 +1295,7 @@
           }
         }
         playbackMessage.textContent = message;
-        retryButton.hidden = false;
+        retryButton.hidden = response.status === 404;
       } catch {
         playbackMessage.textContent = "Video playback is temporarily unavailable. Try again later.";
         retryButton.hidden = false;
@@ -1304,6 +1304,29 @@
       }
     });
     return { video, playbackMessage, retryButton };
+  }
+
+  function addAdminTrashButton(card, item, label) {
+    const deleteButton = element("button", "small-action small-action-danger", label);
+    deleteButton.type = "button";
+    deleteButton.addEventListener("click", async () => {
+      if (!window.confirm(
+        "Move this class recording to Trash? It will be permanently deleted after 30 days unless restored.",
+      )) return;
+      deleteButton.disabled = true;
+      try {
+        const result = await request(`/api/collaboration/recordings/${encodeURIComponent(item.sessionId)}`, {
+          method: "DELETE",
+          body: JSON.stringify({}),
+        });
+        await loadRecordings();
+        if (result.message) showRecordingNotice(result.message);
+      } catch (error) {
+        card.append(element("p", "admin-message is-error", error.message));
+        deleteButton.disabled = false;
+      }
+    });
+    card.append(deleteButton);
   }
 
   function renderRecording(item, canDismiss = false) {
@@ -1371,26 +1394,7 @@
         card.append(player.video, player.playbackMessage, player.retryButton);
       }
       if (canDismiss && state.account?.role === "administrator") {
-        const deleteButton = element("button", "small-action small-action-danger", "Move video to trash");
-        deleteButton.type = "button";
-        deleteButton.addEventListener("click", async () => {
-          if (!window.confirm(
-            "Move this class recording to Trash? It will be permanently deleted after 30 days unless restored.",
-          )) return;
-          deleteButton.disabled = true;
-          try {
-            const result = await request(`/api/collaboration/recordings/${encodeURIComponent(item.sessionId)}`, {
-              method: "DELETE",
-              body: JSON.stringify({}),
-            });
-            await loadRecordings();
-            if (result.message) showRecordingNotice(result.message);
-          } catch (error) {
-            card.append(element("p", "admin-message is-error", error.message));
-            deleteButton.disabled = false;
-          }
-        });
-        card.append(deleteButton);
+        addAdminTrashButton(card, item, "Move video to Trash");
       }
     } else {
       const statusText = {
@@ -1461,27 +1465,11 @@
       }
       if (item.recordingStatus === "failed") {
         if (canDismiss && state.account?.role === "administrator") {
-          const deleteButton = element("button", "small-action small-action-danger", "Delete failed entry");
-          deleteButton.type = "button";
-          deleteButton.addEventListener("click", async () => {
-            if (!window.confirm(
-              "Permanently delete this failed recording and its uploaded files from both dashboards? Class history and attendance will be kept.",
-            )) return;
-            deleteButton.disabled = true;
-            try {
-              const result = await request(`/api/collaboration/recordings/${encodeURIComponent(item.sessionId)}`, {
-                method: "DELETE",
-                body: JSON.stringify({}),
-              });
-              await loadRecordings();
-              if (result.message) showRecordingNotice(result.message);
-            } catch (error) {
-              card.append(element("p", "admin-message is-error", error.message));
-              deleteButton.disabled = false;
-            }
-          });
-          card.append(deleteButton);
+          addAdminTrashButton(card, item, "Move failed entry to Trash");
         }
+      } else if (canDismiss && state.account?.role === "administrator" &&
+                 item.recordingStatus === "ready" && !hasPlayback) {
+        addAdminTrashButton(card, item, "Move unavailable entry to Trash");
       }
     }
     if (state.account?.role === "teacher") {
@@ -1514,7 +1502,7 @@
     ];
     if (!lists.length) return;
     try {
-      const result = await request("/api/collaboration/recordings");
+      const result = await request("/api/collaboration/recordings", { cache: "no-store" });
       for (const list of lists) {
         list.replaceChildren();
         let recordings = result.recordings;
@@ -1531,7 +1519,7 @@
           const cleanupButton = element(
             "button",
             "small-action small-action-danger",
-            "Delete all failed and legacy entries",
+            "Delete all failed, legacy, and missing-video entries",
           );
           cleanupButton.type = "button";
           cleanupButton.addEventListener("click", async () => {
@@ -1542,12 +1530,12 @@
                 ? preview.cleanupCandidateSessionIds
                 : [];
               if (!sessionIds.length) {
-                showRecordingNotice("No failed or legacy entries are eligible for cleanup.");
+                showRecordingNotice("No failed, legacy, or missing-video entries are eligible for cleanup.");
                 return;
               }
               if (!window.confirm(
-                `Permanently remove ${sessionIds.length} failed or legacy entries? ` +
-                "Playable files in the current Cloudinary account are excluded. Files in old accounts and local browser chunks will not be touched; class history and attendance will be kept.",
+                `Permanently remove ${sessionIds.length} failed, legacy, or missing-video entries? ` +
+                "Any stored files must be verified and deleted; class history and attendance will be kept.",
               )) return;
               const result = await request("/api/collaboration/admin/recording-cleanup", {
                 method: "POST",

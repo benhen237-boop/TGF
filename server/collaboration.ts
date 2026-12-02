@@ -17,6 +17,7 @@ import {
   transitionLiveSessionStatus,
 } from "./live-session-validation.js";
 import {
+  isRecordingCleanupCandidate,
   moveRecordingToTrash,
   permanentlyDeleteFailedRecording,
   permanentlyDeleteRecordingFromTrash,
@@ -1853,6 +1854,9 @@ async function removeRecordingFromList(
     if (existing.rows[0].recording_status !== "failed") {
       return services.jsonResponse(409, { error: "Only an uploaded class recording can be moved to Trash." });
     }
+    return services.jsonResponse(409, {
+      error: "This failed recording could not be moved to Trash. Refresh and retry.",
+    });
   }
   if (account.role === "teacher") {
     return await removeTeacherRecordingMetadata(sessionId, account, services);
@@ -2166,16 +2170,17 @@ async function previewRecordingCleanup(
       };
     }
 
-    const hasSafeStatus = ["pending", "uploading", "failed", "ready"].includes(row.recording_status);
-    const cleanupCandidate = Boolean(
-      row.ended_at &&
-      !row.recording_deleted_at &&
-      !row.recording_purge_started_at &&
-      hasSafeStatus &&
-      (row.recording_status === "failed" || (row.recording_status === "ready" && legacyUnavailable)) &&
-      !unidentifiedCurrentAsset &&
-      assetExists === false,
-    );
+    const cleanupCandidate = isRecordingCleanupCandidate({
+      ended: Boolean(row.ended_at),
+      recordingStatus: row.recording_status,
+      inTrash: Boolean(row.recording_deleted_at),
+      purgeStarted: Boolean(row.recording_purge_started_at),
+      legacyUnavailable,
+      unidentifiedAsset: unidentifiedCurrentAsset,
+      assetExists,
+      videoRouteWorks: videoRoute.works,
+      videoRouteStatus: videoRoute.status,
+    });
     recordings.push({
       sessionId: row.session_id,
       status: row.recording_status,
@@ -2243,14 +2248,6 @@ async function deleteAllFailedAndLegacyRecordings(
       .map((recording) => [recording.sessionId, recording]),
   );
   const results: Array<{ sessionId: string; status: "deleted" | "skipped" | "failed"; message: string }> = [];
-  const leaveCloudinaryAssetsUntouched = async (publicIds: string[]) => ({
-    deletedPublicIds: [],
-    notFoundPublicIds: [],
-    skippedPublicIds: publicIds,
-    skippedLegacyPublicIds: [],
-    providerRejectedPublicIds: publicIds,
-  });
-
   for (const sessionId of requestedIds) {
     if (!safeCandidates.has(sessionId)) {
       results.push({
@@ -2267,7 +2264,6 @@ async function deleteAllFailedAndLegacyRecordings(
         deleted = await permanentlyDeleteFailedRecording(
           services.pool,
           sessionId,
-          leaveCloudinaryAssetsUntouched,
         );
       } else if (candidate?.status === "ready") {
         const trashed = await moveRecordingToTrash(services.pool, sessionId, account.id);
@@ -2275,7 +2271,6 @@ async function deleteAllFailedAndLegacyRecordings(
           deleted = await permanentlyDeleteRecordingFromTrash(
             services.pool,
             sessionId,
-            leaveCloudinaryAssetsUntouched,
           );
         }
       }
@@ -2291,9 +2286,7 @@ async function deleteAllFailedAndLegacyRecordings(
       results.push({
         sessionId,
         status: "deleted",
-        message: deleted.skippedPublicIds.length || deleted.unidentifiedAssetCount
-          ? "Database entry removed; Cloudinary files were not touched."
-          : "Database entry removed; no playable current-account asset was found.",
+        message: "Recording entry and confirmed storage assets removed.",
       });
     } catch (error) {
       const details = logRecordingDeleteFailure("Bulk recording cleanup", error);
