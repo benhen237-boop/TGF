@@ -8,6 +8,7 @@ import {
 } from "./collaboration-validation.js";
 import {
   getRecordingStorageErrorDetails,
+  isLegacyCloudinaryRecordingUrl,
   recordingStorage,
 } from "./recording-storage.js";
 import {
@@ -1514,6 +1515,7 @@ async function listRecordings(
       const recordingParts = Array.isArray(row.recording_parts) ? row.recording_parts : [];
       const partsReady = row.parts_upload_status === "ready" && recordingParts.length > 0;
       const recordingError = row.recording_error || row.parts_upload_error || "";
+      const legacyUnavailable = isLegacyCloudinaryRecordingUrl(row.recording_url);
       return {
         sessionId: row.id,
         classDate: String(row.class_date).slice(0, 10),
@@ -1527,10 +1529,11 @@ async function listRecordings(
         teacherName: row.teacher_name,
         startsAt: row.started_at,
         durationSeconds: Number(row.recording_duration_seconds || 0),
-        playbackUrl: row.recording_status === "ready" && row.recording_url
+        legacyUnavailable,
+        playbackUrl: row.recording_status === "ready" && row.recording_url && !legacyUnavailable
           ? `/api/collaboration/sessions/${encodeURIComponent(row.id)}/video`
           : "",
-        recordingParts: partsReady
+        recordingParts: partsReady && !legacyUnavailable
           ? recordingParts.map((part) => ({
             ...part,
             playbackUrl: `/api/collaboration/sessions/${encodeURIComponent(row.id)}/recording-parts/${part.partNumber}`,
@@ -1968,6 +1971,7 @@ async function previewRecordingCleanup(
   );
   const recordings = [];
   for (const row of result.rows) {
+    const legacyUnavailable = isLegacyCloudinaryRecordingUrl(row.recording_url);
     const partAssets = Array.isArray(row.parts)
       ? row.parts.filter((part) => typeof part.publicId === "string" && part.publicId)
       : [];
@@ -2048,6 +2052,7 @@ async function previewRecordingCleanup(
       sessionId: row.session_id,
       status: row.recording_status,
       ended: Boolean(row.ended_at),
+      legacyUnavailable,
       inTrash: Boolean(row.recording_deleted_at),
       hiddenFromTeacher: Boolean(row.recording_hidden_from_teacher_at),
       hiddenFromAdministrator: Boolean(row.recording_hidden_from_admin_at),
@@ -3680,6 +3685,7 @@ async function createBrowserRecordingSignature(
   const publicId = `tgfvp/recordings/${sessionId}`;
   if (row.ended_at && row.recording_status === "ready" &&
       row.recording_url && row.cloudinary_public_id === publicId &&
+      !isLegacyCloudinaryRecordingUrl(row.recording_url) &&
       !row.recording_purge_started_at) {
     return services.jsonResponse(200, { alreadyFinalized: true });
   }
@@ -3763,6 +3769,7 @@ async function completeBrowserRecording(
   const publicId = `tgfvp/recordings/${sessionId}`;
   if (session.ended_at && session.recording_status === "ready" &&
       session.recording_url && session.cloudinary_public_id === publicId &&
+      !isLegacyCloudinaryRecordingUrl(session.recording_url) &&
       !session.recording_purge_started_at) {
     return services.jsonResponse(200, { ready: true, alreadyFinalized: true });
   }

@@ -85,13 +85,13 @@ test("accepts HTTPS images only from the configured Cloudinary account", () => {
 test("creates Cloudinary's signed-upload SHA-1 signature from sorted parameters", () => {
   const apiSecret = "test-secret";
   const expected = createHash("sha1")
-    .update(`folder=tgfvp/locations&timestamp=1700000000&upload_preset=TGFUP${apiSecret}`)
+    .update(`folder=tgfvp/locations&timestamp=1700000000&upload_preset=test-upload-preset${apiSecret}`)
     .digest("hex");
   assert.equal(
     createCloudinarySignature({
       folder: "tgfvp/locations",
       timestamp: 1700000000,
-      uploadPreset: "TGFUP",
+      uploadPreset: "test-upload-preset",
       apiSecret,
     }),
     expected,
@@ -101,7 +101,7 @@ test("creates Cloudinary's signed-upload SHA-1 signature from sorted parameters"
       createCloudinarySignature({
         folder: "tgfvp/locations",
         timestamp: 1.5,
-        uploadPreset: "TGFUP",
+        uploadPreset: "test-upload-preset",
         apiSecret,
       }),
     TypeError,

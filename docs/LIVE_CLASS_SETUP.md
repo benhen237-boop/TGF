@@ -116,6 +116,7 @@ DATABASE_URL=<postgres-connection-string>
 CLOUDINARY_CLOUD_NAME=<account-name>
 CLOUDINARY_API_KEY=<api-key>
 CLOUDINARY_API_SECRET=<api-secret>
+CLOUDINARY_UPLOAD_PRESET=<upload-preset>
 ```
 
 The application connects to PostgreSQL through `DATABASE_URL` using the `pg`
@@ -136,16 +137,34 @@ Recording uploads use signed requests to Cloudinary's video upload API with
 `type=authenticated`; finalization checks the asset through the Admin API, and
 playback uses a signed authenticated video download request. The recording flow
 does not request strict transformations or use an upload preset. If Cloudinary
-returns `action is disabled`, no self-service dashboard switch has been
-confirmed for this cloud. Ask Cloudinary Support to enable video uploads and
-authenticated video delivery/download for the `dlpc2ainn` product environment.
-Do not change the upload preset to address this recording error.
+returns `action is disabled`, the code does not identify a self-service setting
+that will resolve it. Confirm the account permits video uploads, Admin API
+asset reads, and authenticated video delivery/download; if the provider still
+returns the error, ask Cloudinary Support to check the account's feature/plan
+restrictions. The upload preset mode does not affect class recordings, so do
+not change it to address this error.
+
+Existing recordings whose stored Cloudinary URL belongs to another cloud are
+shown as legacy/unavailable. This is a read-only classification: it does not
+delete or modify database records, Cloudinary assets, or local browser chunks.
+The teacher retry flow will not treat an old-cloud URL as proof that an upload
+to the current cloud succeeded.
 
 An active administrator can test Cloudinary's Admin API credentials with
 `GET /api/collaboration/admin/cloudinary-health`. It makes one harmless ping
 request and returns the sanitized provider status/error. A successful ping
 confirms Admin API connectivity, but does not confirm video upload or playback
 permissions.
+
+The following variables are reserved for a future live-streaming feature; they
+are not used by the current application:
+
+```text
+CLOUDINARY_LIVE_STREAM_ID=<stream-id>
+CLOUDINARY_LIVE_STREAM_KEY=<stream-key>
+CLOUDINARY_LIVE_RTMP_URL=<rtmp-url>
+CLOUDINARY_LIVE_HLS_PLAYER_URL=<player-url>
+```
 
 An active administrator can also run the read-only recording inventory with
 `GET /api/collaboration/admin/recording-cleanup-preview`. It reports recording

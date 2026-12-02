@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   createCloudinaryRecordingStorage,
   getRecordingStorageErrorDetails,
+  isLegacyCloudinaryRecordingUrl,
   RecordingStorageError,
 } from "./recording-storage.js";
 
@@ -12,6 +13,25 @@ const environment = {
   CLOUDINARY_API_SECRET: "test-api-secret",
   DATABASE_URL: "postgres://test",
 };
+
+test("classifies recordings from a different Cloudinary account without mislabeling other URLs", () => {
+  assert.equal(
+    isLegacyCloudinaryRecordingUrl(
+      "https://res.cloudinary.com/legacy-cloud/video/authenticated/upload/recording.mp4",
+      "active-cloud",
+    ),
+    true,
+  );
+  assert.equal(
+    isLegacyCloudinaryRecordingUrl(
+      "https://res.cloudinary.com/active-cloud/video/authenticated/upload/recording.mp4",
+      "active-cloud",
+    ),
+    false,
+  );
+  assert.equal(isLegacyCloudinaryRecordingUrl("https://media.example/recording.mp4", "active-cloud"), false);
+  assert.equal(isLegacyCloudinaryRecordingUrl(null, "active-cloud"), false);
+});
 
 function createClient(overrides = {}) {
   return {

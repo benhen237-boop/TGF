@@ -1316,6 +1316,13 @@
       card.append(element("p", "admin-location-subtitle", `Recording duration: ${formatRecordingDuration(item.durationSeconds)}`));
     }
     const hasPlayback = Boolean(item.recordingParts?.length || item.playbackUrl);
+    if (item.legacyUnavailable) {
+      card.append(element(
+        "p",
+        "admin-location-subtitle",
+        "This recording points to a different Cloudinary account. It has not been deleted; recovery requires access to that account or a local browser upload queue.",
+      ));
+    }
     if (item.recordingStatus === "ready" && hasPlayback) {
       if (item.recordingParts?.length) {
         for (const part of item.recordingParts) {
@@ -1364,7 +1371,8 @@
         failed: "Upload failed - Retry",
         ready: state.account?.role === "teacher" ? "Recording unavailable - Retry" : "Recording unavailable",
       }[item.recordingStatus] || item.recordingStatus;
-      card.append(element("span", `visibility-badge${item.recordingStatus === "failed" ? " is-hidden" : ""}`, statusText));
+      const visibleStatusText = item.legacyUnavailable ? "Legacy recording - unavailable" : statusText;
+      card.append(element("span", `visibility-badge${item.recordingStatus === "failed" ? " is-hidden" : ""}`, visibleStatusText));
       if (item.recordingError) card.append(element("p", "admin-message is-error", item.recordingError));
       if (item.recordingStatus === "ready" && !hasPlayback) {
         card.append(element("p", "admin-location-subtitle", "The recording has no playable file yet."));

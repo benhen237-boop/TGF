@@ -48,6 +48,26 @@ export function getRecordingStorageErrorDetails(error) {
   return { provider: "Cloudinary", ...details };
 }
 
+export function isLegacyCloudinaryRecordingUrl(recordingUrl, activeCloudName = process.env.CLOUDINARY_CLOUD_NAME) {
+  if (typeof recordingUrl !== "string" || !recordingUrl.trim() ||
+      typeof activeCloudName !== "string" || !activeCloudName.trim()) {
+    return false;
+  }
+  try {
+    const url = new URL(recordingUrl);
+    if (url.protocol !== "https:") return false;
+    const path = url.pathname.split("/").filter(Boolean);
+    const cloudName = url.hostname === "res.cloudinary.com"
+      ? path[0]
+      : url.hostname === "api.cloudinary.com" && path[0] === "v1_1"
+        ? path[1]
+        : null;
+    return Boolean(cloudName && cloudName.toLowerCase() !== activeCloudName.trim().toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 function normalizeProviderError(error, operation, secrets, statusOverride = null) {
   if (error instanceof RecordingStorageError) return error;
   const details = getErrorDetails(error, secrets);
