@@ -5614,11 +5614,19 @@ async function getTeacherCourseUploadStatus(
     }>(
       `SELECT next_offset, file_size, status, submission_id
        FROM tgf_course_submission_upload_sessions
-       WHERE id = $1 AND teacher_id = $2 AND expires_at > NOW()`,
+       WHERE id = $1 AND teacher_id = $2`,
       [uploadId, teacher.id],
     );
     const session = result.rows[0];
     if (!session) return jsonResponse(404, { error: "This upload is no longer available. Start it again." });
+    if (session.status === "uploading") {
+      await pool.query(
+        `UPDATE tgf_course_submission_upload_sessions
+         SET expires_at = NOW() + ($3 * INTERVAL '1 hour'), updated_at = NOW()
+         WHERE id = $1 AND teacher_id = $2 AND status = 'uploading'`,
+        [uploadId, teacher.id, COURSE_UPLOAD_LIMITS.sessionLifetimeHours],
+      );
+    }
     return jsonResponse(200, {
       complete: session.status === "completed",
       submissionId: session.submission_id,
@@ -5691,7 +5699,11 @@ async function uploadPrivateCourseRange(
   const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
   const apiKey = process.env.CLOUDINARY_API_KEY;
   if (!cloudName || !apiKey || !process.env.CLOUDINARY_API_SECRET) {
-    throw Object.assign(new Error("Secure file storage is not configured."), { status: 503 });
+    safeLogFailure("Course content storage upload", { code: "storage_not_configured" });
+    throw Object.assign(new Error("Secure file storage is not configured."), {
+      status: 503,
+      code: "storage_not_configured",
+    });
   }
   const timestamp = String(Math.floor(Date.now() / 1000));
   const parameters = { public_id: publicId, timestamp, type: "authenticated" };
@@ -5715,25 +5727,45 @@ async function uploadPrivateCourseRange(
       },
     );
   } catch (error) {
-    safeLogFailure("Course content storage upload", error);
-    throw Object.assign(new Error("The course file could not be uploaded."), { status: 503 });
+    const code = error instanceof Error && error.name === "TimeoutError"
+      ? "timeout"
+      : "network_error";
+    safeLogFailure("Course content storage upload", { code });
+    throw Object.assign(new Error("The course file could not be uploaded."), { status: 503, code });
   }
-  if (response.status === 409) return;
+  if (response.status === 409) {
+    safeLogFailure("Course content storage upload", { code: "http_409" });
+    if (isFinal) {
+      throw Object.assign(new Error("The final upload range could not be verified."), {
+        status: 503,
+        code: "final_range_conflict",
+      });
+    }
+    return;
+  }
+  if (!response.ok) {
+    const code = `http_${response.status}`;
+    safeLogFailure("Course content storage upload", { code });
+    throw Object.assign(new Error("The course file could not be uploaded."), { status: 503, code });
+  }
   let result: Record<string, unknown>;
   try {
     result = await response.json() as Record<string, unknown>;
   } catch {
-    throw Object.assign(new Error("The course file could not be verified."), { status: 503 });
-  }
-  if (!response.ok) {
-    safeLogFailure("Course content storage upload", new Error(`Storage returned ${response.status}`));
-    throw Object.assign(new Error("The course file could not be uploaded."), { status: 503 });
+    safeLogFailure("Course content storage upload", { code: `http_${response.status}_invalid_response` });
+    throw Object.assign(new Error("The course file could not be verified."), {
+      status: 503,
+      code: "invalid_response",
+    });
   }
   if (isFinal) {
     const mismatches = getPrivateCloudinaryUploadMismatches(result, publicId, total);
     if (result.done !== true || mismatches.length) {
-      safeLogFailure("Course content storage verification", new Error("The completed upload could not be verified."));
-      throw Object.assign(new Error("The course file could not be verified."), { status: 503 });
+      safeLogFailure("Course content storage verification", { code: "verification_mismatch" });
+      throw Object.assign(new Error("The course file could not be verified."), {
+        status: 503,
+        code: "verification_mismatch",
+      });
     }
   }
 }

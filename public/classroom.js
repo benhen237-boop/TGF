@@ -26,6 +26,9 @@ const studentNavigationLinks = [...document.querySelectorAll("#student-dashboard
 const teacherNavigationLinks = [...document.querySelectorAll("#teacher-dashboard .student-sidebar nav a")];
 let activeCourseUpload = null;
 let courseUploadPreviewUrl = "";
+let courseUploadDraft = null;
+let courseUploadStorageWarningShown = false;
+const COURSE_UPLOAD_DRAFT_KEY = "tgf-course-upload-draft";
 try {
   const dashboardTheme = window.localStorage.getItem("tgf-dashboard-theme");
   if (dashboardTheme === "dark" || dashboardTheme === "light") {
@@ -2497,13 +2500,24 @@ async function submitTeacherCourseContent(event) {
   if (activeCourseUpload || !form.reportValidity()) return;
   const file = form.elements.file.files?.[0];
   if (!file) return;
+  const savedDraft = courseUploadDraft || readCourseUploadDraft();
+  if (savedDraft && !courseUploadDraftMatchesFile(savedDraft, file)) {
+    showMessage(
+      courseUploadElements().message,
+      "Choose the same file used for the paused upload, or cancel it first.",
+      true,
+    );
+    return;
+  }
   const active = {
     file,
-    title: form.elements.title.value.trim(),
-    uploadId: null,
-    offset: 0,
+    title: savedDraft ? savedDraft.title : form.elements.title.value.trim(),
+    uploadId: savedDraft ? savedDraft.uploadId : null,
+    offset: savedDraft ? savedDraft.offset : 0,
     xhr: null,
     cancelled: false,
+    retryTimer: null,
+    retryResolve: null,
   };
   activeCourseUpload = active;
   await runTeacherCourseUpload(active);
@@ -2542,6 +2556,103 @@ function updateCourseUploadProgress(percent, label) {
   elements.container.hidden = false;
   elements.progress.value = Math.max(0, Math.min(100, percent));
   elements.label.textContent = label;
+}
+
+function readCourseUploadDraft() {
+  try {
+    const draft = JSON.parse(window.sessionStorage.getItem(COURSE_UPLOAD_DRAFT_KEY) || "null");
+    if (!draft || typeof draft.uploadId !== "string" ||
+        typeof draft.filename !== "string" || !Number.isSafeInteger(draft.fileSize) ||
+        draft.fileSize < 1 || !Number.isSafeInteger(draft.lastModified) ||
+        typeof draft.title !== "string" || !Number.isSafeInteger(draft.offset) ||
+        draft.offset < 0 || draft.offset > draft.fileSize) {
+      return null;
+    }
+    return draft;
+  } catch {
+    return null;
+  }
+}
+
+function persistCourseUploadDraft(active) {
+  if (!active.uploadId) return;
+  courseUploadDraft = {
+    uploadId: active.uploadId,
+    filename: active.file.name,
+    fileSize: active.file.size,
+    lastModified: active.file.lastModified,
+    title: active.title,
+    offset: active.offset,
+  };
+  try {
+    window.sessionStorage.setItem(COURSE_UPLOAD_DRAFT_KEY, JSON.stringify(courseUploadDraft));
+  } catch {
+    if (!courseUploadStorageWarningShown) {
+      courseUploadStorageWarningShown = true;
+      showMessage(
+        courseUploadElements().message,
+        "Keep this page open: this browser couldn't save progress for a page reload.",
+        true,
+      );
+    }
+  }
+}
+
+function clearCourseUploadDraft() {
+  courseUploadDraft = null;
+  try {
+    window.sessionStorage.removeItem(COURSE_UPLOAD_DRAFT_KEY);
+  } catch {
+    courseUploadDraft = null;
+  }
+}
+
+function courseUploadDraftMatchesFile(draft, file) {
+  return Boolean(draft && file && draft.filename === file.name &&
+    draft.fileSize === file.size && draft.lastModified === file.lastModified);
+}
+
+async function restoreCourseUploadDraft() {
+  const draft = readCourseUploadDraft();
+  if (!draft) return;
+  courseUploadDraft = draft;
+  const elements = courseUploadElements();
+  elements.title.value = draft.title;
+  elements.cancel.hidden = false;
+  elements.retry.hidden = false;
+  elements.container.hidden = false;
+  updateCourseUploadProgress(
+    draft.offset * 100 / draft.fileSize,
+    "Checking saved upload…",
+  );
+  showMessage(elements.message, "Select the same file, then choose Retry upload to continue.");
+  try {
+    const status = await requestJson(
+      `/api/teacher/course-submission-upload/${encodeURIComponent(draft.uploadId)}`,
+      { signal: AbortSignal.timeout(15000) },
+    );
+    if (status.complete) {
+      clearCourseUploadDraft();
+      elements.container.hidden = true;
+      elements.cancel.hidden = true;
+      elements.retry.hidden = true;
+      await loadTeacherStudio();
+      showMessage(elements.message, "Course content submitted for review");
+      return;
+    }
+    draft.offset = status.nextOffset;
+    courseUploadDraft = draft;
+    updateCourseUploadProgress(
+      status.nextOffset * 100 / draft.fileSize,
+      "Upload paused · Choose Retry upload to resume",
+    );
+  } catch {
+    updateCourseUploadProgress(
+      draft.offset * 100 / draft.fileSize,
+      "Upload paused · Choose Retry upload to resume",
+    );
+    showMessage(elements.message, "Your saved upload is available. Check your connection and retry.", true);
+  }
 }
 
 function getCourseUploadFileType(file, config) {
@@ -2583,6 +2694,7 @@ async function createCourseUploadSession(active, type, durationSeconds) {
   });
   active.uploadId = response.uploadId;
   active.offset = response.nextOffset;
+  persistCourseUploadDraft(active);
 }
 
 function sendCourseUploadChunk(active, start, end, total) {
@@ -2615,7 +2727,7 @@ function sendCourseUploadChunk(active, start, end, total) {
       if (xhr.status < 200 || xhr.status >= 300) {
         reject(Object.assign(
           new Error(payload.error || "The upload could not be completed. Please retry."),
-          { status: xhr.status },
+          { status: xhr.status, nextOffset: payload.nextOffset },
         ));
         return;
       }
@@ -2637,11 +2749,53 @@ function sendCourseUploadChunk(active, start, end, total) {
   });
 }
 
+function waitForCourseUploadRetry(active, delay) {
+  return new Promise((resolve) => {
+    active.retryResolve = resolve;
+    active.retryTimer = window.setTimeout(() => {
+      active.retryTimer = null;
+      active.retryResolve = null;
+      resolve();
+    }, delay);
+  });
+}
+
+function isRetryableCourseUploadError(error) {
+  return !error.status || [408, 429, 502, 503, 504].includes(error.status);
+}
+
+async function sendCourseUploadChunkWithRetry(active, start, end, total) {
+  const retryDelays = [1000, 2000, 4000, 8000];
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await sendCourseUploadChunk(active, start, end, total);
+    } catch (error) {
+      if (error.status === 409 && Number.isSafeInteger(error.nextOffset) &&
+          error.nextOffset > start && error.nextOffset <= total) {
+        return { complete: false, nextOffset: error.nextOffset };
+      }
+      if (active.cancelled || !isRetryableCourseUploadError(error) ||
+          attempt >= retryDelays.length) {
+        throw error;
+      }
+      updateCourseUploadProgress(
+        active.offset * 100 / total,
+        "Connection is slow, retrying…",
+      );
+      await waitForCourseUploadRetry(active, retryDelays[attempt]);
+      if (active.cancelled) throw error;
+    }
+  }
+}
+
 async function runTeacherCourseUpload(active) {
   const elements = courseUploadElements();
   const retrying = Boolean(active.uploadId);
   setCourseUploadControls(active);
-  updateCourseUploadProgress(0, "Preparing upload…");
+  updateCourseUploadProgress(
+    active.offset * 100 / active.file.size,
+    retrying ? "Checking saved progress…" : "Preparing upload…",
+  );
   try {
     const config = await requestJson("/api/teacher/course-submission-upload", {
       signal: AbortSignal.timeout(15000),
@@ -2681,10 +2835,13 @@ async function runTeacherCourseUpload(active) {
           return;
         }
         active.offset = status.nextOffset;
+        persistCourseUploadDraft(active);
       } catch (error) {
         if (!/This upload is no longer available/.test(error.message)) throw error;
-        active.uploadId = null;
-        active.offset = 0;
+        throw Object.assign(
+          new Error("This saved upload has expired. Select the file and submit again."),
+          { status: 404 },
+        );
       }
     }
     if (!active.uploadId) await createCourseUploadSession(active, type, durationSeconds);
@@ -2695,8 +2852,9 @@ async function runTeacherCourseUpload(active) {
       if (active.cancelled) return;
       const start = active.offset;
       const end = Math.min(start + chunkBytes, active.file.size);
-      const response = await sendCourseUploadChunk(active, start, end, active.file.size);
+      const response = await sendCourseUploadChunkWithRetry(active, start, end, active.file.size);
       active.offset = response.nextOffset;
+      persistCourseUploadDraft(active);
       if (response.complete) {
         await finishTeacherCourseUpload(active);
         return;
@@ -2705,20 +2863,31 @@ async function runTeacherCourseUpload(active) {
     throw new Error("The upload could not be confirmed. Retry the upload.");
   } catch (error) {
     if (active.cancelled) return;
-    const retryable = !error.status || error.status >= 500 || error.status === 409 || error.status === 404;
+    const expired = error.status === 404;
+    const retryable = !expired && (isRetryableCourseUploadError(error) || error.status === 409);
     if (retryable) {
       setCourseUploadControls(active, true);
     } else {
       activeCourseUpload = null;
+      if (expired) clearCourseUploadDraft();
       setCourseUploadControls(null);
       elements.container.hidden = true;
     }
     showMessage(
       elements.message,
-      error.message || "The upload could not be completed. Please retry.",
+      expired
+        ? error.message
+        : retryable
+          ? "The connection is unstable. Your progress is saved; retry when you are ready."
+          : error.message || "The upload could not be completed. Please retry.",
       true,
     );
-    if (retryable) updateCourseUploadProgress(active.offset * 100 / active.file.size, "Upload paused · Retry when ready");
+    if (retryable) {
+      updateCourseUploadProgress(
+        active.offset * 100 / active.file.size,
+        "Upload paused · Retry when ready",
+      );
+    }
   }
 }
 
@@ -2731,6 +2900,7 @@ async function finishTeacherCourseUpload(active) {
   elements.file.disabled = false;
   elements.submit.disabled = false;
   activeCourseUpload = null;
+  clearCourseUploadDraft();
   elements.form.reset();
   showCourseSubmissionPreview(null);
   await loadTeacherStudio();
@@ -2739,18 +2909,30 @@ async function finishTeacherCourseUpload(active) {
 
 async function cancelTeacherCourseUpload() {
   const active = activeCourseUpload;
-  if (!active) return;
-  active.cancelled = true;
-  active.xhr?.abort();
+  const draft = courseUploadDraft || readCourseUploadDraft();
+  if (!active && !draft) return;
+  if (active) {
+    active.cancelled = true;
+    active.xhr?.abort();
+    if (active.retryTimer) {
+      window.clearTimeout(active.retryTimer);
+      active.retryTimer = null;
+    }
+    const resolveRetry = active.retryResolve;
+    active.retryResolve = null;
+    resolveRetry?.();
+  }
   try {
-    if (active.uploadId) {
-      await requestJson(`/api/teacher/course-submission-upload/${encodeURIComponent(active.uploadId)}`, {
+    const uploadId = active?.uploadId || draft?.uploadId;
+    if (uploadId) {
+      await requestJson(`/api/teacher/course-submission-upload/${encodeURIComponent(uploadId)}`, {
         method: "DELETE",
         body: JSON.stringify({}),
         signal: AbortSignal.timeout(15000),
       });
     }
     activeCourseUpload = null;
+    clearCourseUploadDraft();
     const elements = courseUploadElements();
     elements.form.elements.title.disabled = false;
     elements.form.elements.file.disabled = false;
@@ -2760,14 +2942,42 @@ async function cancelTeacherCourseUpload() {
     elements.cancel.hidden = true;
     showMessage(elements.message, "Upload cancelled.");
   } catch (error) {
-    active.cancelled = false;
-    setCourseUploadControls(active, true);
+    if (active) active.cancelled = false;
+    if (active) setCourseUploadControls(active, true);
     showMessage(courseUploadElements().message, error.message, true);
   }
 }
 
 async function retryTeacherCourseUpload() {
-  if (activeCourseUpload) await runTeacherCourseUpload(activeCourseUpload);
+  if (activeCourseUpload) {
+    await runTeacherCourseUpload(activeCourseUpload);
+    return;
+  }
+  const draft = courseUploadDraft || readCourseUploadDraft();
+  if (!draft) return;
+  const elements = courseUploadElements();
+  const file = elements.file.files?.[0];
+  if (!file) {
+    showMessage(elements.message, "Select the same file to resume your saved upload.");
+    elements.file.click();
+    return;
+  }
+  if (!courseUploadDraftMatchesFile(draft, file)) {
+    showMessage(elements.message, "Choose the same file used for the paused upload, or cancel it first.", true);
+    return;
+  }
+  const active = {
+    file,
+    title: draft.title,
+    uploadId: draft.uploadId,
+    offset: draft.offset,
+    xhr: null,
+    cancelled: false,
+    retryTimer: null,
+    retryResolve: null,
+  };
+  activeCourseUpload = active;
+  await runTeacherCourseUpload(active);
 }
 
 function readCourseVideoDuration(file) {
@@ -3347,7 +3557,18 @@ if (isTeacherPage) {
   const courseSubmissionForm = document.querySelector("#teacher-course-submission-form");
   courseSubmissionForm.addEventListener("submit", submitTeacherCourseContent);
   courseSubmissionForm.elements.file.addEventListener("change", (event) => {
-    showCourseSubmissionPreview(event.currentTarget.files?.[0] || null);
+    const file = event.currentTarget.files?.[0] || null;
+    showCourseSubmissionPreview(file);
+    const draft = courseUploadDraft || readCourseUploadDraft();
+    if (draft && file) {
+      showMessage(
+        courseUploadElements().message,
+        courseUploadDraftMatchesFile(draft, file)
+          ? "Saved progress found. Choose Retry upload to continue."
+          : "Choose the same file used for the paused upload, or cancel it first.",
+        !courseUploadDraftMatchesFile(draft, file),
+      );
+    }
   });
   document.querySelector("#course-submission-cancel").addEventListener("click", () => {
     void cancelTeacherCourseUpload();
@@ -3355,6 +3576,7 @@ if (isTeacherPage) {
   document.querySelector("#course-submission-retry").addEventListener("click", () => {
     void retryTeacherCourseUpload();
   });
+  void restoreCourseUploadDraft();
   document.querySelector("#board-save").addEventListener("click", () => void saveTeacherBoard());
   document.querySelector("#board-undo").addEventListener("click", () => {
     if (!activeCanvasState) return;

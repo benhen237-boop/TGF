@@ -5,8 +5,8 @@ export const COURSE_UPLOAD_LIMITS = Object.freeze({
   documentBytes: 10 * 1024 * 1024,
   imageBytes: 10 * 1024 * 1024,
   videoBytes: 100 * 1024 * 1024,
-  browserChunkBytes: 3 * 1024 * 1024,
-  storageChunkBytes: 6 * 1024 * 1024,
+  browserChunkBytes: 1 * 1024 * 1024,
+  storageChunkBytes: 3 * 1024 * 1024,
   sessionLifetimeHours: 24,
 });
 
