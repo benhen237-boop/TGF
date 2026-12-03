@@ -358,6 +358,38 @@ function createButton(text, callback, className = "button button-dark") {
   return button;
 }
 
+function lockDashboardActions(dashboard) {
+  if (!dashboard) return;
+  dashboard.classList.add("is-account-locked");
+  dashboard.querySelectorAll("button, input, select, textarea, form").forEach((element) => {
+    if (element.closest("[data-lock-exempt]")) return;
+    element.disabled = true;
+  });
+  dashboard.querySelectorAll("a[href]").forEach((link) => {
+    if (link.closest("[data-lock-exempt]")) return;
+    link.setAttribute("aria-disabled", "true");
+    link.dataset.lockedHref = link.getAttribute("href") || "";
+    link.removeAttribute("href");
+  });
+  dashboard.querySelectorAll("[title]").forEach((element) => {
+    element.title = "Available after admin approval";
+  });
+}
+
+function unlockDashboardActions(dashboard) {
+  if (!dashboard) return;
+  dashboard.classList.remove("is-account-locked");
+  dashboard.querySelectorAll("[data-locked-href]").forEach((link) => {
+    link.setAttribute("href", link.dataset.lockedHref);
+  });
+  dashboard.querySelectorAll("[aria-disabled='true']").forEach((element) => {
+    element.removeAttribute("aria-disabled");
+  });
+  dashboard.querySelectorAll("button, input, select, textarea").forEach((element) => {
+    element.disabled = false;
+  });
+}
+
 function showClassroomLogin(message = "", error = false) {
   const messageCenter = document.querySelector('[data-message-center="user"]');
   if (messageCenter) messageCenter.hidden = true;
@@ -3364,30 +3396,32 @@ async function showClassroom(account) {
       const loginForm = document.querySelector("#student-login-form");
       const registerForm = document.querySelector("#student-register-form");
       const intro = studentLoginPanel.querySelector(".admin-intro");
-      studentLoginPanel.hidden = false;
-      studentDashboard.hidden = true;
+      studentLoginPanel.hidden = true;
+      studentDashboard.hidden = false;
       studentEnrollmentPanel.hidden = true;
       studentPendingPanel.hidden = true;
-      studentAccountStatusMessage.hidden = false;
+      studentAccountStatusMessage.hidden = true;
       loginForm.hidden = true;
       classroomSignOut.hidden = false;
+      const banner = document.querySelector("#student-account-approval-banner");
+      const bannerTitle = document.querySelector("#student-account-approval-title");
+      const bannerDetails = document.querySelector("#student-account-approval-details");
+      if (banner) banner.hidden = false;
       if (account.accountStatus === "rejected") {
-        studentAccountStatusMessage.textContent = account.rejectionReason
-          ? `Your registration was rejected: ${account.rejectionReason} You may submit a new registration below.`
-          : "Your registration was rejected. You may submit a new registration below.";
-        intro.textContent = "Create a new student account to request approval again.";
-        registerForm.hidden = false;
-        registerForm.elements.fullName.value = account.fullName;
-        registerForm.elements.email.value = account.email;
-        registerForm.elements.whatsappNumber.value = account.whatsappNumber || "";
+        if (bannerTitle) bannerTitle.textContent = "Registration not approved";
+        if (bannerDetails) bannerDetails.textContent = account.rejectionReason
+          ? `Reason: ${account.rejectionReason} Contact support if you need help.`
+          : "Contact support if you need help.";
       } else {
-        studentAccountStatusMessage.textContent = "Your account is awaiting admin approval. You cannot access the student dashboard until your account is approved.";
-        intro.textContent = "Your registration is being reviewed by the TGFVP administrator.";
-        registerForm.hidden = true;
+        if (bannerTitle) bannerTitle.textContent = "Account awaiting approval";
+        if (bannerDetails) bannerDetails.textContent = "The dashboard is visible but locked until an administrator approves your account.";
       }
+      lockDashboardActions(studentDashboard);
       return;
     }
     studentAccountStatusMessage.hidden = true;
+    document.querySelector("#student-account-approval-banner").hidden = true;
+    unlockDashboardActions(studentDashboard);
     document.querySelector("#student-login-form").hidden = false;
     document.querySelector("#student-register-form").hidden = false;
     document.querySelector("#student-display-name").textContent = account.fullName;
@@ -3401,6 +3435,28 @@ async function showClassroom(account) {
     document.querySelector("#teacher-display-name").textContent = account.fullName;
     teacherAccountRole = account.role;
     document.querySelector("#teacher-admin-link").hidden = account.role !== "administrator";
+    if (account.accountStatus !== "active" && account.role !== "administrator") {
+      paths.loginPanel.hidden = true;
+      teacherDashboard.hidden = false;
+      classroomSignOut.hidden = false;
+      const banner = document.querySelector("#teacher-account-approval-banner");
+      const bannerTitle = document.querySelector("#teacher-account-approval-title");
+      const bannerDetails = document.querySelector("#teacher-account-approval-details");
+      if (banner) banner.hidden = false;
+      if (account.accountStatus === "rejected") {
+        if (bannerTitle) bannerTitle.textContent = "Registration not approved";
+        if (bannerDetails) bannerDetails.textContent = account.rejectionReason
+          ? `Reason: ${account.rejectionReason} Contact support if you need help.`
+          : "Contact support if you need help.";
+      } else {
+        if (bannerTitle) bannerTitle.textContent = "Account awaiting approval";
+        if (bannerDetails) bannerDetails.textContent = "Your teacher dashboard is visible but locked until an administrator approves your account.";
+      }
+      lockDashboardActions(teacherDashboard);
+      return;
+    }
+    document.querySelector("#teacher-account-approval-banner").hidden = true;
+    unlockDashboardActions(teacherDashboard);
     if (account.role !== "administrator") window.dispatchEvent(new Event("tgf-account-authenticated"));
     await loadTeacherStudio();
   }
@@ -3422,6 +3478,19 @@ async function loadClassroomSession() {
     showClassroomLogin();
   }
 }
+
+async function refreshAccountStatus() {
+  if (!paths) return;
+  try {
+    const account = await requestJson(paths.session);
+    await showClassroom(account);
+  } catch {
+    // Leave the current view unchanged if a temporary status request fails.
+  }
+}
+
+window.addEventListener("focus", () => void refreshAccountStatus());
+window.setInterval(() => void refreshAccountStatus(), 30000);
 
 if (paths) {
   paths.loginForm.addEventListener("submit", async (event) => {
@@ -3499,7 +3568,7 @@ if (teacherRegisterForm) {
         }),
       });
       teacherRegisterForm.reset();
-      showMessage(message, "Your teacher account request was submitted. An administrator must approve it before you can sign in.");
+      await loadClassroomSession();
     } catch (error) {
       showMessage(message, error.message, true);
     } finally {

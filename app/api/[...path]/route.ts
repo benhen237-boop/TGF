@@ -292,6 +292,7 @@ const expectedPasswordHash = loginPassword
   : Buffer.alloc(64);
 const loginAttempts = new Map<string, LoginAttempt>();
 const registrationAttempts = new Map<string, LoginAttempt>();
+const credentialResetAttempts = new Map<string, LoginAttempt>();
 const publicSubmissionAttempts = new Map<string, LoginAttempt>();
 let schemaReady: Promise<void> | null = null;
 
@@ -1359,6 +1360,21 @@ async function listPendingAccounts(): Promise<Response> {
   }
 }
 
+function accountPendingResponse(account: UserSessionRow | null): Response | null {
+  if (!account) return null;
+  if (account.account_status === "pending") {
+    return jsonResponse(403, { error: "ACCOUNT_PENDING", code: "ACCOUNT_PENDING" });
+  }
+  if (account.account_status === "rejected") {
+    return jsonResponse(403, {
+      error: "ACCOUNT_REJECTED",
+      code: "ACCOUNT_REJECTED",
+      rejectionReason: account.rejection_reason || "",
+    });
+  }
+  return null;
+}
+
 async function reviewPendingAccount(
   request: Request,
   accountId: string,
@@ -1378,11 +1394,13 @@ async function reviewPendingAccount(
       await client.query("BEGIN");
       const current = await client.query<{
         id: string;
+        full_name: string;
         email: string;
+        whatsapp_number: string | null;
         account_status: string;
         role: string;
       }>(
-        "SELECT id, email, account_status, role FROM tgf_users WHERE id = $1 FOR UPDATE",
+        "SELECT id, full_name, email, whatsapp_number, account_status, role FROM tgf_users WHERE id = $1 FOR UPDATE",
         [accountId],
       );
       const user = current.rows[0];
@@ -1417,7 +1435,28 @@ async function reviewPendingAccount(
       client.release();
     }
 
-    return jsonResponse(200, { reviewed: true, accountStatus: action === "approve" ? "active" : "rejected" });
+    const reviewedAccount = await pool.query<{
+      id: string;
+      full_name: string;
+      email: string;
+      whatsapp_number: string | null;
+      role: string;
+    }>(
+      "SELECT id, full_name, email, whatsapp_number, role FROM tgf_users WHERE id = $1",
+      [accountId],
+    );
+    const account = reviewedAccount.rows[0];
+    return jsonResponse(200, {
+      reviewed: true,
+      accountStatus: action === "approve" ? "active" : "rejected",
+      account: account ? {
+        id: account.id,
+        fullName: account.full_name,
+        email: account.email,
+        whatsappNumber: account.whatsapp_number || "",
+        role: account.role,
+      } : null,
+    });
   } catch (error) {
     const status = error && typeof error === "object" && "status" in error
       ? Number((error as { status: unknown }).status)
@@ -1425,6 +1464,51 @@ async function reviewPendingAccount(
     if (status) return jsonResponse(status, { error: error instanceof Error ? error.message : "The review request is invalid." });
     safeLogFailure("Learner account review", error);
     return jsonResponse(503, { error: "The student account could not be reviewed." });
+  }
+}
+
+async function setGeneratedTemporaryPassword(
+  targetId: string,
+  actor: UserSessionRow,
+): Promise<Response> {
+  try {
+    await ensureSchema();
+    const target = await pool.query<{ id: string; full_name: string; email: string }>(
+      "SELECT id, full_name, email FROM tgf_users WHERE id = $1 AND deleted_at IS NULL",
+      [targetId],
+    );
+    if (!target.rowCount) return jsonResponse(404, { error: "This account was not found." });
+    const temporaryPassword = generateTemporaryPassword();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `UPDATE tgf_users
+         SET password_hash = $2, must_change_password = TRUE, updated_at = NOW()
+         WHERE id = $1`,
+        [targetId, hashPassword(temporaryPassword)],
+      );
+      await client.query(
+        `INSERT INTO tgf_user_support_access_audit
+           (actor_user_id, target_user_id, actor_name, target_name, reason, created_at)
+         VALUES ($1, $2, $3, $4, 'Temporary password generated', NOW())`,
+        [actor.id, targetId, actor.full_name, target.rows[0].full_name],
+      );
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+    return jsonResponse(200, {
+      temporaryPassword,
+      mustChangePassword: true,
+      email: target.rows[0].email,
+    });
+  } catch (error) {
+    safeLogFailure("Generated temporary password", error);
+    return jsonResponse(503, { error: "A temporary password could not be created." });
   }
 }
 
@@ -2677,6 +2761,17 @@ async function registerAccount(
     if (password.length < 14 || password.length > 1024) {
       return jsonResponse(400, { error: "Choose a password with at least 14 characters." });
     }
+    const existing = await pool.query<{ account_status: string }>(
+      "SELECT account_status FROM tgf_users WHERE lower(email) = $1 AND deleted_at IS NULL LIMIT 1",
+      [email],
+    );
+    if (existing.rows[0]) {
+      const status = existing.rows[0].account_status;
+      const message = status === "pending"
+        ? "An account already uses this email address and is awaiting approval. Sign in instead."
+        : "An account already uses this email address. Sign in instead.";
+      return jsonResponse(409, { error: message });
+    }
     const client = await pool.connect();
     let id: string;
     try {
@@ -2704,7 +2799,11 @@ async function registerAccount(
       client.release();
     }
     if (role === "teacher") {
-      return jsonResponse(201, { registered: true, status: "pending" });
+      return jsonResponse(
+        201,
+        { registered: true, status: "pending", redirectTo: "/teacher" },
+        { "Set-Cookie": makeSessionCookie(issueSession("user", id), sessionLifetimeSeconds) },
+      );
     }
     return jsonResponse(
       201,
@@ -9296,15 +9395,6 @@ async function handleRequest(request: Request): Promise<Response> {
             : "This account is currently suspended. Contact your TGF Group administrator.",
         });
       }
-      if (user.role === "teacher" && user.account_status !== "active") {
-        return jsonResponse(403, {
-          error: user.account_status === "pending"
-            ? "Your teacher account is awaiting administrator approval."
-            : user.rejection_reason
-              ? `Your teacher account request was not approved: ${user.rejection_reason}`
-              : "This teacher account is not approved. Contact your administrator.",
-        });
-      }
       const address = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
       loginAttempts.delete(address);
       return jsonResponse(
@@ -10137,6 +10227,30 @@ async function handleRequest(request: Request): Promise<Response> {
       }
       return deleteUser(segments[3], administrator.id);
     }
+  }
+
+  if (
+    segments.length === 5 &&
+    segments.slice(0, 3).join("/") === "api/admin/users" &&
+    segments[4] === "temporary-password"
+  ) {
+    let administrator: UserSessionRow | null;
+    try {
+      administrator = await requireAdministrator(request);
+    } catch (error) {
+      safeLogFailure("Temporary password administrator access check", error);
+      return jsonResponse(503, { error: "Admin access could not be verified." });
+    }
+    if (!administrator) return jsonResponse(403, { error: "An administrator account is required to continue." });
+    if (!isUuid(segments[3])) return jsonResponse(404, { error: "The requested account was not found." });
+    if (!hasSameOrigin(request)) return jsonResponse(403, { error: "This request must come from the TGFVP website." });
+    if (request.method !== "POST") return jsonResponse(405, { error: "Method not allowed." });
+    if (!consumeRateLimit(credentialResetAttempts, request, 5)) {
+      return jsonResponse(429, { error: "Too many temporary-password requests. Try again later." });
+    }
+    const confirmation = await readJson(request);
+    if (confirmation.confirm !== true) return jsonResponse(400, { error: "Confirmation is required." });
+    return setGeneratedTemporaryPassword(segments[3], administrator);
   }
 
   if (

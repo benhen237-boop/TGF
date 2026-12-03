@@ -170,6 +170,7 @@
               </div>
               <p class="admin-intro">Approve learner or teacher access, or reject a registration with a reason the applicant can review.</p>
               <p class="admin-message" id="pending-accounts-message" role="status" aria-live="polite"></p>
+              <div class="admin-user-list" id="recently-approved-accounts" aria-live="polite"></div>
               <div class="admin-user-list" id="pending-accounts-list" aria-live="polite"></div>
             </section>
 
@@ -744,6 +745,18 @@
           </div>
         </div>
       </section>
+      <dialog class="admin-dialog" id="account-approved-dialog" aria-labelledby="account-approved-title">
+        <div class="admin-form">
+          <p class="eyebrow"><span></span> Registration approved</p>
+          <h2 id="account-approved-title">Account approved</h2>
+          <p class="admin-intro" id="account-approved-name"></p>
+          <p class="admin-message" id="account-approved-message" role="status" aria-live="polite"></p>
+          <div class="dialog-actions">
+            <button class="button button-quiet" id="close-account-approved" type="button">Close</button>
+            <a class="button button-orange" id="account-approved-whatsapp" target="_blank" rel="noopener noreferrer">Message on WhatsApp</a>
+          </div>
+        </div>
+      </dialog>
       <dialog class="admin-dialog" id="reject-account-dialog" aria-labelledby="reject-account-title">
         <form class="admin-form" id="reject-account-form">
           <h2 id="reject-account-title">Reject student registration</h2>
@@ -845,6 +858,7 @@
           <p class="admin-message" id="account-password-message" role="alert" aria-live="polite"></p>
           <div class="dialog-actions">
             <button class="button button-quiet" id="cancel-account-password" type="button">Cancel</button>
+            <button class="button button-quiet" id="generate-temporary-password" type="button">Generate temporary password</button>
             <button class="button button-orange" id="save-account-password" type="submit">Save password</button>
           </div>
         </form>

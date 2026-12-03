@@ -111,6 +111,11 @@ const trashList = document.querySelector("#admin-trash-list");
 const trashMessage = document.querySelector("#trash-message");
 const emptyTrashButton = document.querySelector("#empty-trash");
 const pendingAccountList = document.querySelector("#pending-accounts-list");
+const recentlyApprovedList = document.querySelector("#recently-approved-accounts");
+const accountApprovedDialog = document.querySelector("#account-approved-dialog");
+const accountApprovedName = document.querySelector("#account-approved-name");
+const accountApprovedMessage = document.querySelector("#account-approved-message");
+const accountApprovedWhatsapp = document.querySelector("#account-approved-whatsapp");
 const pendingAccountCount = document.querySelector("#pending-accounts-count");
 const pendingAccountNavCount = document.querySelector("#pending-accounts-nav-count");
 const paymentNavCount = document.querySelector("#payment-nav-count");
@@ -165,6 +170,12 @@ let finishRejectionReason = null;
 let accountBeingPasswordUpdated = null;
 let accountPasswordStatusTarget = accountMessage;
 let credentialIsTemporary = true;
+const recentlyApprovedAccounts = [];
+const approvalMessages = Object.freeze({
+  common: "Congratulations, {name}! Your account has been created successfully. You can now log in to your account: {login}",
+  teacher: "Log in to add your profile picture, edit your bio, and set up your course outline.",
+  learner: "Log in and enroll for your course.",
+});
 const roleOptions = [
   ["administrator", "Administrator"],
   ["executive", "Executive"],
@@ -3021,6 +3032,71 @@ async function setTeacherProfileVisibility(profile, button) {
   }
 }
 
+function normalizedWhatsAppNumber(value) {
+  return String(value || "").replace(/\D/g, "");
+}
+
+function buildApprovalWhatsApp(account) {
+  const digits = normalizedWhatsAppNumber(account.whatsappNumber);
+  if (!digits) return "";
+  const loginPath = account.role === "teacher" ? "/teacher" : "/student";
+  const login = new URL(loginPath, window.location.origin).href;
+  const common = approvalMessages.common
+    .replace("{name}", account.fullName)
+    .replace("{login}", login);
+  const extra = account.role === "teacher" ? approvalMessages.teacher : approvalMessages.learner;
+  return `https://wa.me/${digits}?text=${encodeURIComponent(`${common} ${extra}`)}`;
+}
+
+function renderRecentlyApprovedAccounts() {
+  if (!recentlyApprovedList) return;
+  recentlyApprovedList.replaceChildren();
+  if (!recentlyApprovedAccounts.length) return;
+  recentlyApprovedList.append(makeTag("p", "micro-label", "Recently approved"));
+  for (const account of recentlyApprovedAccounts) {
+    const row = makeTag("article", "admin-user");
+    row.append(
+      makeTag("h3", "", account.fullName),
+      makeTag("p", "admin-location-subtitle", account.role === "teacher" ? "Teacher account" : "Student account"),
+    );
+    const link = makeTag("a", "small-action", "Message on WhatsApp");
+    const whatsappUrl = buildApprovalWhatsApp(account);
+    if (!whatsappUrl) {
+      link.setAttribute("aria-disabled", "true");
+      link.classList.add("is-disabled");
+      link.textContent = "No valid WhatsApp number";
+      link.removeAttribute("href");
+    } else {
+      link.href = whatsappUrl;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+    }
+    row.append(link);
+    recentlyApprovedList.append(row);
+  }
+}
+
+function showApprovalDialog(account) {
+  if (!accountApprovedDialog) return;
+  accountApprovedName.textContent = account.fullName;
+  const whatsappUrl = buildApprovalWhatsApp(account);
+  if (whatsappUrl) {
+    accountApprovedWhatsapp.href = whatsappUrl;
+    accountApprovedWhatsapp.hidden = false;
+    accountApprovedWhatsapp.removeAttribute("aria-disabled");
+    accountApprovedWhatsapp.classList.remove("is-disabled");
+    accountApprovedWhatsapp.textContent = `Message ${account.fullName} on WhatsApp`;
+  } else {
+    accountApprovedWhatsapp.removeAttribute("href");
+    accountApprovedWhatsapp.hidden = false;
+    accountApprovedWhatsapp.setAttribute("aria-disabled", "true");
+    accountApprovedWhatsapp.classList.add("is-disabled");
+    accountApprovedWhatsapp.textContent = "No valid WhatsApp number";
+  }
+  accountApprovedMessage.textContent = "The account is active. WhatsApp will open only when you click the button.";
+  if (!accountApprovedDialog.open) accountApprovedDialog.showModal();
+}
+
 function renderPendingAccounts() {
   pendingAccountList.replaceChildren();
   pendingAccountCount.textContent = String(pendingAccounts.length);
@@ -3072,12 +3148,18 @@ async function reviewPendingAccount(account, action, button) {
   button.disabled = true;
   setMessage(pendingAccountMessage, `${action === "approve" ? "Approving" : "Rejecting"} ${account.fullName}…`);
   try {
-    await requestJson(`/api/admin/pending-accounts/${encodeURIComponent(account.id)}/review`, {
+    const result = await requestJson(`/api/admin/pending-accounts/${encodeURIComponent(account.id)}/review`, {
       method: "POST",
       body: JSON.stringify({ action, ...(action === "reject" ? { reason: rejectAccountReason.value.trim() } : {}) }),
     });
     await Promise.all([loadPendingAccounts(), loadUsers()]);
     setMessage(pendingAccountMessage, `${account.fullName}'s account was ${action === "approve" ? "approved" : "rejected"}.`);
+    if (action === "approve") {
+      const approved = result.account || account;
+      recentlyApprovedAccounts.unshift(approved);
+      renderRecentlyApprovedAccounts();
+      showApprovalDialog(approved);
+    }
     return true;
   } catch (error) {
     setMessage(action === "reject" ? rejectAccountMessage : pendingAccountMessage, error.message, true);
@@ -3342,6 +3424,32 @@ accountPasswordDialog.addEventListener("close", () => {
 
 document.querySelector("#cancel-account-password").addEventListener("click", () => {
   accountPasswordDialog.close();
+});
+
+document.querySelector("#generate-temporary-password")?.addEventListener("click", async () => {
+  if (!accountBeingPasswordUpdated) return;
+  if (!window.confirm(`Generate a one-time temporary password for ${accountBeingPasswordUpdated.fullName}?`)) return;
+  const button = document.querySelector("#generate-temporary-password");
+  button.disabled = true;
+  setMessage(accountPasswordMessage, "Generating temporary password…");
+  try {
+    const result = await requestJson(
+      `/api/admin/users/${encodeURIComponent(accountBeingPasswordUpdated.id)}/temporary-password`,
+      { method: "POST", body: JSON.stringify({ confirm: true }) },
+    );
+    accountPasswordDialog.close();
+    showCredential(
+      accountBeingPasswordUpdated.fullName,
+      result.temporaryPassword,
+      result.email,
+      accountBeingPasswordUpdated.role,
+      true,
+    );
+  } catch (error) {
+    setMessage(accountPasswordMessage, error.message, true);
+  } finally {
+    button.disabled = false;
+  }
 });
 
 document.querySelector("#remove-photo").addEventListener("click", () => {
@@ -3724,6 +3832,7 @@ document.querySelector("#close-student-modules").addEventListener("click", () =>
   studentModuleList.replaceChildren();
 });
 document.querySelector("#cancel-reject-account").addEventListener("click", () => rejectAccountDialog.close());
+document.querySelector("#close-account-approved")?.addEventListener("click", () => accountApprovedDialog.close());
 document.querySelector("#cancel-rejection-reason").addEventListener("click", () => {
   if (finishRejectionReason) finishRejectionReason(null);
 });
