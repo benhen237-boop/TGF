@@ -83,6 +83,51 @@ test("sends DOCX documents using the OpenAI-supported document MIME type", async
   assert.equal("detail" in body.input[0].content[0], false);
 });
 
+test("sends legacy DOC documents with their declared MIME type", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  let requestOptions;
+  globalThis.fetch = async (_url, fetchOptions) => {
+    requestOptions = fetchOptions;
+    return new Response(JSON.stringify({ output_text: '{"modules":[]}' }), { status: 200 });
+  };
+
+  await generateOpenAICurriculum({
+    ...options,
+    filename: "course.doc",
+  });
+
+  const body = JSON.parse(requestOptions.body);
+  assert.match(body.input[0].content[0].file_data, /^data:application\/msword;base64,/);
+});
+
+test("sends image sources as image inputs", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  let requestOptions;
+  globalThis.fetch = async (_url, fetchOptions) => {
+    requestOptions = fetchOptions;
+    return new Response(JSON.stringify({ output_text: '{"modules":[]}' }), { status: 200 });
+  };
+
+  await generateOpenAICurriculum({
+    ...options,
+    filename: "lesson.webp",
+    sourceBytes: Buffer.from("RIFF-webp"),
+  });
+
+  const body = JSON.parse(requestOptions.body);
+  assert.deepEqual(body.input[0].content[0], {
+    type: "input_image",
+    image_url: `data:image/webp;base64,${Buffer.from("RIFF-webp").toString("base64")}`,
+    detail: "high",
+  });
+});
+
 test("reports invalid OpenAI credentials without exposing provider response details", async (t) => {
   const originalFetch = globalThis.fetch;
   t.after(() => {

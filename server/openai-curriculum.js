@@ -26,13 +26,28 @@ export function extractOpenAIOutputText(value) {
 
 function createFileInput(filename, sourceBytes) {
   const extension = filename.split(".").pop()?.toLowerCase();
+  const imageMimeTypes = {
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    png: "image/png",
+    webp: "image/webp",
+  };
+  if (imageMimeTypes[extension]) {
+    return {
+      type: "input_image",
+      image_url: `data:${imageMimeTypes[extension]};base64,${sourceBytes.toString("base64")}`,
+      detail: "high",
+    };
+  }
   const mimeType = extension === "pdf"
     ? "application/pdf"
+    : extension === "doc"
+      ? "application/msword"
     : extension === "docx"
       ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
       : "";
   if (!mimeType) {
-    throw errorWithStatus("OpenAI curriculum drafting supports PDF and DOCX files only.", 400);
+    throw errorWithStatus("This file type cannot be used to draft a course curriculum.", 400);
   }
 
   return {
@@ -109,7 +124,7 @@ export async function generateOpenAICurriculum(options) {
       : response.status === 429
         ? "OpenAI quota or rate limit reached. Check the project's usage limits and billing."
         : response.status === 400 || response.status === 404
-          ? "OpenAI rejected the request. Check OPENAI_MODEL and make sure the selected model supports PDF inputs and structured outputs."
+            ? "The course source could not be processed. Check the server configuration and try again."
           : `OpenAI curriculum generation failed (HTTP ${response.status}). Check the model and project access.`;
     throw errorWithStatus(message, 502);
   }
@@ -128,7 +143,7 @@ export async function generateOpenAICurriculum(options) {
         Array.isArray(item?.content) && item.content.some((part) => part?.type === "refusal"));
     throw errorWithStatus(
       refused
-        ? "OpenAI could not generate a curriculum from this document. Review the document and try again."
+        ? "A curriculum could not be generated from this course source. Review the file and try again."
         : "OpenAI did not return a curriculum. Check OPENAI_MODEL and try again.",
       502,
     );

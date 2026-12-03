@@ -454,6 +454,7 @@
     "Short introduction": "Courte présentation",
     "CV / résumé": "CV",
     "PDF, DOC or DOCX · maximum 10 MB": "PDF, DOC ou DOCX · 10 Mo maximum",
+    "PDF, DOC or DOCX · up to 10 MB; JPG, JPEG, PNG or WebP · up to 10 MB; MP4, MOV or WebM · up to 100 MB. One file per submission. Your assigned course is selected automatically.": "PDF, DOC ou DOCX · jusqu’à 10 Mo ; JPG, JPEG, PNG ou WebP · jusqu’à 10 Mo ; MP4, MOV ou WebM · jusqu’à 100 Mo. Un fichier par envoi. Votre cours attribué est sélectionné automatiquement.",
     "I agree that TGF Group may use my information and CV to review this application.": "J’accepte que TGF Group utilise mes informations et mon CV pour examiner ma candidature.",
     "Leave this field empty": "Laissez ce champ vide",
     "Submit general application": "Envoyer une candidature spontanée",

@@ -1261,7 +1261,7 @@ function renderCourseSubmissions() {
     details.append(
       makeTag("h3", "", submission.title),
       makeTag("p", "admin-location-subtitle",
-        `${submission.teacherName} · ${submission.programmeTitle} · ${submission.originalFilename}`),
+        `${submission.teacherName} · ${submission.programmeTitle}`),
       makeTag("span", submission.reviewStatus === "approved" ? "visibility-badge" : "visibility-badge is-hidden",
         submission.reviewStatus),
     );
@@ -1270,11 +1270,25 @@ function renderCourseSubmissions() {
     fileLink.href = submission.fileUrl;
     fileLink.target = "_blank";
     fileLink.rel = "noopener noreferrer";
-    fileLink.textContent = "View private source document";
+    fileLink.textContent = `Open ${submission.originalFilename}`;
     details.append(fileLink);
     if (submission.adminFeedback) details.append(makeTag("p", "admin-location-subtitle", submission.adminFeedback));
     if (submission.generationError) details.append(makeTag("p", "admin-message is-error", submission.generationError));
     card.append(details);
+    if (submission.contentType?.startsWith("video/")) {
+      const video = makeTag("video", "course-source-video");
+      video.controls = true;
+      video.preload = "metadata";
+      video.src = submission.fileUrl;
+      video.setAttribute("aria-label", submission.title);
+      card.append(video);
+    } else if (submission.contentType?.startsWith("image/")) {
+      const image = makeTag("img", "course-source-image");
+      image.src = submission.fileUrl;
+      image.alt = submission.title;
+      image.loading = "lazy";
+      card.append(image);
+    }
 
     if (submission.curriculumDraft) card.append(renderCurriculumDraft(submission.curriculumDraft));
     if (["pending", "drafted"].includes(submission.reviewStatus)) {

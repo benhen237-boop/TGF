@@ -5547,6 +5547,66 @@
   font-weight: 700;
 }
 
+.course-upload-preview[hidden],
+.course-upload-progress[hidden] {
+  display: none;
+}
+
+.course-upload-preview,
+.course-upload-progress {
+  display: grid;
+  gap: 10px;
+  width: 100%;
+}
+
+.course-upload-preview-image,
+.course-source-image {
+  display: block;
+  max-width: min(100%, 560px);
+  max-height: 360px;
+  object-fit: contain;
+  border: 1px solid var(--admin-border);
+  border-radius: 8px;
+}
+
+.course-upload-progress progress {
+  width: 100%;
+  min-height: 10px;
+  accent-color: var(--admin-accent);
+}
+
+.course-upload-progress label {
+  color: var(--admin-ink);
+  font-size: 0.85rem;
+  font-weight: 700;
+}
+
+.course-source-preview,
+.course-approved-source {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 12px;
+}
+
+.course-approved-source {
+  border: 1px solid var(--admin-border);
+  padding: 14px;
+  background: var(--admin-surface-alt);
+}
+
+.course-approved-source h3,
+.course-approved-source p {
+  margin: 0;
+}
+
+.course-source-video {
+  display: block;
+  width: min(100%, 720px);
+  max-height: 420px;
+  background: #111;
+}
+
 .course-curriculum-preview,
 .course-draft-module,
 .course-draft-week {

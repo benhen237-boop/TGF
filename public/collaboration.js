@@ -1750,8 +1750,11 @@
 
   function connectEvents() {
     state.stream?.close();
+    let reconnecting = false;
     state.stream = new EventSource("/api/collaboration/events", { withCredentials: true });
     state.stream.onopen = () => {
+      if (reconnecting) refreshAll();
+      reconnecting = false;
       const status = document.querySelector("[data-collab-live-status]");
       if (status) status.textContent = "";
     };
@@ -1792,12 +1795,9 @@
       if (event.type === "recording-ready") void loadNotifications();
     };
     state.stream.onerror = () => {
+      reconnecting = true;
       const status = document.querySelector("[data-collab-live-status]");
-      if (status) status.textContent = "Live updates are reconnecting. You can refresh this page if needed.";
-      state.stream?.close();
-      window.setTimeout(() => {
-        if (state.account) connectEvents();
-      }, 5000);
+      if (status) status.textContent = "";
     };
   }
 

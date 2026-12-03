@@ -40,6 +40,14 @@ import {
   getPrivateFileType,
 } from "../../../server/private-file-validation.js";
 import {
+  COURSE_UPLOAD_LIMITS,
+  courseUploadDisplayFilename,
+  getCourseUploadConfiguration,
+  planCourseUploadChunk,
+  validateCourseUploadHeader,
+  validateCourseUploadMetadata,
+} from "../../../server/course-upload-validation.js";
+import {
   recommendVideoModuleCount,
   validateGeneratedCurriculum,
 } from "../../../server/course-curriculum.js";
@@ -2739,9 +2747,14 @@ async function listStudentCourses(userId: string): Promise<Response> {
       payment_status: string | null;
       payment_rejection_reason: string;
       curriculum_module_count: number | null;
+      course_content_id: string | null;
+      course_content_title: string | null;
+      course_content_type: string | null;
     }>(
         `SELECT p.id, p.title, p.description, p.sort_order, p.is_active,
                 p.curriculum_module_count,
+                source.id AS course_content_id, source.title AS course_content_title,
+                source.content_type AS course_content_type,
                 p.registration_fee::text AS registration_fee,
                 p.total_fee::text AS total_fee, p.payment_instructions,
                 e.id AS enrollment_id, e.enrolled_at,
@@ -2777,6 +2790,8 @@ async function listStudentCourses(userId: string): Promise<Response> {
                 ), 0)::text AS amount_pending
          FROM tgf_programmes p
          LEFT JOIN tgf_enrollments e ON e.programme_id = p.id AND e.user_id = $1
+         LEFT JOIN tgf_course_submissions source
+           ON source.id = p.curriculum_submission_id AND source.review_status = 'approved'
          LEFT JOIN LATERAL (
            SELECT status, rejection_reason FROM tgf_payment_submissions
            WHERE enrollment_id = e.id ORDER BY submitted_at DESC LIMIT 1
@@ -2934,6 +2949,13 @@ async function listStudentCourses(userId: string): Promise<Response> {
           outstandingBalance: Math.max(Number(programme.total_fee) - Number(programme.amount_paid), 0),
           paymentStatus: programme.payment_status,
           paymentRejectionReason: programme.payment_rejection_reason,
+          courseContent: programme.course_content_id
+            ? {
+                title: programme.course_content_title,
+                contentType: programme.course_content_type,
+                fileUrl: `/api/private-files/${encodeURIComponent(programme.course_content_id)}`,
+              }
+            : null,
           courseCompleted: modules.length > 0 && modules.every((module) => module.completed),
           modules,
           liveClasses: classResult.rows
@@ -2949,8 +2971,7 @@ async function listStudentCourses(userId: string): Promise<Response> {
   }
 }
 
-const MAX_PRIVATE_UPLOAD_BYTES = 10 * 1024 * 1024;
-const MAX_COURSE_VIDEO_UPLOAD_BYTES = 100 * 1024 * 1024;
+const MAX_PRIVATE_UPLOAD_BYTES = COURSE_UPLOAD_LIMITS.documentBytes;
 
 function cloudinaryParameterSignature(parameters: Record<string, string>): string {
   const apiSecret = process.env.CLOUDINARY_API_SECRET;
@@ -4570,6 +4591,7 @@ async function servePrivateFile(request: Request, fileId: string): Promise<Respo
       format: string;
       original_filename: string;
       content_type: string;
+      display_title?: string;
     } | undefined;
     if (result.rows[0]) {
       if (account.role !== "administrator" && account.id !== result.rows[0].student_user_id) {
@@ -4727,11 +4749,14 @@ async function servePrivateFile(request: Request, fileId: string): Promise<Respo
             format: string;
             original_filename: string;
             content_type: string;
+            title: string;
+            review_status: string;
           }>(
             `SELECT submission.programme_id, submission.teacher_id,
                     submission.cloudinary_public_id AS public_id,
                     submission.cloudinary_format AS format,
-                    submission.original_filename, submission.content_type
+                    submission.original_filename, submission.content_type,
+                    submission.title, submission.review_status
              FROM tgf_course_submissions submission WHERE submission.id = $1`,
             [fileId],
           );
@@ -4741,20 +4766,41 @@ async function servePrivateFile(request: Request, fileId: string): Promise<Respo
             (account.role === "teacher" && account.id === record.teacher_id);
           if (!permitted && account.role === "teacher") {
             const assigned = await pool.query(
-              "SELECT 1 FROM tgf_programme_teachers WHERE programme_id = $1 AND teacher_id = $2",
+              `SELECT 1 FROM tgf_programme_teachers assigned
+               JOIN tgf_programmes programme ON programme.id = assigned.programme_id
+               WHERE assigned.programme_id = $1 AND assigned.teacher_id = $2
+                 AND programme.is_active = TRUE AND programme.deleted_at IS NULL`,
               [record.programme_id, account.id],
             );
             permitted = Boolean(assigned.rowCount);
           }
+          if (!permitted && account.role === "learner" && record.review_status === "approved") {
+            const enrollment = await pool.query(
+              `SELECT 1
+               FROM tgf_enrollments enrollment
+               JOIN tgf_programmes programme ON programme.id = enrollment.programme_id
+               WHERE enrollment.user_id = $1 AND enrollment.programme_id = $2
+                 AND enrollment.approval_status = 'approved'
+                 AND programme.is_active = TRUE AND programme.deleted_at IS NULL`,
+              [account.id, record.programme_id],
+            );
+            permitted = Boolean(enrollment.rowCount);
+          }
           if (!permitted) return jsonResponse(403, { error: "You do not have permission to access this document." });
-          file = record;
+          file = { ...record, display_title: record.title };
         }
       }
     }
 
-    const upstream = await fetchPrivateCloudinaryAsset(file.public_id, file.format);
-    const filename = file.original_filename.replace(/[^\x20-\x7e]|[\r\n"\\]/g, "_").slice(0, 120);
-    const encodedFilename = encodeURIComponent(file.original_filename).replace(/['()*]/g, (character) =>
+    const requestHeaders = request.headers.get("range")
+      ? { Range: request.headers.get("range") as string }
+      : undefined;
+    const upstream = await fetchPrivateCloudinaryAsset(file.public_id, file.format, 15000, requestHeaders);
+    const downloadFilename = file.display_title
+      ? courseUploadDisplayFilename(file.display_title, file.format)
+      : file.original_filename;
+    const filename = downloadFilename.replace(/[^\x20-\x7e]|[\r\n"\\]/g, "_").slice(0, 180);
+    const encodedFilename = encodeURIComponent(downloadFilename).replace(/['()*]/g, (character) =>
       `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
     );
     const disposition = file.content_type.startsWith("image/") ||
@@ -4762,14 +4808,20 @@ async function servePrivateFile(request: Request, fileId: string): Promise<Respo
       file.content_type === "application/pdf"
       ? "inline"
       : "attachment";
-    return new Response(await upstream.arrayBuffer(), {
-      headers: {
-        "Content-Type": file.content_type,
-        "Content-Disposition": `${disposition}; filename="${filename}"; filename*=UTF-8''${encodedFilename}`,
-        "Cache-Control": "private, no-store, max-age=0",
-        "X-Content-Type-Options": "nosniff",
-        "Referrer-Policy": "no-referrer",
-      },
+    const headers = new Headers({
+      "Content-Type": file.content_type,
+      "Content-Disposition": `${disposition}; filename="${filename}"; filename*=UTF-8''${encodedFilename}`,
+      "Cache-Control": "private, no-store, max-age=0",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+    });
+    for (const headerName of ["Accept-Ranges", "Content-Length", "Content-Range"]) {
+      const value = upstream.headers.get(headerName);
+      if (value) headers.set(headerName, value);
+    }
+    return new Response(upstream.body, {
+      status: upstream.status,
+      headers,
     });
   } catch (error) {
     safeLogFailure("Private document access", error);
@@ -5312,6 +5364,7 @@ type CourseSubmissionRow = {
   teacher_name: string;
   title: string;
   original_filename: string;
+  cloudinary_format: string;
   content_type: string;
   duration_seconds: number | null;
   review_status: string;
@@ -5330,7 +5383,7 @@ function serializeCourseSubmission(row: CourseSubmissionRow) {
     teacherId: row.teacher_id,
     teacherName: row.teacher_name,
     title: row.title,
-    originalFilename: row.original_filename,
+    originalFilename: courseUploadDisplayFilename(row.title, row.cloudinary_format),
     contentType: row.content_type,
     durationSeconds: row.duration_seconds,
     recommendedModuleCount: row.content_type.startsWith("video/")
@@ -5349,10 +5402,12 @@ function serializeCourseSubmission(row: CourseSubmissionRow) {
 async function listTeacherCourseSubmissions(teacher: UserSessionRow): Promise<Response> {
   try {
     await ensureSchema();
+    await expireCourseSubmissionUploads();
     const result = await pool.query<CourseSubmissionRow>(
       `SELECT submission.id, submission.programme_id, programme.title AS programme_title,
               submission.teacher_id, teacher.full_name AS teacher_name, submission.title,
-      submission.original_filename, submission.review_status, submission.module_count,
+              submission.original_filename, submission.cloudinary_format,
+              submission.review_status, submission.module_count,
               submission.content_type, submission.duration_seconds,
               submission.curriculum_draft, submission.generation_error, submission.admin_feedback,
               submission.submitted_at
@@ -5391,77 +5446,554 @@ async function listTeacherProgrammes(teacherId: string): Promise<Response> {
   }
 }
 
-async function submitTeacherCourseContent(
+type CourseUploadSessionRow = {
+  id: string;
+  teacher_id: string;
+  programme_id: string;
+  title: string;
+  original_filename: string;
+  content_type: string;
+  file_size: string;
+  file_format: string;
+  duration_seconds: number | null;
+  cloudinary_public_id: string | null;
+  provider_upload_id: string;
+  next_offset: string;
+  storage_offset: string;
+  pending_chunk: Buffer;
+  status: "uploading" | "completed";
+  submission_id: string | null;
+};
+
+async function expireCourseSubmissionUploads(): Promise<void> {
+  const client = await pool.connect();
+  const expiredAssets: string[] = [];
+  try {
+    await client.query("BEGIN");
+    const expired = await client.query<{
+      id: string;
+      cloudinary_public_id: string | null;
+    }>(
+      `SELECT id, cloudinary_public_id
+       FROM tgf_course_submission_upload_sessions
+       WHERE status = 'uploading' AND expires_at <= NOW()
+       ORDER BY expires_at LIMIT 20
+       FOR UPDATE SKIP LOCKED`,
+    );
+    for (const session of expired.rows) {
+      if (session.cloudinary_public_id) {
+        const removed = await destroyPrivateCloudinaryAsset(session.cloudinary_public_id);
+        if (!removed) {
+          await client.query(
+            `UPDATE tgf_course_submission_upload_sessions
+             SET expires_at = NOW() + INTERVAL '1 hour', updated_at = NOW()
+             WHERE id = $1`,
+            [session.id],
+          );
+          continue;
+        }
+      }
+      expiredAssets.push(session.id);
+    }
+    if (expiredAssets.length) {
+      await client.query(
+        "DELETE FROM tgf_course_submission_upload_sessions WHERE id = ANY($1::uuid[])",
+        [expiredAssets],
+      );
+    }
+    await client.query(
+      `DELETE FROM tgf_course_submission_upload_sessions
+       WHERE status = 'completed' AND expires_at <= NOW()`,
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function getTeacherCourseUploadConfig(): Promise<Response> {
+  try {
+    await ensureSchema();
+    return jsonResponse(200, getCourseUploadConfiguration());
+  } catch (error) {
+    safeLogFailure("Teacher course upload configuration", error);
+    return jsonResponse(503, { error: "Course upload details are temporarily unavailable." });
+  }
+}
+
+async function createTeacherCourseUpload(
   request: Request,
   teacher: UserSessionRow,
 ): Promise<Response> {
-  let uploaded: { publicId: string; format: string } | null = null;
   try {
-    const contentLength = Number(request.headers.get("content-length") || 0);
-    if (contentLength > MAX_COURSE_VIDEO_UPLOAD_BYTES + 128 * 1024) {
-      return jsonResponse(413, { error: "Course videos must be 100 MB or smaller." });
+    if (Number(request.headers.get("content-length") || 0) > 16 * 1024) {
+      return jsonResponse(413, { error: "The upload details are too large. Please try again." });
     }
-    const form = await request.formData();
-    const title = typeof form.get("title") === "string" ? String(form.get("title")).trim() : "";
-    const file = form.get("file");
+    const body = await readJson(request);
+    const title = typeof body.title === "string"
+      ? body.title.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim()
+      : "";
     if (title.length < 2 || title.length > 120) {
       return jsonResponse(400, { error: "Enter a course content title between 2 and 120 characters." });
     }
-    if (!(file instanceof File)) return jsonResponse(400, { error: "Choose a course document or video." });
-    const durationValue = form.get("durationSeconds");
+    const metadata = validateCourseUploadMetadata({
+      filename: body.filename,
+      contentType: body.contentType,
+      fileSize: body.fileSize,
+    });
+    if (metadata.error || !metadata.upload) {
+      return jsonResponse(400, { error: metadata.error || "Choose a supported course file." });
+    }
+    let durationSeconds: number | null = null;
+    if (metadata.upload.kind === "video") {
+      durationSeconds = Number(body.durationSeconds);
+      if (!Number.isInteger(durationSeconds) || durationSeconds < 1 || durationSeconds > 86400) {
+        return jsonResponse(400, { error: "Choose a video between 1 second and 24 hours long." });
+      }
+    }
     await ensureSchema();
+    await expireCourseSubmissionUploads();
     const assignment = await pool.query<{ programme_id: string }>(
       `SELECT assigned.programme_id
        FROM tgf_programme_teachers assigned
        JOIN tgf_programmes programme ON programme.id = assigned.programme_id
        WHERE assigned.teacher_id = $1 AND programme.is_active = TRUE
+         AND programme.deleted_at IS NULL
        ORDER BY programme.sort_order, lower(programme.title)
        LIMIT 1`,
       [teacher.id],
     );
     if (!assignment.rowCount) {
-      return jsonResponse(403, { error: "An active course must be assigned to your teaching account before submitting course content." });
-    }
-    const videoExtension = [".mp4", ".mov", ".webm"].includes(path.extname(file.name).toLowerCase());
-    const validFile = await validatePrivateUpload(
-      file,
-      true,
-      videoExtension ? MAX_COURSE_VIDEO_UPLOAD_BYTES : MAX_PRIVATE_UPLOAD_BYTES,
-    );
-    if (!["pdf", "doc", "docx", "mp4", "mov", "webm"].includes(validFile.format)) {
-      return jsonResponse(400, { error: "Upload a PDF, DOC, DOCX, MP4, MOV or WebM course file." });
-    }
-    let durationSeconds: number | null = null;
-    if (["mp4", "mov", "webm"].includes(validFile.format)) {
-      if (typeof durationValue !== "string" || !/^\d{1,5}$/.test(durationValue)) {
-        return jsonResponse(400, { error: "Select a video with a readable duration before submitting." });
-      }
-      durationSeconds = Number(durationValue);
-      if (!Number.isInteger(durationSeconds) || durationSeconds < 1 || durationSeconds > 86400) {
-        return jsonResponse(400, { error: "Course videos must be between 1 second and 24 hours long." });
-      }
-    }
-    uploaded = await uploadPrivateCloudinaryFile(file, teacher.id, "course-submissions", validFile);
-    const result = await pool.query<{ id: string }>(
-      `INSERT INTO tgf_course_submissions
-         (programme_id, teacher_id, title, original_filename, content_type, file_size,
-          cloudinary_public_id, cloudinary_format, duration_seconds)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-      [assignment.rows[0].programme_id, teacher.id, title, validFile.filename, validFile.contentType,
-        file.size, uploaded.publicId, uploaded.format, durationSeconds],
-    );
-    uploaded = null;
-    return jsonResponse(201, { submitted: true, id: result.rows[0].id, reviewStatus: "pending" });
-  } catch (error) {
-    if (uploaded) await destroyPrivateCloudinaryAsset(uploaded.publicId);
-    if (error && typeof error === "object" && "status" in error) {
-      const status = Number((error as { status: unknown }).status);
-      if (status) return jsonResponse(status, {
-        error: error instanceof Error ? error.message : "The course content is invalid.",
+      return jsonResponse(403, {
+        error: "An active course must be assigned to your teaching account before submitting course content.",
       });
     }
-    safeLogFailure("Course content submission", error);
-    return jsonResponse(503, { error: "The course content could not be submitted." });
+    const result = await pool.query<{ id: string }>(
+      `INSERT INTO tgf_course_submission_upload_sessions
+         (teacher_id, programme_id, title, original_filename, content_type,
+          file_size, file_format, duration_seconds, provider_upload_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       RETURNING id`,
+      [
+        teacher.id,
+        assignment.rows[0].programme_id,
+        title,
+        metadata.upload.filename,
+        metadata.upload.contentType,
+        metadata.upload.fileSize,
+        metadata.upload.format,
+        durationSeconds,
+        randomUUID(),
+      ],
+    );
+    return jsonResponse(201, {
+      uploadId: result.rows[0].id,
+      chunkBytes: COURSE_UPLOAD_LIMITS.browserChunkBytes,
+      nextOffset: 0,
+    });
+  } catch (error) {
+    safeLogFailure("Course upload initialization", error);
+    return jsonResponse(503, { error: "The upload could not be started. Please try again." });
+  }
+}
+
+async function getTeacherCourseUploadStatus(
+  teacher: UserSessionRow,
+  uploadId: string,
+): Promise<Response> {
+  try {
+    await ensureSchema();
+    const result = await pool.query<{
+      next_offset: string;
+      file_size: string;
+      status: "uploading" | "completed";
+      submission_id: string | null;
+    }>(
+      `SELECT next_offset, file_size, status, submission_id
+       FROM tgf_course_submission_upload_sessions
+       WHERE id = $1 AND teacher_id = $2 AND expires_at > NOW()`,
+      [uploadId, teacher.id],
+    );
+    const session = result.rows[0];
+    if (!session) return jsonResponse(404, { error: "This upload is no longer available. Start it again." });
+    return jsonResponse(200, {
+      complete: session.status === "completed",
+      submissionId: session.submission_id,
+      nextOffset: Number(session.next_offset),
+      fileSize: Number(session.file_size),
+    });
+  } catch (error) {
+    safeLogFailure("Course upload status lookup", error);
+    return jsonResponse(503, { error: "The upload status is temporarily unavailable." });
+  }
+}
+
+async function cancelTeacherCourseUpload(
+  teacher: UserSessionRow,
+  uploadId: string,
+): Promise<Response> {
+  const client = await pool.connect();
+  try {
+    await ensureSchema();
+    await client.query("BEGIN");
+    const result = await client.query<{
+      status: "uploading" | "completed";
+      cloudinary_public_id: string | null;
+    }>(
+      `SELECT status, cloudinary_public_id
+       FROM tgf_course_submission_upload_sessions
+       WHERE id = $1 AND teacher_id = $2
+       FOR UPDATE`,
+      [uploadId, teacher.id],
+    );
+    const session = result.rows[0];
+    if (!session) {
+      await client.query("ROLLBACK");
+      return jsonResponse(200, { cancelled: true });
+    }
+    if (session.status === "completed") {
+      await client.query("ROLLBACK");
+      return jsonResponse(409, { error: "This upload is already complete." });
+    }
+    if (session.cloudinary_public_id &&
+        !(await destroyPrivateCloudinaryAsset(session.cloudinary_public_id))) {
+      await client.query("ROLLBACK");
+      return jsonResponse(503, { error: "The upload could not be cancelled. Please try again." });
+    }
+    await client.query(
+      "DELETE FROM tgf_course_submission_upload_sessions WHERE id = $1 AND teacher_id = $2",
+      [uploadId, teacher.id],
+    );
+    await client.query("COMMIT");
+    return jsonResponse(200, { cancelled: true });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    safeLogFailure("Course upload cancellation", error);
+    return jsonResponse(503, { error: "The upload could not be cancelled. Please try again." });
+  } finally {
+    client.release();
+  }
+}
+
+async function uploadPrivateCourseRange(
+  publicId: string,
+  uploadId: string,
+  start: number,
+  total: number,
+  bytes: Buffer,
+  filename: string,
+  contentType: string,
+  isFinal: boolean,
+): Promise<void> {
+  const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
+  const apiKey = process.env.CLOUDINARY_API_KEY;
+  if (!cloudName || !apiKey || !process.env.CLOUDINARY_API_SECRET) {
+    throw Object.assign(new Error("Secure file storage is not configured."), { status: 503 });
+  }
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const parameters = { public_id: publicId, timestamp, type: "authenticated" };
+  const form = new FormData();
+  form.append("file", new Blob([Uint8Array.from(bytes)], { type: contentType }), filename);
+  form.append("api_key", apiKey);
+  for (const [key, value] of Object.entries(parameters)) form.append(key, value);
+  form.append("signature", cloudinaryParameterSignature(parameters));
+  let response: Response;
+  try {
+    response = await fetch(
+      `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/raw/upload`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Range": `bytes ${start}-${start + bytes.length - 1}/${total}`,
+          "X-Unique-Upload-Id": uploadId,
+        },
+        body: form,
+        signal: AbortSignal.timeout(120000),
+      },
+    );
+  } catch (error) {
+    safeLogFailure("Course content storage upload", error);
+    throw Object.assign(new Error("The course file could not be uploaded."), { status: 503 });
+  }
+  if (response.status === 409) return;
+  let result: Record<string, unknown>;
+  try {
+    result = await response.json() as Record<string, unknown>;
+  } catch {
+    throw Object.assign(new Error("The course file could not be verified."), { status: 503 });
+  }
+  if (!response.ok) {
+    safeLogFailure("Course content storage upload", new Error(`Storage returned ${response.status}`));
+    throw Object.assign(new Error("The course file could not be uploaded."), { status: 503 });
+  }
+  if (isFinal) {
+    const mismatches = getPrivateCloudinaryUploadMismatches(result, publicId, total);
+    if (result.done !== true || mismatches.length) {
+      safeLogFailure("Course content storage verification", new Error("The completed upload could not be verified."));
+      throw Object.assign(new Error("The course file could not be verified."), { status: 503 });
+    }
+  }
+}
+
+async function readBoundedRequestBody(
+  request: Request,
+  maximumBytes: number,
+): Promise<Buffer | null> {
+  const reader = request.body?.getReader();
+  if (!reader) return Buffer.alloc(0);
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) return Buffer.concat(chunks, totalBytes);
+    totalBytes += value.byteLength;
+    if (totalBytes > maximumBytes) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(Buffer.from(value));
+  }
+}
+
+async function uploadTeacherCourseChunk(
+  request: Request,
+  teacher: UserSessionRow,
+  uploadId: string,
+): Promise<Response> {
+  const contentLength = Number(request.headers.get("content-length") || 0);
+  if (contentLength > COURSE_UPLOAD_LIMITS.browserChunkBytes) {
+    return jsonResponse(413, { error: "This upload chunk is too large. Please retry the upload." });
+  }
+  const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(request.headers.get("content-range") || "");
+  if (!range) return jsonResponse(400, { error: "The upload range is invalid. Please retry the upload." });
+  const start = Number(range[1]);
+  const end = Number(range[2]);
+  const total = Number(range[3]);
+  let chunk: Buffer;
+  try {
+    const body = await readBoundedRequestBody(request, COURSE_UPLOAD_LIMITS.browserChunkBytes);
+    if (!body) {
+      return jsonResponse(413, { error: "This upload chunk is too large. Please retry the upload." });
+    }
+    chunk = body;
+  } catch {
+    return jsonResponse(400, { error: "The upload data could not be read. Please retry the upload." });
+  }
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+      !Number.isSafeInteger(total) || chunk.length < 1 ||
+      chunk.length > COURSE_UPLOAD_LIMITS.browserChunkBytes ||
+      chunk.length !== end - start + 1) {
+    return jsonResponse(400, { error: "The upload range is invalid. Please retry the upload." });
+  }
+
+  const client = await pool.connect();
+  let transactionOpen = false;
+  let standaloneUploadedPublicId: string | null = null;
+  try {
+    await ensureSchema();
+    await client.query("BEGIN");
+    transactionOpen = true;
+    const result = await client.query<CourseUploadSessionRow>(
+      `SELECT id, teacher_id, programme_id, title, original_filename,
+              content_type, file_size::text, file_format, duration_seconds,
+              cloudinary_public_id, provider_upload_id, next_offset::text,
+              storage_offset::text, pending_chunk, status, submission_id
+       FROM tgf_course_submission_upload_sessions
+       WHERE id = $1 AND teacher_id = $2 AND expires_at > NOW()
+       FOR UPDATE`,
+      [uploadId, teacher.id],
+    );
+    const session = result.rows[0];
+    if (!session) {
+      await client.query("ROLLBACK");
+      transactionOpen = false;
+      return jsonResponse(404, { error: "This upload is no longer available. Start it again." });
+    }
+    if (session.status === "completed") {
+      await client.query("COMMIT");
+      transactionOpen = false;
+      return jsonResponse(200, {
+        complete: true,
+        submissionId: session.submission_id,
+        nextOffset: Number(session.next_offset),
+      });
+    }
+    const fileSize = Number(session.file_size);
+    const nextOffset = Number(session.next_offset);
+    const storageOffset = Number(session.storage_offset);
+    if (total !== fileSize || start !== nextOffset || end >= fileSize) {
+      await client.query("ROLLBACK");
+      transactionOpen = false;
+      return jsonResponse(409, {
+        error: "The upload needs to resume from its last saved position.",
+        nextOffset,
+      });
+    }
+    const chunkPlan = planCourseUploadChunk({
+      pendingChunk: session.pending_chunk,
+      incomingChunk: chunk,
+      nextOffset,
+      storageOffset,
+      fileSize,
+    });
+    const {
+      combined,
+      receivedOffset,
+      isFinal,
+      oneShot,
+      rangeBytes,
+      rangeStart,
+      nextStorageOffset,
+      pendingChunk: pending,
+    } = chunkPlan;
+    if (nextOffset === 0 && !validateCourseUploadHeader(
+      {
+        extension: path.extname(session.original_filename).toLowerCase(),
+        contentType: session.content_type,
+        format: session.file_format,
+      },
+      combined.subarray(0, 12),
+    )) {
+      await client.query(
+        "DELETE FROM tgf_course_submission_upload_sessions WHERE id = $1",
+        [uploadId],
+      );
+      await client.query("COMMIT");
+      transactionOpen = false;
+      return jsonResponse(400, {
+        error: "The file contents do not match the selected file type. Choose a valid course file.",
+      });
+    }
+
+    if (isFinal) {
+      const currentAssignment = await client.query(
+        `SELECT 1
+         FROM tgf_programme_teachers assigned
+         JOIN tgf_programmes programme ON programme.id = assigned.programme_id
+         WHERE assigned.teacher_id = $1 AND assigned.programme_id = $2
+           AND programme.is_active = TRUE AND programme.deleted_at IS NULL`,
+        [teacher.id, session.programme_id],
+      );
+      if (!currentAssignment.rowCount) {
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        return jsonResponse(403, { error: "Your active course assignment changed. Start the upload again." });
+      }
+    }
+
+    let publicId = session.cloudinary_public_id;
+    if (rangeBytes.length && !publicId) {
+      publicId = `tgfvp/private/course-submissions/${teacher.id}/${randomUUID()}.${session.file_format}`;
+      await client.query(
+        `UPDATE tgf_course_submission_upload_sessions
+         SET cloudinary_public_id = $2, updated_at = NOW()
+         WHERE id = $1`,
+        [uploadId, publicId],
+      );
+    }
+    if (oneShot) {
+      const file = new File([combined], session.original_filename, { type: session.content_type });
+      const uploaded = await uploadPrivateCloudinaryFile(
+        file,
+        teacher.id,
+        "course-submissions",
+        {
+          contentType: session.content_type,
+          format: session.file_format,
+          filename: session.original_filename,
+        },
+      );
+      standaloneUploadedPublicId = uploaded.publicId;
+      publicId = uploaded.publicId;
+    } else if (rangeBytes.length) {
+      if (!publicId) throw new Error("The upload could not be resumed.");
+      try {
+        await uploadPrivateCourseRange(
+          publicId,
+          session.provider_upload_id,
+          rangeStart,
+          fileSize,
+          rangeBytes,
+          session.original_filename,
+          session.content_type,
+          isFinal,
+        );
+      } catch {
+        await client.query("COMMIT");
+        transactionOpen = false;
+        return jsonResponse(503, { error: "The upload could not be completed. Please retry." });
+      }
+    }
+
+    if (isFinal) {
+      const submission = await client.query<{ id: string }>(
+        `INSERT INTO tgf_course_submissions
+           (programme_id, teacher_id, title, original_filename, content_type, file_size,
+            cloudinary_public_id, cloudinary_format, duration_seconds)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         RETURNING id`,
+        [
+          session.programme_id,
+          teacher.id,
+          session.title,
+          session.original_filename,
+          session.content_type,
+          fileSize,
+          publicId,
+          session.file_format,
+          session.duration_seconds,
+        ],
+      );
+      const submissionId = submission.rows[0].id;
+      await client.query(
+        `UPDATE tgf_course_submission_upload_sessions
+         SET cloudinary_public_id = $2, next_offset = $3, storage_offset = $3,
+             pending_chunk = ''::bytea, status = 'completed', submission_id = $4,
+             expires_at = NOW() + INTERVAL '24 hours', updated_at = NOW()
+         WHERE id = $1`,
+        [uploadId, publicId, fileSize, submissionId],
+      );
+      await client.query("COMMIT");
+      transactionOpen = false;
+      standaloneUploadedPublicId = null;
+      return jsonResponse(200, {
+        complete: true,
+        submissionId,
+        nextOffset: fileSize,
+      });
+    }
+
+    await client.query(
+      `UPDATE tgf_course_submission_upload_sessions
+       SET cloudinary_public_id = $2, next_offset = $3, storage_offset = $4,
+           pending_chunk = $5, expires_at = NOW() + INTERVAL '24 hours',
+           updated_at = NOW()
+       WHERE id = $1`,
+      [uploadId, publicId, receivedOffset, nextStorageOffset, pending],
+    );
+    await client.query("COMMIT");
+    transactionOpen = false;
+    return jsonResponse(200, { complete: false, nextOffset: receivedOffset });
+  } catch (error) {
+    if (transactionOpen) await client.query("ROLLBACK");
+    if (standaloneUploadedPublicId) {
+      await destroyPrivateCloudinaryAsset(standaloneUploadedPublicId);
+    }
+    if (error && typeof error === "object" && "status" in error) {
+      const status = Number((error as { status: unknown }).status);
+      if (status >= 400 && status < 500) {
+        return jsonResponse(status, {
+          error: error instanceof Error ? error.message : "The upload request is invalid.",
+        });
+      }
+    }
+    safeLogFailure("Course content upload", error);
+    return jsonResponse(503, { error: "The upload could not be completed. Please retry." });
+  } finally {
+    client.release();
   }
 }
 
@@ -5533,7 +6065,8 @@ async function listAdminCourseSubmissions(): Promise<Response> {
     const result = await pool.query<CourseSubmissionRow>(
       `SELECT submission.id, submission.programme_id, programme.title AS programme_title,
               submission.teacher_id, teacher.full_name AS teacher_name, submission.title,
-              submission.original_filename, submission.review_status, submission.module_count,
+              submission.original_filename, submission.cloudinary_format,
+              submission.review_status, submission.module_count,
               submission.content_type, submission.duration_seconds,
               submission.curriculum_draft, submission.generation_error, submission.admin_feedback,
               submission.submitted_at
@@ -5594,7 +6127,7 @@ async function generateCourseCurriculum(
   const geminiApiKey = process.env.GEMINI_API_KEY;
   if (!openAiApiKey && !geminiApiKey) {
     return jsonResponse(503, {
-      error: "AI curriculum drafting is not configured. Add OPENAI_API_KEY for document courses or GEMINI_API_KEY for video courses.",
+      error: "AI curriculum drafting is not configured. Ask an administrator to check the server setup.",
     });
   }
 
@@ -5652,11 +6185,15 @@ async function generateCourseCurriculum(
     );
     const sourceBytes = Buffer.from(await source.arrayBuffer());
     const isVideo = submission.content_type.startsWith("video/");
+    const isImage = submission.content_type.startsWith("image/");
+    const sourceFilename = courseUploadDisplayFilename(submission.title, submission.cloudinary_format);
     const prompt = [
       `Create a student-ready curriculum for the ${submission.programme_title} programme.`,
       isVideo
         ? "Review the entire course video, including spoken explanations, demonstrations, on-screen text, diagrams, and examples, before planning the curriculum."
-        : "Read the entire attached document, including all pages, headings, tables, examples, and procedures, before planning the curriculum.",
+        : isImage
+          ? "Carefully inspect the attached course image, including its text, diagrams, examples, and visible procedures, before planning the curriculum."
+          : "Read the entire attached document, including all pages, headings, tables, examples, and procedures, before planning the curriculum.",
       isVideo && submission.duration_seconds
         ? `The uploaded course video is ${submission.duration_seconds} seconds long.`
         : "",
@@ -5664,7 +6201,9 @@ async function generateCourseCurriculum(
       "Preserve the order and boundaries of any named units, weeks, blocks, or stages in the source. Otherwise group related consecutive topics into balanced weeks, keeping each topic together when practical and splitting only at a logical subtopic.",
       isVideo
         ? "Cover the video's substantive material across the modules. Base every lesson on what is actually presented; do not skip important topics or invent unsupported facts."
-        : "Cover the document's substantive material across the modules. Base every lesson on the source; do not skip important topics or invent unsupported facts.",
+        : isImage
+          ? "Cover the image's substantive material across the modules. Base every lesson on visible source content; do not invent unsupported facts."
+          : "Cover the document's substantive material across the modules. Base every lesson on the source; do not skip important topics or invent unsupported facts.",
       "Give every week a concise title, a description that names source page numbers or section headings when visible, and clear learner objectives.",
       "Write self-contained student-facing lesson content of about 220-280 words per week: teach the source material, explain relevant procedures, include a source-grounded example, and finish with a practical activity or review question. Do not return an outline or a short summary in place of a lesson.",
       "Each module must end with a practical capstone prompt that asks learners to demonstrate that module's skills.",
@@ -5678,14 +6217,14 @@ async function generateCourseCurriculum(
       }
       temporaryGeminiFile = await uploadGeminiVideo({
         apiKey: geminiApiKey,
-        filename: submission.original_filename,
+        filename: sourceFilename,
         mimeType: submission.content_type,
         sourceBytes,
       });
       generated = await generateGeminiCurriculum({
         apiKey: geminiApiKey,
         model: process.env.GEMINI_MODEL || "gemini-2.5-flash",
-        filename: submission.original_filename,
+        filename: sourceFilename,
         videoUri: temporaryGeminiFile.uri,
         videoMimeType: temporaryGeminiFile.mimeType,
         prompt,
@@ -5698,7 +6237,7 @@ async function generateCourseCurriculum(
       generated = await generateOpenAICurriculum({
         apiKey: openAiApiKey,
         model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-        filename: submission.original_filename,
+        filename: sourceFilename,
         sourceBytes,
         prompt,
         responseSchema: generatedCurriculumSchema,
@@ -8040,8 +8579,48 @@ async function handleRequest(request: Request): Promise<Response> {
     }
   }
 
+  if (pathname === "/api/teacher/course-submission-upload" &&
+      (request.method === "GET" || request.method === "POST")) {
+    if (request.method === "POST" && !hasSameOrigin(request)) {
+      return jsonResponse(403, { error: "This request must come from the TGFVP website." });
+    }
+    try {
+      const teacher = await requireTeacher(request);
+      if (!teacher || teacher.role !== "teacher") {
+        return jsonResponse(403, { error: "Teacher access is required." });
+      }
+      return request.method === "GET"
+        ? getTeacherCourseUploadConfig()
+        : createTeacherCourseUpload(request, teacher);
+    } catch (error) {
+      safeLogFailure("Teacher course upload access check", error);
+      return jsonResponse(503, { error: "Your teaching access could not be verified." });
+    }
+  }
+
+  if (segments.length === 4 &&
+      segments.slice(0, 3).join("/") === "api/teacher/course-submission-upload" &&
+      ["GET", "PATCH", "DELETE"].includes(request.method)) {
+    if (request.method !== "GET" && !hasSameOrigin(request)) {
+      return jsonResponse(403, { error: "This request must come from the TGFVP website." });
+    }
+    if (!isUuid(segments[3])) return jsonResponse(404, { error: "This upload is no longer available." });
+    try {
+      const teacher = await requireTeacher(request);
+      if (!teacher || teacher.role !== "teacher") {
+        return jsonResponse(403, { error: "Teacher access is required." });
+      }
+      if (request.method === "GET") return getTeacherCourseUploadStatus(teacher, segments[3]);
+      if (request.method === "DELETE") return cancelTeacherCourseUpload(teacher, segments[3]);
+      return uploadTeacherCourseChunk(request, teacher, segments[3]);
+    } catch (error) {
+      safeLogFailure("Teacher course upload access check", error);
+      return jsonResponse(503, { error: "Your teaching access could not be verified." });
+    }
+  }
+
   if (pathname === "/api/teacher/course-submissions" &&
-      (request.method === "GET" || request.method === "POST" || request.method === "DELETE")) {
+      (request.method === "GET" || request.method === "DELETE")) {
     if (request.method !== "GET" && !hasSameOrigin(request)) {
       return jsonResponse(403, { error: "This request must come from the TGFVP website." });
     }
@@ -8051,12 +8630,17 @@ async function handleRequest(request: Request): Promise<Response> {
         return jsonResponse(403, { error: "Teacher access is required." });
       }
       if (request.method === "GET") return listTeacherCourseSubmissions(teacher);
-      if (request.method === "DELETE") return deleteTeacherCourseSubmission(request, teacher);
-      return submitTeacherCourseContent(request, teacher);
+      return deleteTeacherCourseSubmission(request, teacher);
     } catch (error) {
       safeLogFailure("Teacher course submission access check", error);
       return jsonResponse(503, { error: "Your teaching access could not be verified." });
     }
+  }
+
+  if (pathname === "/api/teacher/course-submissions" && request.method === "POST") {
+    return jsonResponse(410, {
+      error: "Please submit course content using the secure upload form.",
+    });
   }
 
   if (pathname === "/api/teacher/programmes" && request.method === "GET") {
