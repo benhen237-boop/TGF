@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildWeekLessonContent,
   recommendVideoModuleCount,
   validateGeneratedCurriculum,
 } from "./course-curriculum.js";
@@ -98,6 +99,31 @@ test("preserves five ordered study days and the source extraction warning", () =
   assert.match(
     validateGeneratedCurriculum({ modules: [module] }, 1).error,
     /must contain five study days/,
+  );
+});
+
+test("requires complete daily lesson details when generating a course submission", () => {
+  const module = validModule();
+  for (const [weekIndex, week] of module.weeks.entries()) {
+    week.days = Array.from({ length: 5 }, (_, index) => ({
+      dayNumber: index + 1,
+      title: `Day ${index + 1}`,
+      learningObjectives: "Explain and apply the source concepts.",
+      contentOutline: `Week ${weekIndex + 1}, day ${index + 1}: review a concept, practise its application, and complete a source-based activity.`,
+    }));
+  }
+  const result = validateGeneratedCurriculum({ modules: [module] }, 1, true);
+
+  assert.equal(result.error, undefined);
+  const lessonContent = buildWeekLessonContent(result.curriculum.modules[0].weeks[0]);
+  assert.match(lessonContent, /^Day 1 \| Day 1/);
+  assert.match(lessonContent, /Learning objectives:/);
+  assert.equal((lessonContent.match(/^Day [1-5] \|/gm) || []).length, 5);
+
+  delete module.weeks[0].days[2].contentOutline;
+  assert.match(
+    validateGeneratedCurriculum({ modules: [module] }, 1, true).error,
+    /day 3 has invalid lesson details/,
   );
 });
 

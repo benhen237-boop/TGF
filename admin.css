@@ -5742,6 +5742,29 @@ article {
   margin-top: 8px;
 }
 
+.course-draft-editor-field {
+  display: grid;
+  gap: 6px;
+  margin: 10px 0;
+  font-size: 0.88rem;
+  font-weight: 700;
+}
+
+.course-draft-editor-field textarea {
+  width: 100%;
+  min-width: 0;
+  min-height: 48px;
+  border: 1px solid var(--admin-border);
+  border-radius: 8px;
+  padding: 9px;
+  background: var(--admin-surface);
+  color: var(--admin-ink);
+  font: inherit;
+  font-weight: 400;
+  line-height: 1.5;
+  resize: vertical;
+}
+
 .module-week-lesson {
   border-left: 3px solid var(--admin-accent);
   margin-top: 10px;

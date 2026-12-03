@@ -7,8 +7,14 @@ const GEMINI_API_REVISION = "2026-05-20";
 const MAX_DOCX_TEXT_CHARACTERS = 1000000;
 const GEMINI_VIDEO_PROCESSING_TIMEOUT_MS = 10 * 60 * 1000;
 
-function errorWithStatus(message, status) {
-  return Object.assign(new Error(message), { status });
+function errorWithStatus(message, status, details = {}) {
+  return Object.assign(new Error(message), { status, ...details });
+}
+
+function providerErrorCode(value) {
+  return typeof value === "string" && /^[a-z0-9_.-]{1,80}$/i.test(value)
+    ? value
+    : "unclassified";
 }
 
 export function extractGeminiOutputText(value) {
@@ -50,21 +56,33 @@ async function createGeminiInput(filename, sourceBytes, prompt) {
   }
 
   if (extension !== ".docx") {
-    throw errorWithStatus("Gemini curriculum drafting supports PDF and DOCX files only.", 400);
+    throw errorWithStatus("Gemini curriculum drafting supports PDF and DOCX files only.", 400, {
+      failureKind: "unreadable",
+      providerCode: "unsupported_file_type",
+    });
   }
 
   let extracted;
   try {
     extracted = await mammoth.extractRawText({ buffer: sourceBytes });
   } catch {
-    throw errorWithStatus("The DOCX file could not be read. Resave it as a valid DOCX and try again.", 422);
+    throw errorWithStatus("The DOCX file could not be read.", 422, {
+      failureKind: "unreadable",
+      providerCode: "invalid_docx",
+    });
   }
   const documentText = extracted.value.trim();
   if (!documentText) {
-    throw errorWithStatus("No readable text was found in the DOCX file.", 422);
+    throw errorWithStatus("No readable text was found in the DOCX file.", 422, {
+      failureKind: "unreadable",
+      providerCode: "empty_docx",
+    });
   }
   if (documentText.length > MAX_DOCX_TEXT_CHARACTERS) {
-    throw errorWithStatus("This DOCX is too large to draft in one request. Reduce its size and try again.", 413);
+    throw errorWithStatus("This DOCX is too large to draft in one request.", 413, {
+      failureKind: "unreadable",
+      providerCode: "docx_too_large",
+    });
   }
   return [{
     type: "text",
@@ -87,10 +105,16 @@ function readGeminiFileResponse(response, errorMessage) {
 export async function uploadGeminiVideo({ apiKey, filename, mimeType, sourceBytes }) {
   if (!apiKey) throw errorWithStatus("Video curriculum drafting requires GEMINI_API_KEY.", 503);
   if (!Buffer.isBuffer(sourceBytes) || sourceBytes.length < 1) {
-    throw errorWithStatus("The uploaded course video is empty.", 400);
+    throw errorWithStatus("The uploaded course video is empty.", 400, {
+      failureKind: "unreadable",
+      providerCode: "empty_video",
+    });
   }
   if (!["video/mp4", "video/quicktime", "video/webm"].includes(mimeType)) {
-    throw errorWithStatus("Upload an MP4, MOV or WebM course video.", 400);
+    throw errorWithStatus("Upload an MP4, MOV or WebM course video.", 400, {
+      failureKind: "unreadable",
+      providerCode: "unsupported_video_type",
+    });
   }
 
   let startResponse;
@@ -112,7 +136,11 @@ export async function uploadGeminiVideo({ apiKey, filename, mimeType, sourceByte
     throw errorWithStatus("Gemini could not start the course-video upload.", 503);
   }
   if (!startResponse.ok) {
-    throw errorWithStatus(`Gemini video upload could not start (HTTP ${startResponse.status}).`, 502);
+    throw errorWithStatus("Gemini video upload could not start.", 502, {
+      failureKind: [401, 403, 404].includes(startResponse.status) ? "configuration" : "temporary",
+      providerStatus: startResponse.status,
+      providerCode: "video_upload_start_failed",
+    });
   }
 
   const uploadUrl = startResponse.headers.get("x-goog-upload-url");
@@ -142,7 +170,11 @@ export async function uploadGeminiVideo({ apiKey, filename, mimeType, sourceByte
     throw errorWithStatus("Gemini could not upload the course video.", 503);
   }
   if (!uploadResponse.ok) {
-    throw errorWithStatus(`Gemini could not upload the course video (HTTP ${uploadResponse.status}).`, 502);
+    throw errorWithStatus("Gemini could not upload the course video.", 502, {
+      failureKind: [401, 403, 404].includes(uploadResponse.status) ? "configuration" : "temporary",
+      providerStatus: uploadResponse.status,
+      providerCode: "video_upload_failed",
+    });
   }
 
   const uploadResult = await readGeminiFileResponse(
@@ -158,7 +190,10 @@ export async function uploadGeminiVideo({ apiKey, filename, mimeType, sourceByte
   const deadline = Date.now() + GEMINI_VIDEO_PROCESSING_TIMEOUT_MS;
   while (file.state !== "ACTIVE") {
     if (file.state === "FAILED") {
-      throw errorWithStatus("Gemini could not process this video. Check its format and try again.", 422);
+      throw errorWithStatus("Gemini could not process this video.", 422, {
+        failureKind: "unreadable",
+        providerCode: "video_processing_failed",
+      });
     }
     if (Date.now() >= deadline) {
       throw errorWithStatus("Gemini video processing took too long. Try again later.", 504);
@@ -230,47 +265,68 @@ export async function generateGeminiCurriculum(options) {
       { type: "text", text: options.prompt },
     ]
     : await createGeminiInput(options.filename, options.sourceBytes, options.prompt);
-  const response = await fetch(GEMINI_INTERACTIONS_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": options.apiKey,
-      "Api-Revision": GEMINI_API_REVISION,
-    },
-    body: JSON.stringify({
-      model: options.model,
-      input,
-      response_format: {
-        type: "text",
-        mime_type: "application/json",
-        schema: options.responseSchema,
+  let response;
+  try {
+    response = await fetch(GEMINI_INTERACTIONS_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": options.apiKey,
+        "Api-Revision": GEMINI_API_REVISION,
       },
-    }),
-    signal: AbortSignal.timeout(options.videoUri ? 600000 : 120000),
-  });
+      body: JSON.stringify({
+        model: options.model,
+        input,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: options.responseSchema,
+        },
+      }),
+      signal: AbortSignal.timeout(55000),
+    });
+  } catch {
+    throw errorWithStatus("Gemini could not be reached.", 502, {
+      failureKind: "temporary",
+      providerCode: "network_or_timeout",
+    });
+  }
 
   let responseData;
   try {
     responseData = await response.json();
   } catch {
-    throw errorWithStatus("Gemini returned an unreadable response.", 502);
+    throw errorWithStatus("Gemini returned an unreadable response.", 502, {
+      failureKind: "temporary",
+      providerCode: "invalid_response",
+    });
   }
   if (!response.ok) {
-    const message = response.status === 401 || response.status === 403
-      ? "Gemini rejected the API key or project access. Check GEMINI_API_KEY and Gemini API access for the project."
-      : response.status === 429
-        ? "Gemini quota or rate limit reached. Check the project's quota and billing."
-        : `Gemini curriculum generation failed (HTTP ${response.status}). Check GEMINI_MODEL and project access.`;
-    throw errorWithStatus(message, 502);
+    const providerCode = providerErrorCode(responseData?.error?.status || responseData?.error?.code);
+    throw errorWithStatus("Gemini curriculum generation failed.", 502, {
+      failureKind: [401, 403, 404].includes(response.status)
+        ? "configuration"
+        : response.status === 400 && /file|pdf|document|video|media/i.test(providerCode)
+          ? "unreadable"
+          : "temporary",
+      providerStatus: response.status,
+      providerCode,
+    });
   }
 
   const outputText = extractGeminiOutputText(responseData);
   if (!outputText) {
-    throw errorWithStatus("Gemini did not return a curriculum. Check the selected model and try again.", 502);
+    throw errorWithStatus("Gemini did not return a curriculum.", 502, {
+      failureKind: "temporary",
+      providerCode: "missing_output",
+    });
   }
   try {
     return JSON.parse(outputText);
   } catch {
-    throw errorWithStatus("Gemini returned invalid curriculum JSON. Try generating the draft again.", 502);
+    throw errorWithStatus("Gemini returned invalid curriculum JSON.", 502, {
+      failureKind: "temporary",
+      providerCode: "invalid_json",
+    });
   }
 }

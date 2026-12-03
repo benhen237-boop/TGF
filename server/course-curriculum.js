@@ -1,11 +1,21 @@
 export const MAX_WEEK_CONTENT_CHARACTERS = 30000;
+export const MAX_PUBLISHED_WEEK_CONTENT_CHARACTERS = 12000;
+
+export function buildWeekLessonContent(week) {
+  if (!Array.isArray(week?.days) || week.days.length !== 5) return week?.lessonContent || "";
+  return week.days.map((day) => [
+    `Day ${day.dayNumber} | ${day.title}`,
+    `Learning objectives: ${day.learningObjectives}`,
+    day.contentOutline,
+  ].join("\n")).join("\n\n");
+}
 
 export function recommendVideoModuleCount(durationSeconds) {
   if (!Number.isInteger(durationSeconds) || durationSeconds < 1) return null;
   return Math.min(8, Math.max(1, Math.ceil(durationSeconds / 3600)));
 }
 
-export function validateGeneratedCurriculum(value, expectedModuleCount) {
+export function validateGeneratedCurriculum(value, expectedModuleCount, requireDailyLessons = false) {
   if (!Number.isInteger(expectedModuleCount) || expectedModuleCount < 1 || expectedModuleCount > 8) {
     return { error: "Choose a course duration between 1 and 8 modules." };
   }
@@ -42,6 +52,7 @@ export function validateGeneratedCurriculum(value, expectedModuleCount) {
           typeof week.learningObjectives !== "string" || week.learningObjectives.length > 2000 ||
           typeof week.lessonContent !== "string" || week.lessonContent.trim().length < 20 ||
           week.lessonContent.length > MAX_WEEK_CONTENT_CHARACTERS ||
+          (requireDailyLessons && week.days === undefined) ||
           !(
             sourcePageStart === null && sourcePageEnd === null ||
             Number.isInteger(sourcePageStart) && sourcePageStart > 0 &&
@@ -69,8 +80,19 @@ export function validateGeneratedCurriculum(value, expectedModuleCount) {
               day.dayNumber !== dayIndex + 1 ||
               typeof day.title !== "string" || day.title.trim().length < 2 ||
               day.title.trim().length > 120 ||
-              typeof day.lessonContent !== "string" || day.lessonContent.trim().length < 20 ||
-              day.lessonContent.length > MAX_WEEK_CONTENT_CHARACTERS ||
+              (typeof day.lessonContent !== "string" &&
+                typeof day.contentOutline !== "string") ||
+              (requireDailyLessons &&
+                (typeof day.learningObjectives !== "string" ||
+                 day.learningObjectives.trim().length < 5 ||
+                 typeof day.contentOutline !== "string" ||
+                 day.contentOutline.trim().length < 20)) ||
+              (typeof day.lessonContent === "string" &&
+                (day.lessonContent.trim().length < 20 ||
+                 day.lessonContent.length > MAX_WEEK_CONTENT_CHARACTERS)) ||
+              (typeof day.contentOutline === "string" &&
+                (day.contentOutline.trim().length < 20 ||
+                 day.contentOutline.length > MAX_WEEK_CONTENT_CHARACTERS)) ||
               !(
                 dayPageStart === null && dayPageEnd === null ||
                 Number.isInteger(dayPageStart) && dayPageStart > 0 &&
@@ -81,12 +103,24 @@ export function validateGeneratedCurriculum(value, expectedModuleCount) {
           days.push({
             dayNumber: day.dayNumber,
             title: day.title.trim(),
-            lessonContent: day.lessonContent.trim(),
+            ...(typeof day.learningObjectives === "string"
+              ? { learningObjectives: day.learningObjectives.trim() }
+              : {}),
+            ...(typeof day.contentOutline === "string"
+              ? { contentOutline: day.contentOutline.trim() }
+              : {}),
+            lessonContent: typeof day.lessonContent === "string"
+              ? day.lessonContent.trim()
+              : `Objectives: ${day.learningObjectives.trim()}\n\n${day.contentOutline.trim()}`,
             sourcePageStart: dayPageStart,
             sourcePageEnd: dayPageEnd,
           });
         }
         normalizedWeek.days = days;
+        if (requireDailyLessons &&
+            buildWeekLessonContent(normalizedWeek).length > MAX_PUBLISHED_WEEK_CONTENT_CHARACTERS) {
+          return { error: `Module ${moduleIndex + 1}, week ${weekIndex + 1} has too much daily lesson content.` };
+        }
       }
       weeks.push(normalizedWeek);
     }

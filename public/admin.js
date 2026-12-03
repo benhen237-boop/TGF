@@ -158,6 +158,10 @@ let modulesByProgramme = new Map();
 let activeCourseTeachers = [];
 let programmeTeacherAssignments = [];
 let courseSubmissions = [];
+let courseSubmissionPollTimer = 0;
+let courseSubmissionLoadInFlight = false;
+let courseGenerationInProgress = false;
+const courseGenerationJobIds = new Set();
 let hierarchyGroups = [];
 let pendingAccounts = [];
 let learningMaterials = [];
@@ -1211,9 +1215,21 @@ async function saveProgrammeTeacher(programme, select, button) {
   }
 }
 
-function renderCurriculumDraft(curriculum) {
+function renderCurriculumDraft(curriculum, editable = false) {
   const preview = makeTag("details", "course-curriculum-preview");
-  preview.append(makeTag("summary", "", "Review generated modules and weekly lessons"));
+  preview.append(makeTag("summary", "", editable
+    ? "Review and edit generated modules and daily lessons"
+    : "Review generated modules and weekly lessons"));
+  const addDraftField = (parent, labelText, value, path) => {
+    const label = makeTag("label", "course-draft-editor-field", labelText);
+    const input = document.createElement("textarea");
+    input.value = value || "";
+    input.rows = Math.min(8, Math.max(2, Math.ceil(input.value.length / 90)));
+    input.dataset.draftPath = path.join(".");
+    input.setAttribute("aria-label", labelText);
+    label.append(input);
+    parent.append(label);
+  };
   if (curriculum?.sourceExtractionFallback) {
     preview.append(makeTag(
       "p",
@@ -1224,14 +1240,28 @@ function renderCurriculumDraft(curriculum) {
   for (const [moduleIndex, module] of (curriculum?.modules || []).entries()) {
     const moduleDetails = makeTag("details", "course-draft-module");
     moduleDetails.append(makeTag("summary", "", `Module ${moduleIndex + 1}: ${module.title}`));
-    moduleDetails.append(makeTag("p", "admin-location-subtitle", module.description));
+    if (editable) {
+      addDraftField(moduleDetails, "Module title", module.title, ["modules", moduleIndex, "title"]);
+      addDraftField(moduleDetails, "Module description", module.description, ["modules", moduleIndex, "description"]);
+    } else {
+      moduleDetails.append(makeTag("p", "admin-location-subtitle", module.description));
+    }
     for (const [weekIndex, week] of (module.weeks || []).entries()) {
       const weekDetails = makeTag("details", "course-draft-week");
       weekDetails.append(makeTag("summary", "", `Week ${weekIndex + 1}: ${week.title}`));
-      weekDetails.append(
-        makeTag("p", "", week.description),
-        makeTag("p", "admin-location-subtitle", `Objectives: ${week.learningObjectives}`),
-      );
+      if (editable) {
+        addDraftField(weekDetails, "Week title", week.title,
+          ["modules", moduleIndex, "weeks", weekIndex, "title"]);
+        addDraftField(weekDetails, "Week description", week.description,
+          ["modules", moduleIndex, "weeks", weekIndex, "description"]);
+        addDraftField(weekDetails, "Week learning objectives", week.learningObjectives,
+          ["modules", moduleIndex, "weeks", weekIndex, "learningObjectives"]);
+      } else {
+        weekDetails.append(
+          makeTag("p", "", week.description),
+          makeTag("p", "admin-location-subtitle", `Objectives: ${week.learningObjectives}`),
+        );
+      }
       if (Array.isArray(week.days) && week.days.length === 5) {
         const days = makeTag("div", "module-week-days");
         for (const day of week.days) {
@@ -1241,10 +1271,20 @@ function renderCurriculumDraft(curriculum) {
               : `Pages ${day.sourcePageStart}-${day.sourcePageEnd}`
             : "Source pages to verify";
           const dayCard = makeTag("section", "module-week-day");
-          dayCard.append(
-            makeTag("h5", "", `${day.title} · ${pageLabel}`),
-            makeTag("div", "module-week-day-content", day.lessonContent),
-          );
+          if (editable) {
+            addDraftField(dayCard, `Day ${day.dayNumber} title`, day.title,
+              ["modules", moduleIndex, "weeks", weekIndex, "days", day.dayNumber - 1, "title"]);
+            addDraftField(dayCard, "Learning objectives", day.learningObjectives,
+              ["modules", moduleIndex, "weeks", weekIndex, "days", day.dayNumber - 1, "learningObjectives"]);
+            addDraftField(dayCard, "Content outline", day.contentOutline,
+              ["modules", moduleIndex, "weeks", weekIndex, "days", day.dayNumber - 1, "contentOutline"]);
+          } else {
+            dayCard.append(
+              makeTag("h5", "", `${day.title} · ${pageLabel}`),
+              makeTag("p", "admin-location-subtitle", `Learning objectives: ${day.learningObjectives}`),
+              makeTag("div", "module-week-day-content", day.contentOutline || day.lessonContent),
+            );
+          }
           days.append(dayCard);
         }
         weekDetails.append(days);
@@ -1254,7 +1294,12 @@ function renderCurriculumDraft(curriculum) {
       moduleDetails.append(weekDetails);
     }
     moduleDetails.append(makeTag("h4", "", "Capstone prompt"));
-    moduleDetails.append(makeTag("p", "", module.capstonePrompt));
+    if (editable) {
+      addDraftField(moduleDetails, "Capstone prompt", module.capstonePrompt,
+        ["modules", moduleIndex, "capstonePrompt"]);
+    } else {
+      moduleDetails.append(makeTag("p", "", module.capstonePrompt));
+    }
     preview.append(moduleDetails);
   }
   return preview;
@@ -1301,7 +1346,7 @@ function renderCourseSubmissions() {
       card.append(image);
     }
 
-    if (submission.curriculumDraft) card.append(renderCurriculumDraft(submission.curriculumDraft));
+    if (submission.curriculumDraft) card.append(renderCurriculumDraft(submission.curriculumDraft, true));
     if (["pending", "drafted"].includes(submission.reviewStatus)) {
       const controls = makeTag("div", "admin-user-controls");
       const durationLabel = makeTag("label", "", "Course duration");
@@ -1315,12 +1360,19 @@ function renderCourseSubmissions() {
       durationLabel.append(duration);
       const generate = makeTag("button", "small-action", submission.reviewStatus === "drafted"
         ? "Regenerate AI draft"
-        : "Generate AI draft");
+        : submission.generationError
+          ? "Retry AI draft"
+          : "Generate AI draft");
       generate.type = "button";
       generate.addEventListener("click", () =>
         void generateCourseDraft(submission, duration, generate));
       controls.append(durationLabel, generate);
       if (submission.reviewStatus === "drafted") {
+        const saveDraft = makeTag("button", "small-action", "Save draft edits");
+        saveDraft.type = "button";
+        saveDraft.addEventListener("click", () =>
+          void saveCourseDraftEdits(submission, card, saveDraft));
+        controls.append(saveDraft);
         const approve = makeTag("button", "small-action", "Approve and publish");
         approve.type = "button";
         approve.addEventListener("click", () =>
@@ -1334,21 +1386,65 @@ function renderCourseSubmissions() {
       controls.append(reject);
       card.append(controls);
     } else if (submission.reviewStatus === "generating") {
-      card.append(makeTag("p", "admin-message", "AI is generating this curriculum draft…"));
+      card.append(makeTag(
+        "p",
+        "admin-message",
+        `Generating your draft... ${submission.generationProgress || 0} of ${submission.moduleCount} modules complete.`,
+      ));
     }
     courseSubmissionList.append(card);
   }
 }
 
-async function loadCourseSubmissions() {
-  setMessage(courseSubmissionsMessage, "Loading course submissions…");
+function startCourseSubmissionPolling() {
+  if (!courseSubmissionPollTimer) {
+    courseSubmissionPollTimer = window.setInterval(
+      () => void loadCourseSubmissions(true),
+      3000,
+    );
+  }
+}
+
+async function loadCourseSubmissions(background = false) {
+  if (courseSubmissionLoadInFlight) {
+    if (!background) window.setTimeout(() => void loadCourseSubmissions(true), 500);
+    return;
+  }
+  courseSubmissionLoadInFlight = true;
+  if (!background) setMessage(courseSubmissionsMessage, "Loading course submissions…");
   try {
     courseSubmissions = await requestJson("/api/admin/course-submissions");
     renderCourseSubmissions();
-    setMessage(courseSubmissionsMessage, "");
+    const activeJobs = courseSubmissions.filter((submission) => submission.reviewStatus === "generating");
+    if (activeJobs.length) {
+      courseGenerationInProgress = true;
+      activeJobs.forEach((submission) => courseGenerationJobIds.add(submission.id));
+      startCourseSubmissionPolling();
+      const current = activeJobs[0];
+      setMessage(
+        courseSubmissionsMessage,
+        `Generating your draft... ${current.generationProgress || 0} of ${current.moduleCount} modules complete.`,
+      );
+    } else {
+      window.clearInterval(courseSubmissionPollTimer);
+      courseSubmissionPollTimer = 0;
+      if (courseGenerationInProgress) {
+        const failed = courseSubmissions.find((submission) =>
+          courseGenerationJobIds.has(submission.id) && submission.generationError);
+        setMessage(courseSubmissionsMessage, failed
+          ? failed.generationError
+          : "Draft generated. Review the daily lessons and capstones before approving.");
+      } else if (!background) {
+        setMessage(courseSubmissionsMessage, "");
+      }
+      courseGenerationInProgress = false;
+      courseGenerationJobIds.clear();
+    }
   } catch (error) {
     setMessage(courseSubmissionsMessage, error.message, true);
     courseSubmissionList.replaceChildren(makeTag("p", "admin-empty", "Course submissions are unavailable."));
+  } finally {
+    courseSubmissionLoadInFlight = false;
   }
 }
 
@@ -1360,14 +1456,38 @@ async function generateCourseDraft(submission, duration, button) {
     return;
   }
   button.disabled = true;
-  setMessage(courseSubmissionsMessage, "Generating student-ready weekly lessons from the uploaded course document…");
+  setMessage(courseSubmissionsMessage, "Generating your draft...");
   try {
     await requestJson(`/api/admin/course-submissions/${encodeURIComponent(submission.id)}/generate`, {
       method: "POST",
       body: JSON.stringify({ moduleCount }),
     });
+    courseGenerationInProgress = true;
+    courseGenerationJobIds.add(submission.id);
+    startCourseSubmissionPolling();
     await loadCourseSubmissions();
-    setMessage(courseSubmissionsMessage, "Draft generated. Review the weekly lessons and capstones before approving.");
+  } catch (error) {
+    setMessage(courseSubmissionsMessage, error.message, true);
+    button.disabled = false;
+  }
+}
+
+async function saveCourseDraftEdits(submission, card, button) {
+  const curriculum = JSON.parse(JSON.stringify(submission.curriculumDraft));
+  for (const field of card.querySelectorAll("[data-draft-path]")) {
+    const path = field.dataset.draftPath.split(".");
+    let target = curriculum;
+    for (const part of path.slice(0, -1)) target = target[part];
+    target[path[path.length - 1]] = field.value;
+  }
+  button.disabled = true;
+  try {
+    await requestJson(`/api/admin/course-submissions/${encodeURIComponent(submission.id)}/review`, {
+      method: "POST",
+      body: JSON.stringify({ action: "save_draft", curriculum }),
+    });
+    await loadCourseSubmissions();
+    setMessage(courseSubmissionsMessage, "Draft edits saved. Review them before approving.");
   } catch (error) {
     setMessage(courseSubmissionsMessage, error.message, true);
     button.disabled = false;

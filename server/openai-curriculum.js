@@ -1,8 +1,14 @@
 const OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses";
 const MAX_OUTPUT_TOKENS = 16000;
 
-function errorWithStatus(message, status) {
-  return Object.assign(new Error(message), { status });
+function errorWithStatus(message, status, details = {}) {
+  return Object.assign(new Error(message), { status, ...details });
+}
+
+function providerErrorCode(value) {
+  return typeof value === "string" && /^[a-z0-9_.-]{1,80}$/i.test(value)
+    ? value
+    : "unclassified";
 }
 
 export function extractOpenAIOutputText(value) {
@@ -47,7 +53,10 @@ function createFileInput(filename, sourceBytes) {
       ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
       : "";
   if (!mimeType) {
-    throw errorWithStatus("This file type cannot be used to draft a course curriculum.", 400);
+    throw errorWithStatus("This file type cannot be used to draft a course curriculum.", 400, {
+      failureKind: "unreadable",
+      providerCode: "unsupported_file_type",
+    });
   }
 
   return {
@@ -99,41 +108,54 @@ export async function generateOpenAICurriculum(options) {
           },
         },
       }),
-      signal: AbortSignal.timeout(180000),
+      signal: AbortSignal.timeout(55000),
     });
   } catch {
-    throw errorWithStatus(
-      "OpenAI could not be reached. Check the server connection and try again.",
-      502,
-    );
+    throw errorWithStatus("OpenAI could not be reached.", 502, {
+      failureKind: "temporary",
+      providerCode: "network_or_timeout",
+    });
   }
 
   let responseData;
   try {
     responseData = await response.json();
   } catch {
-    throw errorWithStatus("OpenAI returned an unreadable response.", 502);
+    throw errorWithStatus("OpenAI returned an unreadable response.", 502, {
+      failureKind: "temporary",
+      providerCode: "invalid_response",
+    });
   }
   if (!responseData || typeof responseData !== "object") {
-    throw errorWithStatus("OpenAI returned an invalid response.", 502);
+    throw errorWithStatus("OpenAI returned an invalid response.", 502, {
+      failureKind: "temporary",
+      providerCode: "invalid_response",
+    });
   }
 
   if (!response.ok) {
-    const message = response.status === 401 || response.status === 403
-      ? "OpenAI rejected the API key or project access. Check OPENAI_API_KEY and OpenAI project access."
-      : response.status === 429
-        ? "OpenAI quota or rate limit reached. Check the project's usage limits and billing."
-        : response.status === 400 || response.status === 404
-            ? "The course source could not be processed. Check the server configuration and try again."
-          : `OpenAI curriculum generation failed (HTTP ${response.status}). Check the model and project access.`;
-    throw errorWithStatus(message, 502);
+    const failureKind = [401, 403, 404].includes(response.status)
+      ? "configuration"
+      : response.status === 400 && /file|pdf|document/i.test(responseData.error?.code || responseData.error?.type || "")
+        ? "unreadable"
+        : "temporary";
+    throw errorWithStatus("OpenAI curriculum generation failed.", 502, {
+      failureKind,
+      providerStatus: response.status,
+      providerCode: providerErrorCode(responseData.error?.code || responseData.error?.type),
+    });
   }
 
   if (responseData.status === "incomplete") {
     const message = responseData.incomplete_details?.reason === "max_output_tokens"
       ? "The curriculum was too long to finish. Choose fewer modules and try again."
       : "OpenAI did not finish generating the curriculum. Try again.";
-    throw errorWithStatus(message, 502);
+    throw errorWithStatus(message, 502, {
+      failureKind: "temporary",
+      providerCode: responseData.incomplete_details?.reason === "max_output_tokens"
+        ? "max_output_tokens"
+        : "incomplete_output",
+    });
   }
 
   const outputText = extractOpenAIOutputText(responseData);
@@ -146,11 +168,18 @@ export async function generateOpenAICurriculum(options) {
         ? "A curriculum could not be generated from this course source. Review the file and try again."
         : "OpenAI did not return a curriculum. Check OPENAI_MODEL and try again.",
       502,
+      {
+        failureKind: refused ? "unreadable" : "temporary",
+        providerCode: refused ? "refusal" : "missing_output",
+      },
     );
   }
   try {
     return JSON.parse(outputText);
   } catch {
-    throw errorWithStatus("OpenAI returned invalid curriculum JSON. Try generating the draft again.", 502);
+    throw errorWithStatus("OpenAI returned invalid curriculum JSON.", 502, {
+      failureKind: "temporary",
+      providerCode: "invalid_json",
+    });
   }
 }

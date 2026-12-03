@@ -21,6 +21,11 @@
     recording: null,
     refreshTimer: 0,
     scheduleRefreshTimer: 0,
+    attendanceRetryAt: 0,
+    attendanceRetryDelay: 15000,
+    attendanceRequestInFlight: false,
+    attendanceWeeks: null,
+    attendanceLoadFailed: false,
     countdownTimer: 0,
     serverNow: 0,
     serverClockStarted: 0,
@@ -1166,15 +1171,30 @@
     const weeklyAttendanceLists = document.querySelectorAll("[data-collab-weekly-attendance]");
     if (!timetable && !attendance && !liveClassLists.length && !weeklyAttendanceLists.length) return;
     try {
-      const [result, timetableResult, weeklyAttendanceResult] = await Promise.all([
+      const [result, timetableResult] = await Promise.all([
         request("/api/collaboration/schedule"),
         timetable
           ? request("/api/collaboration/timetable")
           : Promise.resolve({ timetables: [] }),
-        summary || weeklyAttendanceLists.length
-          ? request("/api/collaboration/attendance")
-          : Promise.resolve({ weeks: [] }),
       ]);
+      if ((summary || weeklyAttendanceLists.length) &&
+          !state.attendanceRequestInFlight && Date.now() >= state.attendanceRetryAt) {
+        state.attendanceRequestInFlight = true;
+        try {
+          const attendanceResult = await request("/api/collaboration/attendance");
+          state.attendanceWeeks = attendanceResult.weeks;
+          state.attendanceLoadFailed = false;
+          state.attendanceRetryDelay = 15000;
+          state.attendanceRetryAt = 0;
+        } catch {
+          state.attendanceLoadFailed = true;
+          state.attendanceRetryAt = Date.now() + state.attendanceRetryDelay;
+          state.attendanceRetryDelay = Math.min(state.attendanceRetryDelay * 2, 5 * 60 * 1000);
+          if (state.attendanceWeeks === null) state.attendanceWeeks = [];
+        } finally {
+          state.attendanceRequestInFlight = false;
+        }
+      }
       syncServerClock(result.serverNow);
       const upcoming = result.occurrences.filter((item) => item.attendanceStatus === "upcoming");
       updateStudentLiveClassCount("timetableLiveCount", upcoming.length);
@@ -1199,14 +1219,14 @@
         timetable.replaceChildren(renderStudentWeek(timetableResult.timetables));
       }
       if (attendance && summary) {
-        renderWeeklyAttendance(summary, weeklyAttendanceResult.weeks, false);
+        renderWeeklyAttendance(summary, state.attendanceWeeks || [], false, state.attendanceLoadFailed);
         attendance.replaceChildren();
         const filtered = result.occurrences.filter(occurrenceMatchesPeriod);
         if (!filtered.length) setEmpty(attendance, "No classes fall within this period.");
         else attendance.append(...filtered.map((item) => renderOccurrence(item, false)));
       }
       weeklyAttendanceLists.forEach((list) =>
-        renderWeeklyAttendance(list, weeklyAttendanceResult.weeks, true));
+        renderWeeklyAttendance(list, state.attendanceWeeks || [], true, state.attendanceLoadFailed));
     } catch (error) {
       if (timetable) setEmpty(timetable, error.message);
       liveClassLists.forEach((list) => setEmpty(list, error.message));
@@ -1215,10 +1235,12 @@
     }
   }
 
-  function renderWeeklyAttendance(list, weeks, includeStudent) {
+  function renderWeeklyAttendance(list, weeks, includeStudent, temporarilyUnavailable = false) {
     list.replaceChildren();
     if (!weeks.length) {
-      setEmpty(list, "Attendance will appear after a class has started.");
+      setEmpty(list, temporarilyUnavailable
+        ? "Attendance is temporarily unavailable."
+        : "Attendance will appear after a class has started.");
       return;
     }
     for (const week of weeks) {
@@ -1919,6 +1941,10 @@
     });
     window.addEventListener("tgf-account-signed-out", () => {
       state.account = null;
+      state.attendanceWeeks = null;
+      state.attendanceLoadFailed = false;
+      state.attendanceRetryAt = 0;
+      state.attendanceRetryDelay = 15000;
       state.stream?.close();
       setStatus(document.querySelector("[data-user-theme-status]"), "");
       window.clearInterval(state.refreshTimer);

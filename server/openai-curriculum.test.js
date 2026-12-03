@@ -140,9 +140,11 @@ test("reports invalid OpenAI credentials without exposing provider response deta
   await assert.rejects(
     generateOpenAICurriculum(options),
     (error) => {
-      assert.match(error.message, /OpenAI rejected the API key or project access/);
+      assert.equal(error.message, "OpenAI curriculum generation failed.");
       assert.doesNotMatch(error.message, /private provider detail|test-key/);
       assert.equal(error.status, 502);
+      assert.equal(error.failureKind, "configuration");
+      assert.equal(error.providerStatus, 401);
       return true;
     },
   );

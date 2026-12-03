@@ -173,9 +173,11 @@ test("reports invalid Gemini credentials without exposing provider response deta
       responseSchema: { type: "object" },
     }),
     (error) => {
-      assert.match(error.message, /Gemini rejected the API key or project access/);
+      assert.equal(error.message, "Gemini curriculum generation failed.");
       assert.doesNotMatch(error.message, /private provider detail|test-key/);
       assert.equal(error.status, 502);
+      assert.equal(error.failureKind, "configuration");
+      assert.equal(error.providerStatus, 401);
       return true;
     },
   );
