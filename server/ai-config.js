@@ -9,3 +9,12 @@ export function getCurriculumProviderConfiguration() {
     geminiModel: GEMINI_CURRICULUM_MODEL,
   };
 }
+
+export function selectCurriculumProvider({ isVideo, openAiApiKey, geminiApiKey }) {
+  if (isVideo) {
+    return geminiApiKey ? { name: "gemini", apiKey: geminiApiKey } : null;
+  }
+  if (openAiApiKey) return { name: "openai", apiKey: openAiApiKey };
+  if (geminiApiKey) return { name: "gemini", apiKey: geminiApiKey };
+  return null;
+}

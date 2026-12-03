@@ -6,6 +6,40 @@ import {
   generateGeminiCurriculum,
   uploadGeminiVideo,
 } from "./gemini-curriculum.js";
+import { selectCurriculumProvider } from "./ai-config.js";
+
+test("selects Gemini for documents when OpenAI is not configured", () => {
+  assert.deepEqual(
+    selectCurriculumProvider({
+      isVideo: false,
+      openAiApiKey: "",
+      geminiApiKey: "gemini-test-key",
+    }),
+    { name: "gemini", apiKey: "gemini-test-key" },
+  );
+});
+
+test("prefers OpenAI for documents when both providers are configured", () => {
+  assert.deepEqual(
+    selectCurriculumProvider({
+      isVideo: false,
+      openAiApiKey: "openai-test-key",
+      geminiApiKey: "gemini-test-key",
+    }),
+    { name: "openai", apiKey: "openai-test-key" },
+  );
+});
+
+test("uses Gemini for video submissions", () => {
+  assert.deepEqual(
+    selectCurriculumProvider({
+      isVideo: true,
+      openAiApiKey: "openai-test-key",
+      geminiApiKey: "gemini-test-key",
+    }),
+    { name: "gemini", apiKey: "gemini-test-key" },
+  );
+});
 
 test("extracts Gemini text from both REST and SDK-shaped responses", () => {
   assert.equal(

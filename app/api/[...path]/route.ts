@@ -52,7 +52,10 @@ import {
   recommendVideoModuleCount,
   validateGeneratedCurriculum,
 } from "../../../server/course-curriculum.js";
-import { getCurriculumProviderConfiguration } from "../../../server/ai-config.js";
+import {
+  getCurriculumProviderConfiguration,
+  selectCurriculumProvider,
+} from "../../../server/ai-config.js";
 import { validatePublicSubmission } from "../../../server/public-submissions-validation.js";
 import {
   DEFAULT_CORPORATE_CONTENT,
@@ -6343,10 +6346,15 @@ async function processCourseCurriculumGeneration(submissionId: string, moduleCou
 
     const isVideo = contentType.startsWith("video/");
     const isImage = contentType.startsWith("image/");
-    const apiKey = isVideo ? config.geminiApiKey : config.openAiApiKey;
-    if (!apiKey) {
+    const provider = selectCurriculumProvider({
+      isVideo,
+      openAiApiKey: config.openAiApiKey,
+      geminiApiKey: config.geminiApiKey,
+    });
+    if (!provider) {
       throw curriculumGenerationError("Required AI provider is not configured.", "configuration", "missing_provider_key");
     }
+    const apiKey = provider.apiKey;
     const source = await fetchPrivateCloudinaryAsset(
       submission.cloudinary_public_id,
       submission.cloudinary_format,
@@ -6411,7 +6419,7 @@ async function processCourseCurriculumGeneration(submissionId: string, moduleCou
       let lastError: unknown = null;
       for (let attempt = 1; attempt <= 3; attempt += 1) {
         try {
-          const generated = isVideo
+          const generated = provider.name === "gemini"
             ? await generateGeminiCurriculum({
               apiKey,
               model: config.geminiModel,
