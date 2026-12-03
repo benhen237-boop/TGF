@@ -60,7 +60,7 @@ cover browsers without Background Sync; supported browsers can continue queued
 uploads through the service worker after the tab closes. Pending recordings
 resume on the next classroom load in the same browser profile.
 
-Uploads use ordered 6 MiB byte ranges for one asset, so they start after class
+Uploads use ordered 5 MB byte ranges for one asset, so they start after class
 end and are sent sequentially rather than in parallel. The server provides the
 upload ticket; the page and service worker consume its provider-neutral URL,
 fields, chunk size, and headers. Recording authorization, asset verification,
@@ -83,7 +83,7 @@ server-side verification.
 The application has no configured maximum recording duration or total file
 size. Cloudinary documents chunked uploads for files over 100 MB, a minimum
 configurable chunk size of 5 MB, and `async=true` for uploads over 20 GB; this
-recording flow uses 6 MiB chunks but does not enable asynchronous uploads over
+recording flow uses 5 MB chunks but does not enable asynchronous uploads over
 20 GB. The actual per-file allowance depends on the Cloudinary account and plan.
 Check the product environment's **Cloudinary Console > Settings > Account >
 Usage limits** for its current maximum file size. Browser IndexedDB quota is a

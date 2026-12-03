@@ -1611,7 +1611,9 @@ async function listRecordings(
         recordingStatus: partsReady ? "ready" : row.recording_status,
         title: row.recording_title || `${row.programme_title} · ${String(row.class_date).slice(0, 10)}`,
         recordingError: recordingError
-          ? "The recording could not be saved. Retry the upload."
+          ? account.role === "administrator"
+            ? "The recording couldn't be saved."
+            : "The recording couldn't be saved. Retry from the device used to record the class."
           : "",
         programmeId: row.programme_id,
         programmeTitle: row.programme_title,
@@ -1760,7 +1762,9 @@ async function removeRecordingFromList(
       return services.jsonResponse(200, {
         deleted: true,
         movedToTrash: true,
-        message: "Recording moved to Trash.",
+        message: trashed.recording_status === "failed"
+          ? "Entry moved to Trash."
+          : "Recording moved to Trash.",
       });
     }
 
@@ -1770,7 +1774,7 @@ async function removeRecordingFromList(
       recording_hidden_from_admin_at: Date | null;
     }>(
       `SELECT recording_status, recording_deleted_at, recording_hidden_from_admin_at
-       FROM tgf_live_sessions WHERE id = $1`,
+       FROM tgf_live_sessions WHERE id = $1 AND recording_deleted_at IS NULL`,
       [sessionId],
     );
     if (!existing.rows[0]) {
@@ -3577,13 +3581,16 @@ async function failRecording(
   sessionId: string,
   reason: string,
   services: CollaborationServices,
-): Promise<void> {
-  await services.pool.query(
+): Promise<boolean> {
+  const updated = await services.pool.query(
     `UPDATE tgf_live_sessions
      SET recording_status = 'failed', recording_error = $2, updated_at = NOW()
-     WHERE id = $1`,
+     WHERE id = $1 AND ended_at IS NOT NULL AND recording_status <> 'ready'
+       AND recording_deleted_at IS NULL
+     RETURNING id`,
     [sessionId, reason.slice(0, 1000)],
   );
+  if (!updated.rowCount) return false;
   await createNotification(
     services,
     "administrator",
@@ -3592,6 +3599,7 @@ async function failRecording(
     reason,
     { sessionId },
   );
+  return true;
 }
 
 async function createRecordingReadyNotification(
@@ -4007,7 +4015,7 @@ async function createBrowserRecordingSignature(
   }>(
     `SELECT teacher_id, class_status, ended_at, recording_status, recording_provider,
             recording_url, cloudinary_public_id, recording_purge_started_at
-     FROM tgf_live_sessions WHERE id = $1`,
+     FROM tgf_live_sessions WHERE id = $1 AND recording_deleted_at IS NULL`,
     [sessionId],
   );
   const row = session.rows[0];
@@ -4068,6 +4076,7 @@ async function createBrowserRecordingSignature(
       (class_status = 'live' AND ended_at IS NULL AND recording_status = 'recording') OR
       (ended_at IS NOT NULL AND recording_status IN ('uploading', 'failed', 'ready'))
     )
+       AND recording_deleted_at IS NULL
        AND recording_purge_started_at IS NULL
      RETURNING id`,
     [sessionId, account.id, publicId],
@@ -4095,7 +4104,7 @@ async function uploadBrowserRecordingRange(
     recording_purge_started_at: Date | null;
   }>(
     `SELECT teacher_id, class_status, ended_at, recording_status, recording_purge_started_at
-     FROM tgf_live_sessions WHERE id = $1`,
+     FROM tgf_live_sessions WHERE id = $1 AND recording_deleted_at IS NULL`,
     [sessionId],
   );
   const row = session.rows[0];
@@ -4108,7 +4117,7 @@ async function uploadBrowserRecordingRange(
   const range = /^bytes (\d+)-(\d+)\/(-1|\d+)$/.exec(contentRange);
   const uploadId = request.headers.get("x-unique-upload-id") || "";
   if (!range || !/^[0-9a-f-]{36}$/i.test(uploadId)) {
-    return services.jsonResponse(400, { error: "The recording upload range is invalid." });
+    return services.jsonResponse(400, { error: "We couldn't upload this recording. Please try again." });
   }
   const start = Number(range[1]);
   const end = Number(range[2]);
@@ -4117,12 +4126,12 @@ async function uploadBrowserRecordingRange(
   try {
     form = await request.formData();
   } catch {
-    return services.jsonResponse(400, { error: "The recording upload data is invalid." });
+    return services.jsonResponse(400, { error: "We couldn't upload this recording. Please try again." });
   }
   const file = form.get("file");
   if (!(file instanceof File) || file.size !== end - start + 1 ||
       file.size <= 0 || file.size > 6 * 1024 * 1024) {
-    return services.jsonResponse(400, { error: "The recording upload range is invalid." });
+    return services.jsonResponse(400, { error: "We couldn't upload this recording. Please try again." });
   }
   try {
     const result = await recordingStorage.uploadRange(
@@ -4134,12 +4143,12 @@ async function uploadBrowserRecordingRange(
       file,
     );
     if (result.status === 409 && !result.done) {
-      return services.jsonResponse(502, { error: "The recording upload could not be confirmed." });
+      return services.jsonResponse(502, { error: "We couldn't confirm the upload. Please try again." });
     }
     return services.jsonResponse(200, { done: result.done, sessionId });
   } catch (error) {
     logBrowserRecordingFailure("Recording upload range", error);
-    return services.jsonResponse(503, { error: "The recording upload failed. Saved data will be retried." });
+    return services.jsonResponse(503, { error: "We couldn't upload this recording. Please try again." });
   }
 }
 
@@ -4164,10 +4173,10 @@ async function completeBrowserRecording(
     try {
       payload = JSON.parse(requestBody);
     } catch {
-      return services.jsonResponse(400, { error: "Recording upload metrics must be valid JSON." });
+      return services.jsonResponse(400, { error: "We couldn't finish saving this recording. Please try again." });
     }
     if (!isRecord(payload) || !isRecord(payload.metrics)) {
-      return services.jsonResponse(400, { error: "Recording upload metrics are invalid." });
+      return services.jsonResponse(400, { error: "We couldn't finish saving this recording. Please try again." });
     }
     const metrics = payload.metrics;
     const values = [
@@ -4181,7 +4190,7 @@ async function completeBrowserRecording(
         Number(metrics.rangeCount) > 1_000_000 ||
         Number(metrics.signDurationMs) > 86_400_000 ||
         Number(metrics.uploadDurationMs) > 86_400_000) {
-      return services.jsonResponse(400, { error: "Recording upload metrics are outside the allowed range." });
+      return services.jsonResponse(400, { error: "We couldn't finish saving this recording. Please try again." });
     }
     clientMetrics = {
       totalBytes: Number(metrics.totalBytes),
@@ -4210,7 +4219,7 @@ async function completeBrowserRecording(
      FROM tgf_live_sessions session
      JOIN tgf_programmes programme ON programme.id = session.programme_id
      JOIN tgf_users teacher ON teacher.id = session.teacher_id
-     WHERE session.id = $1`,
+     WHERE session.id = $1 AND session.recording_deleted_at IS NULL`,
     [sessionId],
   );
   const session = sessionResult.rows[0];
@@ -4236,7 +4245,7 @@ async function completeBrowserRecording(
   }
   if (!session.ended_at || session.recording_purge_started_at ||
       !["uploading", "failed", "ready"].includes(session.recording_status)) {
-    return services.jsonResponse(409, { error: "This class is not ready to complete a browser recording." });
+    return services.jsonResponse(409, { error: "This recording can't be completed yet." });
   }
   if (recordingStorage.getMissingConfiguration().length > 0) {
     console.error("[browser-recording] finalization unavailable: missing configuration", {
@@ -4258,7 +4267,7 @@ async function completeBrowserRecording(
     });
   }
   if (!uploaded) {
-    return services.jsonResponse(422, { error: "The storage service did not return a valid class recording." });
+    return services.jsonResponse(422, { error: "We couldn't complete this recording. Please try again or contact the admin." });
   }
 
   const client = await services.pool.connect();
@@ -4272,13 +4281,14 @@ async function completeBrowserRecording(
            updated_at = NOW()
        WHERE id = $1 AND teacher_id = $5 AND ended_at IS NOT NULL
          AND recording_status IN ('uploading', 'failed', 'ready')
+         AND recording_deleted_at IS NULL
          AND recording_purge_started_at IS NULL
        RETURNING started_at, created_at`,
       [sessionId, uploaded.secureUrl, publicId, uploaded.format, account.id],
     );
     if (!saved.rowCount) {
       await client.query("ROLLBACK");
-      return services.jsonResponse(409, { error: "The class recording could not be saved." });
+      return services.jsonResponse(409, { error: "We couldn't save this recording. Please try again." });
     }
     const metrics = clientMetrics || {
       totalBytes: uploaded.bytes,
@@ -4345,7 +4355,7 @@ async function failBrowserRecording(
     recording_provider: string;
   }>(
     `SELECT teacher_id, ended_at, recording_status, recording_provider
-     FROM tgf_live_sessions WHERE id = $1`,
+     FROM tgf_live_sessions WHERE id = $1 AND recording_deleted_at IS NULL`,
     [sessionId],
   );
   const row = session.rows[0];
@@ -4357,11 +4367,12 @@ async function failBrowserRecording(
     return services.jsonResponse(409, { error: "This class recording cannot be marked as failed." });
   }
   if (row.recording_status !== "failed") {
-    await failRecording(
+    const failed = await failRecording(
       sessionId,
       "The browser recording upload failed. Retry it from the tutor's live-class page while that page remains open.",
       services,
     );
+    if (!failed) return services.jsonResponse(409, { error: "This class recording has already been completed." });
   }
   return services.jsonResponse(200, { failed: true });
 }
@@ -4597,8 +4608,8 @@ async function listNotifications(
       type: row.notification_type,
       title: row.title,
       body: row.notification_type === "recording-failed" &&
-        /\bcloud(?:inary)?\b/i.test(row.body)
-        ? "The recording could not be saved. Retry the upload."
+        row.data?.sessionId
+        ? "The recording couldn't be saved. The teacher can retry from the device used to record the class."
         : row.body,
       data: row.data,
       createdAt: row.created_at,

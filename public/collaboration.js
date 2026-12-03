@@ -1329,27 +1329,43 @@
     const deleteButton = element("button", "small-action small-action-danger", label);
     deleteButton.type = "button";
     deleteButton.addEventListener("click", async () => {
+      if (deleteButton.disabled) return;
       if (!window.confirm(
         "Move this class recording to Trash? It will be permanently deleted after 30 days unless restored.",
       )) return;
       deleteButton.disabled = true;
+      setRecordingCardNotice(card, "");
       try {
         const result = await request(`/api/collaboration/recordings/${encodeURIComponent(item.sessionId)}`, {
           method: "DELETE",
           body: JSON.stringify({}),
         });
         await loadRecordings();
-        if (result.message) showRecordingNotice(result.message);
+        showRecordingNotice(result.message || "Entry moved to Trash.");
       } catch {
-        card.append(element(
-          "p",
-          "admin-message is-error",
-          "We couldn't delete this recording right now. Please try again or contact the admin.",
-        ));
+        setRecordingCardNotice(
+          card,
+          "We couldn't move this entry to Trash right now. Please try again or contact the admin.",
+        );
         deleteButton.disabled = false;
       }
     });
     card.append(deleteButton);
+  }
+
+  function setRecordingCardNotice(card, message) {
+    let notice = card.querySelector("[data-recording-card-notice]");
+    if (!message) {
+      notice?.remove();
+      return;
+    }
+    if (!notice) {
+      notice = element("p", "admin-message is-error");
+      notice.dataset.recordingCardNotice = "";
+      notice.setAttribute("role", "alert");
+      card.append(notice);
+    }
+    notice.textContent = message;
   }
 
   function renderRecording(item, canDismiss = false) {
@@ -1369,7 +1385,7 @@
         "admin-location-subtitle",
         `Upload diagnostics: ${(Number(metrics.totalBytes) / (1024 * 1024)).toFixed(2)} MiB · ${metrics.rangeCount} ranges · sign ${seconds(metrics.signDurationMs)} · upload ${seconds(metrics.uploadDurationMs)} · finalize ${seconds(metrics.finalizeDurationMs)} · ready ${seconds(metrics.readyDurationMs)}`,
       ));
-      if (metrics.notificationStatus === "failed") {
+      if (metrics.notificationStatus === "failed" && item.recordingStatus === "ready") {
         const retryNotifications = element("button", "small-action", "Retry notifications");
         retryNotifications.type = "button";
         retryNotifications.addEventListener("click", async () => {
@@ -1381,7 +1397,7 @@
             );
             await loadRecordings();
           } catch (error) {
-            card.append(element("p", "admin-message is-error", error.message));
+            setRecordingCardNotice(card, error.message);
             retryNotifications.disabled = false;
           }
         });
@@ -1423,7 +1439,7 @@
         pending: "Processing",
         recording: "Recording in progress",
         uploading: "Upload pending",
-        failed: "Upload failed - Retry",
+        failed: state.account?.role === "administrator" ? "Upload failed" : "Upload failed - Retry",
         ready: state.account?.role === "teacher" ? "Recording unavailable - Retry" : "Recording unavailable",
       }[item.recordingStatus] || item.recordingStatus;
       const visibleStatusText = item.legacyUnavailable ? "Legacy recording - unavailable" : statusText;
@@ -1436,7 +1452,9 @@
           "p",
           "admin-location-subtitle",
           item.recordingStatus === "failed"
-            ? "Retry checks for saved chunks in this browser and for a completed recording in storage."
+            ? state.account?.role === "administrator"
+              ? "The teacher can retry from the device used to record the class."
+              : "Retry checks this device for saved work and checks whether the recording was already completed."
             : "The upload is pending or still processing.",
         ));
       }
@@ -1452,16 +1470,16 @@
         retryButton.addEventListener("click", async () => {
           retryButton.disabled = true;
           retryStatus.hidden = false;
-          retryStatus.textContent = "Checking for a saved recording in this browser and in storage…";
+          retryStatus.textContent = "Checking this device for a saved recording and whether the upload already finished…";
           try {
             if (!("serviceWorker" in navigator)) {
-              throw new Error("Background recording recovery is unavailable in this browser.");
+              throw new Error("Retry isn't available in this browser right now. Please try again later.");
             }
             const registration = await navigator.serviceWorker.register("/live-class-recording-sw.js", { scope: "/" });
             await registration.update();
             const worker = registration.installing || registration.waiting ||
               registration.active || navigator.serviceWorker.controller;
-            if (!worker) throw new Error("The recording recovery worker is not ready. Refresh and retry.");
+            if (!worker) throw new Error("Recording retry isn't ready. Refresh the page and try again.");
             if (worker.state !== "activated") {
               await new Promise((resolve, reject) => {
                 const onStateChange = () => {
@@ -1470,7 +1488,7 @@
                     resolve();
                   } else if (worker.state === "redundant") {
                     worker.removeEventListener("statechange", onStateChange);
-                    reject(new Error("The recording recovery worker could not be updated. Refresh and retry."));
+                    reject(new Error("Recording retry couldn't start. Refresh the page and try again."));
                   }
                 };
                 worker.addEventListener("statechange", onStateChange);
@@ -1479,7 +1497,7 @@
             }
             worker.postMessage({ type: "retry-recording", sessionId: item.sessionId });
           } catch (error) {
-            retryStatus.textContent = error instanceof Error ? error.message : "The recording could not be retried.";
+            retryStatus.textContent = error instanceof Error ? error.message : "Recording retry didn't work. Please try again.";
             retryButton.disabled = false;
           }
         });
@@ -1510,7 +1528,7 @@
           await loadRecordings();
           showRecordingNotice("Recording title updated.");
         } catch (error) {
-          card.append(element("p", "admin-message is-error", error.message));
+          setRecordingCardNotice(card, error.message);
           renameButton.disabled = false;
         }
       });
@@ -1520,8 +1538,10 @@
       const deleteButton = element("button", "small-action small-action-danger", "Delete recording");
       deleteButton.type = "button";
       deleteButton.addEventListener("click", async () => {
+        if (deleteButton.disabled) return;
         if (!window.confirm("Delete this recording? An admin can restore it from Trash.")) return;
         deleteButton.disabled = true;
+        setRecordingCardNotice(card, "");
         try {
           const result = await request(`/api/collaboration/recordings/${encodeURIComponent(item.sessionId)}`, {
             method: "DELETE",
@@ -1530,11 +1550,10 @@
           await loadRecordings();
           showRecordingNotice(result.message || "Recording deleted.");
         } catch {
-          card.append(element(
-            "p",
-            "admin-message is-error",
+          setRecordingCardNotice(
+            card,
             "We couldn't delete this recording right now. Please try again or contact the admin.",
-          ));
+          );
           deleteButton.disabled = false;
         }
       });
@@ -1622,8 +1641,10 @@
   function showRecordingNotice(message, isError = false) {
     const list = document.querySelector("[data-collab-admin-recordings]");
     if (!list) return;
+    list.querySelectorAll("[data-recording-notice]").forEach((notice) => notice.remove());
     const notice = element("p", `admin-message${isError ? " is-error" : ""}`, message);
     notice.setAttribute("role", isError ? "alert" : "status");
+    notice.dataset.recordingNotice = "";
     list.prepend(notice);
   }
 
@@ -1845,8 +1866,7 @@
           status.textContent = "Upload complete. Verifying the stored recording…";
           if (retryButton) retryButton.disabled = true;
         } else if (message.type === "recording-upload-failed") {
-          const reason = typeof message.message === "string" ? message.message : "The recording upload failed.";
-          status.textContent = `Upload failed: ${reason} Saved chunks are retained in this browser.`;
+          status.textContent = "Retry didn't work. Your recording is still saved here; try again when the connection is stable.";
           if (retryButton) retryButton.disabled = false;
         } else {
           status.textContent = "Upload confirmed.";

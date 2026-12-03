@@ -140,7 +140,7 @@ interface ChatMessage {
 
 const MAX_CHAT_MESSAGE_LENGTH = 1000;
 const CHAT_COUNTER_THRESHOLD = 900;
-const RECORDING_UPLOAD_CHUNK_SIZE = 6 * 1024 * 1024;
+const RECORDING_UPLOAD_CHUNK_SIZE = 5_000_000;
 const QUICK_CHAT_EMOJIS = [
   "😂", "🤣", "😆", "😄", "😅", "😁", "😹",
   "👍", "👏", "🙌", "❤️", "🔥", "🎉", "🙏", "😍", "😊", "🤔", "😮", "😢",
@@ -192,11 +192,7 @@ interface RecordingUploadSignature {
 }
 
 const RECORDING_UPLOAD_UNAVAILABLE_NOTICE =
-  "Recording upload is temporarily unavailable. Your recording is safe on this device and will upload automatically.";
-
-function isStorageProviderUploadError(error: unknown): boolean {
-  return error instanceof Error && error.name === "RecordingStorageProviderError";
-}
+  "We couldn't upload your recording right now. It's safe on this device and will retry automatically.";
 
 const LIVE_DEBUG = process.env.NEXT_PUBLIC_LIVE_CLASS_DEBUG === "true";
 
@@ -291,7 +287,7 @@ function uploadRecordingRange(
         }
       } catch {
         if (xhr.status >= 200 && xhr.status < 300) {
-          reject(new Error("Recording storage returned an invalid upload response."));
+          reject(new Error("We couldn't upload your recording. Please try again."));
           return;
         }
       }
@@ -312,7 +308,7 @@ function uploadRecordingRange(
       resolve({ status: xhr.status, body });
     };
     xhr.onerror = () => reject(new Error("The recording upload connection was interrupted."));
-    xhr.ontimeout = () => reject(new Error("The recording upload timed out. Saved chunks will be retried."));
+    xhr.ontimeout = () => reject(new Error("The connection is taking too long. Your recording is safe here and will retry."));
     xhr.onabort = () => reject(new Error("The recording upload was interrupted."));
     onProgress(0);
     xhr.send(form);
@@ -1117,11 +1113,9 @@ export default function LiveClassRoom() {
         const recorderIsActive = recorderRef.current?.state === "recording";
         setRecordingUploadNeedsRetry(true);
         if (!recorderIsActive) setRecordingState("saved");
-        setNotice(isStorageProviderUploadError(error)
-          ? RECORDING_UPLOAD_UNAVAILABLE_NOTICE
-          : !navigator.onLine
-            ? "Waiting for connection - will resume automatically."
-            : `${reason} Upload will retry automatically.`);
+        setNotice(!navigator.onLine
+          ? "Connection lost. Your recording is safe on this device and will retry when you're online."
+          : RECORDING_UPLOAD_UNAVAILABLE_NOTICE);
       }
       logLiveClass("recording upload queued for retry", { sessionId, error: reason });
       void requestBackgroundRecordingSync();
@@ -1198,7 +1192,7 @@ export default function LiveClassRoom() {
       if (event.data.type === "recording-upload-failed") {
         setRecordingState("saved");
         setRecordingUploadNeedsRetry(true);
-        setNotice(`${RECORDING_UPLOAD_UNAVAILABLE_NOTICE} Local recording chunks have been kept. Use Retry upload when ready.`);
+        setNotice(`${RECORDING_UPLOAD_UNAVAILABLE_NOTICE} Use Retry upload when you're ready.`);
       }
       if (event.data.type === "class-ended" || event.data.type === "class-cancelled") {
         setInfo((current) => current ? {
@@ -1604,7 +1598,7 @@ export default function LiveClassRoom() {
                 )}
                 {recordingState === "processing" && <p role="status">Processing and attaching recording…</p>}
                 {recordingState === "ready" && <p role="status">Done. Recording uploaded and confirmed.</p>}
-                {recordingState === "failed" && <p role="status">Recording could not start. Previously saved chunks remain queued.</p>}
+                {recordingState === "failed" && <p role="status">The recording couldn't start. Any earlier recording is still saved on this device.</p>}
               </div>
             )}
           </div>

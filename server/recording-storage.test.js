@@ -75,7 +75,7 @@ test("creates a provider-neutral upload ticket without exposing the API secret",
 
   assert.equal(ticket.provider, "Cloudinary");
   assert.equal(ticket.publicId, "recordings/session");
-  assert.equal(ticket.chunkSizeBytes, 6 * 1024 * 1024);
+  assert.equal(ticket.chunkSizeBytes, 5_000_000);
   assert.equal(ticket.fields.api_key, "test-api-key");
   assert.equal(ticket.fields.signature, "test-signature");
   assert.equal(ticket.headers["Content-Range"], "bytes {start}-{end}/{total}");

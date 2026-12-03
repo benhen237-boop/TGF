@@ -1,7 +1,7 @@
 import { v2 as cloudinary } from "cloudinary";
 import { getCloudinaryErrorDetails } from "./cloudinary-error.js";
 
-const UPLOAD_CHUNK_SIZE_BYTES = 6 * 1024 * 1024;
+const UPLOAD_CHUNK_SIZE_BYTES = 5_000_000;
 const RECORDING_ENVIRONMENT_VARIABLES = [
   "CLOUDINARY_CLOUD_NAME",
   "CLOUDINARY_API_KEY",

@@ -17,27 +17,31 @@ export function isRecordingCleanupCandidate({
   videoRouteStatus,
 }) {
   const missingVideo = videoRouteWorks !== true && videoRouteStatus === 404;
+  const failedWithoutUnknownAssets = recordingStatus === "failed" && !unidentifiedAsset;
   return Boolean(
-    ended &&
     !inTrash &&
-    !purgeStarted &&
-    ["pending", "uploading", "failed", "ready"].includes(recordingStatus) &&
-    (recordingStatus === "failed" ||
-      (recordingStatus === "ready" && (legacyUnavailable || missingVideo))) &&
-    !unidentifiedAsset &&
-    assetExists === false,
+    (failedWithoutUnknownAssets ||
+      (!purgeStarted && ended && recordingStatus === "ready" &&
+        (legacyUnavailable || missingVideo) &&
+        !unidentifiedAsset &&
+        assetExists === false)),
   );
 }
 
 export async function moveRecordingToTrash(pool, sessionId, administratorId) {
   const result = await pool.query(
     `UPDATE tgf_live_sessions session
-     SET recording_deleted_at = NOW(), recording_deleted_by = $2, updated_at = NOW()
+     SET recording_deleted_at = NOW(), recording_deleted_by = $2,
+         recording_purge_started_at = CASE
+           WHEN session.recording_status = 'failed' THEN NULL
+           ELSE session.recording_purge_started_at
+         END,
+         updated_at = NOW()
      WHERE session.id = $1 AND session.recording_deleted_at IS NULL
-       AND session.recording_purge_started_at IS NULL
-       AND session.ended_at IS NOT NULL
+       AND (session.recording_purge_started_at IS NULL OR session.recording_status = 'failed')
+       AND (session.ended_at IS NOT NULL OR session.recording_status = 'failed')
        AND session.recording_status <> 'recording'
-     RETURNING session.id`,
+     RETURNING session.id, session.recording_status`,
     [sessionId, administratorId],
   );
   return result.rows[0] || null;
@@ -174,6 +178,7 @@ export async function permanentlyDeleteRecordingFromTrash(
       partsResult.rows,
     );
     publicIds = assets.publicIds;
+    if (!publicIds.length) publicIds.push(`tgfvp/recordings/${sessionId}`);
     legacyPublicIds = assets.legacyPublicIds;
     unidentifiedAssetCount = assets.unidentifiedAssetCount;
 
@@ -281,6 +286,7 @@ export async function permanentlyDeleteFailedRecording(
       partsResult.rows,
     );
     publicIds = assets.publicIds;
+    if (!publicIds.length) publicIds.push(`tgfvp/recordings/${sessionId}`);
     legacyPublicIds = assets.legacyPublicIds;
     unidentifiedAssetCount = assets.unidentifiedAssetCount;
     await client.query(

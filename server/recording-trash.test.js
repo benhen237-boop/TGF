@@ -8,8 +8,103 @@ import {
   permanentlyDeleteRecordingFromTrash,
   restoreRecordingFromTrash,
 } from "./recording-trash.js";
+import { handleCollaborationRequest } from "./collaboration.ts";
 
 const sessionId = "bb77777d-4c1a-4a2d-b0e6-107b686c275d";
+
+function createCollaborationServices(pool, account) {
+  return {
+    pool,
+    ensureSchema: async () => {},
+    scheduleBackgroundTask: () => {},
+    getAccountForSession: async () => account,
+    hasSameOrigin: () => true,
+    jsonResponse: (status, value) => Response.json(value, { status }),
+    safeLogFailure: () => {},
+  };
+}
+
+test("admin moves a failed recording without touching its video to Trash", async () => {
+  const statements = [];
+  const account = {
+    id: "admin-id",
+    full_name: "Admin",
+    email: "admin@example.test",
+    role: "administrator",
+    is_frozen: false,
+    must_change_password: false,
+    account_status: "active",
+  };
+  const pool = {
+    async query(sql) {
+      statements.push(sql);
+      if (sql.includes("SET recording_deleted_at = NOW()")) {
+        return { rows: [{ id: sessionId, recording_status: "failed" }], rowCount: 1 };
+      }
+      if (sql.includes("SELECT teacher_id, programme_id")) {
+        return { rows: [{ teacher_id: "teacher-id", programme_id: "programme-id" }] };
+      }
+      if (sql.includes("SELECT user_id") && sql.includes("tgf_enrollments")) return { rows: [] };
+      if (sql.includes("SELECT pg_notify")) return { rows: [] };
+      throw new Error(`Unexpected pool query: ${sql}`);
+    },
+  };
+
+  const response = await handleCollaborationRequest(
+    new Request(`https://example.test/api/collaboration/recordings/${sessionId}`, { method: "DELETE" }),
+    createCollaborationServices(pool, account),
+  );
+  const result = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(result.movedToTrash, true);
+  assert.equal(result.message, "Entry moved to Trash.");
+  assert.equal(statements.some((sql) => sql.includes("DELETE FROM tgf_live_recordings")), false);
+  assert.equal(statements.some((sql) => sql.includes("SELECT part.cloudinary_public_id")), false);
+});
+
+test("a stale failure report cannot overwrite a completed recording", async () => {
+  const statements = [];
+  const account = {
+    id: "teacher-id",
+    full_name: "Tutor",
+    email: "teacher@example.test",
+    role: "teacher",
+    is_frozen: false,
+    must_change_password: false,
+    account_status: "active",
+  };
+  const pool = {
+    async query(sql) {
+      statements.push(sql);
+      if (sql.includes("SELECT teacher_id, ended_at, recording_status, recording_provider")) {
+        return {
+          rows: [{
+            teacher_id: account.id,
+            ended_at: new Date(),
+            recording_status: "uploading",
+            recording_provider: "",
+          }],
+        };
+      }
+      if (sql.includes("SET recording_status = 'failed'")) {
+        return { rows: [], rowCount: 0 };
+      }
+      throw new Error(`Unexpected pool query: ${sql}`);
+    },
+  };
+
+  const response = await handleCollaborationRequest(
+    new Request(`https://example.test/api/collaboration/sessions/${sessionId}/recording-failed`, {
+      method: "POST",
+    }),
+    createCollaborationServices(pool, account),
+  );
+
+  assert.equal(response.status, 409);
+  assert.match(statements.find((sql) => sql.includes("SET recording_status = 'failed'")), /recording_status <> 'ready'/);
+  assert.equal(statements.some((sql) => sql.includes("INSERT INTO tgf_notifications")), false);
+});
 
 test("flags ready recordings with confirmed missing playback and storage", () => {
   assert.equal(isRecordingCleanupCandidate({
@@ -36,17 +131,43 @@ test("flags ready recordings with confirmed missing playback and storage", () =>
   }), false);
 });
 
-test("allows ended failed recordings to move to Trash", async () => {
+test("includes failed entries in cleanup even without a finished class video", () => {
+  assert.equal(isRecordingCleanupCandidate({
+    ended: false,
+    recordingStatus: "failed",
+    inTrash: false,
+    purgeStarted: true,
+    legacyUnavailable: false,
+    unidentifiedAsset: false,
+    assetExists: null,
+    videoRouteWorks: false,
+    videoRouteStatus: 404,
+  }), true);
+  assert.equal(isRecordingCleanupCandidate({
+    ended: false,
+    recordingStatus: "failed",
+    inTrash: false,
+    purgeStarted: false,
+    legacyUnavailable: false,
+    unidentifiedAsset: true,
+    assetExists: null,
+    videoRouteWorks: false,
+    videoRouteStatus: 404,
+  }), false);
+});
+
+test("allows failed recordings without a finished class to move to Trash", async () => {
   let statement = "";
   const result = await moveRecordingToTrash({
     async query(sql) {
       statement = sql;
-      return { rows: [{ id: sessionId }] };
+      return { rows: [{ id: sessionId, recording_status: "failed" }] };
     },
   }, sessionId, "admin-id");
 
   assert.equal(result.id, sessionId);
-  assert.match(statement, /session\.ended_at IS NOT NULL/);
+  assert.match(statement, /session\.ended_at IS NOT NULL OR session\.recording_status = 'failed'/);
+  assert.match(statement, /session\.recording_purge_started_at IS NULL OR session\.recording_status = 'failed'/);
   assert.match(statement, /session\.recording_status <> 'recording'/);
 });
 
@@ -248,6 +369,43 @@ test("permanently deletes failed recording assets from both dashboards", async (
   assert.ok(statements.some((sql) => sql.includes("recording_hidden_from_admin_at")));
   assert.ok(statements.some((sql) => sql.includes("recording_hidden_from_teacher_at")));
   assert.ok(!statements.some((sql) => /^\s*DELETE FROM tgf_live_sessions/i.test(sql)));
+});
+
+test("checks the expected recording asset when a failed entry has no saved asset ID", async () => {
+  let deletedAssets = [];
+  const client = {
+    async query(sql) {
+      if (sql.includes("SELECT session.id, session.recording_status")) {
+        return {
+          rows: [{
+            id: sessionId,
+            recording_status: "failed",
+            recording_url: "",
+            cloudinary_public_id: "",
+            teacher_id: "teacher-id",
+            title: "Software Engineering · Nov 24, 2026",
+          }],
+        };
+      }
+      if (sql.includes("SELECT part.cloudinary_public_id")) return { rows: [] };
+      if (sql.includes("recording_purge_started_at IS NOT NULL")) {
+        return { rows: [{ id: sessionId }] };
+      }
+      return { rows: [] };
+    },
+    release() {},
+  };
+
+  await permanentlyDeleteFailedRecording(
+    { connect: async () => client },
+    sessionId,
+    async (publicIds) => {
+      deletedAssets = publicIds;
+      return { deletedPublicIds: publicIds, notFoundPublicIds: [], skippedPublicIds: [] };
+    },
+  );
+
+  assert.deepEqual(deletedAssets, [`tgfvp/recordings/${sessionId}`]);
 });
 
 test("keeps failed permanent deletions in Trash and prevents restore", async () => {

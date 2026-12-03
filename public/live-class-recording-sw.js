@@ -187,6 +187,17 @@ async function notifyClients(type, sessionId, details = {}) {
   for (const client of windows) client.postMessage({ type, sessionId, ...details });
 }
 
+async function scheduleBackgroundRetry(sessionId, retryAt) {
+  if (!self.registration.sync) return;
+  const delay = Math.max(1000, Math.min(30_000, retryAt - Date.now()));
+  await new Promise((resolve) => setTimeout(resolve, delay));
+  try {
+    await self.registration.sync.register(SYNC_TAG);
+  } catch {
+    console.warn("[live-class-recording] background retry could not be scheduled", sessionId);
+  }
+}
+
 function getRecordingMetrics(session, totalBytes) {
   return {
     totalBytes,
@@ -402,9 +413,10 @@ async function uploadSession(sessionId, force = false) {
       }).catch(() => undefined);
     }
     await notifyClients("recording-upload-failed", sessionId, {
-      message: "The recording upload failed. Saved chunks are retained in this browser.",
+      message: "The recording couldn't be uploaded. It remains saved on this device.",
       retryAt,
     });
+    if (session && retryAt) await scheduleBackgroundRetry(sessionId, retryAt);
     throw error;
   } finally {
     await updateSession(sessionId, { uploadLeaseUntil: 0 }).catch(() => undefined);
