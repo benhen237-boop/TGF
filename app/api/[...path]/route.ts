@@ -163,19 +163,19 @@ interface ProgrammeRow {
   registration_fee?: string;
   total_fee?: string;
   payment_instructions?: string;
-  payment_installments?: Array<{
-    id?: string;
   current_payment_plan_version_id?: string | null;
   payment_plan_version_id?: string | null;
+  payment_installments?: Array<{
+    id?: string;
     sequence_number: number;
     label: string;
     amount: string | number;
     due_days_after_enrollment: number | null;
     payment_category: string;
-  }>;
-}
     window_start_date?: string | null;
     window_end_date?: string | null;
+  }>;
+}
 
 interface ModuleRow {
   id: string;
