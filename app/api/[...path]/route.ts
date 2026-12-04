@@ -4,6 +4,7 @@ import path from "node:path";
 import { after } from "next/server";
 import { Pool } from "pg";
 import type { PoolClient } from "pg";
+import { normalizePostgresConnectionString } from "../../../server/database-connection.js";
 import { validateLocation } from "../../../server/location-validation.js";
 import {
   generateTemporaryPassword,
@@ -283,7 +284,7 @@ const globalForPg = globalThis as typeof globalThis & { tgfPool?: Pool };
 const pool =
   globalForPg.tgfPool ??
   new Pool({
-    connectionString: process.env.DATABASE_URL,
+    connectionString: normalizePostgresConnectionString(process.env.DATABASE_URL),
     max: 25,
     connectionTimeoutMillis: 10_000,
   });

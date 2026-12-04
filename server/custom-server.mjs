@@ -2,6 +2,7 @@ import "dotenv/config";
 import http from "node:http";
 import next from "next";
 import pg from "pg";
+import { normalizePostgresConnectionString } from "./database-connection.js";
 import { purgeExpiredRecordingTrash } from "./recording-trash.js";
 
 const dev = process.env.NODE_ENV !== "production";
@@ -11,7 +12,7 @@ const app = next({ dev, hostname, port });
 const handle = app.getRequestHandler();
 const { Pool } = pg;
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
+  connectionString: normalizePostgresConnectionString(process.env.DATABASE_URL),
   max: 10,
   connectionTimeoutMillis: 10_000,
 });
