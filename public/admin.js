@@ -282,6 +282,7 @@ function setDashboardView(viewName) {
   if (viewName === "enrollments") void loadEnrollments();
   if (viewName === "payments") void loadPayments();
   if (viewName === "materials") void loadLearningMaterials();
+  if (viewName === "learning") void loadProgrammes();
   if (viewName === "timetables") void loadAdminTimetables();
   if (viewName === "teacher-profiles") void loadAdminTeacherProfiles();
   if (viewName === "attendance") void loadAdminActivity();
