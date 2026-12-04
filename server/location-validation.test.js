@@ -122,6 +122,15 @@ test("verifies private Cloudinary uploads without relying on raw asset format me
   );
   assert.deepEqual(
     getPrivateCloudinaryUploadMismatches({
+      public_id: "account-root/tgfvp/private/payment-proofs/student/file.png",
+      resource_type: "raw",
+      type: "authenticated",
+      bytes: 42,
+    }, "tgfvp/private/payment-proofs/student/file.png", 42),
+    [],
+  );
+  assert.deepEqual(
+    getPrivateCloudinaryUploadMismatches({
       public_id: "unexpected",
       resource_type: "raw",
       type: "upload",

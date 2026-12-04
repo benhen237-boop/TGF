@@ -39,8 +39,11 @@ export function getPrivateFileType(extension, contentType, header, allowMedia = 
 }
 
 export function getPrivateCloudinaryUploadMismatches(result, publicId, fileSize) {
+  const uploadedPublicId = typeof result.public_id === "string" ? result.public_id : "";
+  const publicIdMatches = Boolean(publicId) &&
+    (uploadedPublicId === publicId || uploadedPublicId.endsWith(`/${publicId}`));
   return [
-    result.public_id !== publicId && "public_id",
+    !publicIdMatches && "public_id",
     result.resource_type !== "raw" && "resource_type",
     result.type !== "authenticated" && "type",
     Number(result.bytes) !== fileSize && "bytes",

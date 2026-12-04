@@ -3223,20 +3223,22 @@ async function uploadPrivateCloudinaryFile(
       "The storage service could not store this file. Check the server configuration and try again.",
     ), { status: 503 });
   }
+  const uploadedPublicId = typeof result.public_id === "string" ? result.public_id : "";
   const metadataErrors = getPrivateCloudinaryUploadMismatches(result, publicId, file.size);
   if (metadataErrors.length) {
     safeLogFailure(
       "Private Cloudinary upload validation",
       Object.assign(new Error("Unexpected asset metadata"), { code: metadataErrors.join("_") }),
     );
-    if (result.public_id === publicId && result.type === "authenticated" && result.resource_type === "raw") {
-      await destroyPrivateCloudinaryAsset(publicId);
+    if (!metadataErrors.includes("public_id") &&
+        result.type === "authenticated" && result.resource_type === "raw") {
+      await destroyPrivateCloudinaryAsset(uploadedPublicId);
     }
     throw Object.assign(new Error(
       `The uploaded file could not be verified (${metadataErrors.join(", ")}). Please try again.`,
     ), { status: 503 });
   }
-  return { publicId, format };
+  return { publicId: uploadedPublicId, format };
 }
 
 async function destroyPrivateCloudinaryAsset(publicId: string): Promise<boolean> {
