@@ -42,7 +42,13 @@ export function extractGeminiOutputText(value) {
   return "";
 }
 
-async function createGeminiInput(filename, sourceBytes, prompt) {
+async function createGeminiInput(filename, sourceBytes, prompt, sourceText) {
+  if (typeof sourceText === "string" && sourceText.trim()) {
+    return [{
+      type: "text",
+      text: `${prompt}\n\nAssigned source material:\n${sourceText}`,
+    }];
+  }
   const extension = path.extname(filename).toLowerCase();
   if (extension === ".pdf") {
     return [
@@ -251,6 +257,7 @@ export async function deleteGeminiFile({ apiKey, name }) {
  *   model: string;
  *   filename: string;
  *   sourceBytes?: Buffer;
+ *   sourceText?: string;
  *   videoUri?: string;
  *   videoMimeType?: string;
  *   prompt: string;
@@ -264,7 +271,12 @@ export async function generateGeminiCurriculum(options) {
       { type: "video", uri: options.videoUri, mime_type: options.videoMimeType },
       { type: "text", text: options.prompt },
     ]
-    : await createGeminiInput(options.filename, options.sourceBytes, options.prompt);
+    : await createGeminiInput(
+      options.filename,
+      options.sourceBytes,
+      options.prompt,
+      options.sourceText,
+    );
   let response;
   try {
     response = await fetch(GEMINI_INTERACTIONS_URL, {

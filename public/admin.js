@@ -1237,6 +1237,13 @@ function renderCurriculumDraft(curriculum, editable = false) {
       "The platform could not extract text from this source. It created a five-day page schedule where page information was available. Review every daily assignment against the original before approving.",
     ));
   }
+  if (curriculum?.sourceContentWarning) {
+    preview.append(makeTag(
+      "p",
+      "material-ai-message is-wide is-warning",
+      curriculum.sourceContentWarning,
+    ));
+  }
   for (const [moduleIndex, module] of (curriculum?.modules || []).entries()) {
     const moduleDetails = makeTag("details", "course-draft-module");
     moduleDetails.append(makeTag("summary", "", `Module ${moduleIndex + 1}: ${module.title}`));

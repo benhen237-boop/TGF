@@ -20,6 +20,21 @@ function validModule() {
   };
 }
 
+function validModuleWithDailyLessons(moduleIndex) {
+  const module = validModule();
+  module.title = `Module ${moduleIndex + 1}`;
+  module.weeks = module.weeks.map((week, weekIndex) => ({
+    ...week,
+    days: Array.from({ length: 5 }, (_, dayIndex) => ({
+      dayNumber: dayIndex + 1,
+      title: `Day ${dayIndex + 1}`,
+      learningObjectives: "Explain the source concepts and apply them in practice.",
+      contentOutline: `Module ${moduleIndex + 1}, week ${weekIndex + 1}, day ${dayIndex + 1}: review a source concept, practise it, and complete an applied activity.`,
+    })),
+  }));
+  return module;
+}
+
 test("accepts and normalizes a curriculum with the requested module count", () => {
   const result = validateGeneratedCurriculum({
     modules: [{ ...validModule(), title: "  Foundations  " }],
@@ -41,6 +56,27 @@ test("rejects a generated curriculum with the wrong number of modules or weeks",
     }, 1).error,
     /four weekly blocks/,
   );
+});
+
+test("validates exact four-week and twenty-day structures at 1, 3, and 8 modules", () => {
+  for (const moduleCount of [1, 3, 8]) {
+    const result = validateGeneratedCurriculum({
+      modules: Array.from({ length: moduleCount }, (_, index) =>
+        validModuleWithDailyLessons(index)),
+    }, moduleCount, true);
+
+    assert.equal(result.error, undefined);
+    assert.equal(result.curriculum.modules.length, moduleCount);
+    assert.equal(
+      result.curriculum.modules.reduce((total, module) => total + module.weeks.length, 0),
+      moduleCount * 4,
+    );
+    assert.equal(
+      result.curriculum.modules.reduce((total, module) =>
+        total + module.weeks.reduce((weekTotal, week) => weekTotal + week.days.length, 0), 0),
+      moduleCount * 20,
+    );
+  }
 });
 
 test("recommends one module per video hour, capped at eight", () => {
@@ -100,6 +136,16 @@ test("preserves five ordered study days and the source extraction warning", () =
     validateGeneratedCurriculum({ modules: [module] }, 1).error,
     /must contain five study days/,
   );
+});
+
+test("preserves a short-source warning in the validated draft", () => {
+  const warning = "The source content is short for 1 module. Review the draft carefully.";
+  const result = validateGeneratedCurriculum({
+    sourceContentWarning: warning,
+    modules: [validModule()],
+  }, 1);
+
+  assert.equal(result.curriculum.sourceContentWarning, warning);
 });
 
 test("requires complete daily lesson details when generating a course submission", () => {

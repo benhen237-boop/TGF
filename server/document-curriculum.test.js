@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   buildDocumentCurriculum,
   buildDocumentCurriculumFromSections,
+  splitDocumentSectionsByModule,
 } from "./document-curriculum.js";
 
 function sourceSections(count) {
@@ -35,6 +36,20 @@ function createPdf(text) {
   chunks.push(`trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`);
   return Buffer.from(chunks.join(""));
 }
+
+test("splits extracted source into ordered module sections", () => {
+  const { chunks, wordCount } = splitDocumentSectionsByModule([
+    { pageNumber: 1, text: "First page opening." },
+    { pageNumber: 2, text: "Second page middle." },
+    { pageNumber: 3, text: "Third page ending." },
+  ], 3);
+
+  assert.equal(wordCount, 9);
+  assert.equal(chunks.length, 3);
+  assert.match(chunks[0], /First page opening/);
+  assert.match(chunks[1], /Second page middle/);
+  assert.match(chunks[2], /Third page ending/);
+});
 
 test("distributes source pages into four weeks and five ordered days per week", () => {
   const curriculum = buildDocumentCurriculumFromSections({

@@ -73,13 +73,22 @@ function createFileInput(filename, sourceBytes) {
  *   model: string;
  *   filename: string;
  *   sourceBytes: Buffer;
+ *   sourceText?: string;
  *   prompt: string;
  *   responseSchema: Record<string, unknown>;
  * }} options
  * @returns {Promise<unknown>}
  */
 export async function generateOpenAICurriculum(options) {
-  const fileInput = createFileInput(options.filename, options.sourceBytes);
+  const content = typeof options.sourceText === "string" && options.sourceText.trim()
+    ? [{
+      type: "input_text",
+      text: `${options.prompt}\n\nAssigned source material:\n${options.sourceText}`,
+    }]
+    : [
+      createFileInput(options.filename, options.sourceBytes),
+      { type: "input_text", text: options.prompt },
+    ];
   let response;
   try {
     response = await fetch(OPENAI_RESPONSES_URL, {
@@ -94,10 +103,7 @@ export async function generateOpenAICurriculum(options) {
         max_output_tokens: MAX_OUTPUT_TOKENS,
         input: [{
           role: "user",
-          content: [
-            fileInput,
-            { type: "input_text", text: options.prompt },
-          ],
+          content,
         }],
         text: {
           format: {

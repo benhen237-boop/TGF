@@ -59,6 +59,29 @@ test("sends a complete PDF and strict curriculum schema to OpenAI", async (t) =>
   });
 });
 
+test("sends only the assigned source section when available", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  let requestOptions;
+  globalThis.fetch = async (_url, fetchOptions) => {
+    requestOptions = fetchOptions;
+    return new Response(JSON.stringify({ output_text: '{"modules":[]}' }), { status: 200 });
+  };
+
+  await generateOpenAICurriculum({
+    ...options,
+    sourceText: "Assigned page one material.",
+  });
+
+  const body = JSON.parse(requestOptions.body);
+  assert.deepEqual(body.input[0].content, [{
+    type: "input_text",
+    text: "Create a curriculum.\n\nAssigned source material:\nAssigned page one material.",
+  }]);
+});
+
 test("sends DOCX documents using the OpenAI-supported document MIME type", async (t) => {
   const originalFetch = globalThis.fetch;
   t.after(() => {

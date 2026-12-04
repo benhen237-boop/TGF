@@ -14,8 +14,8 @@ const DAY_ACTIVITIES = [
 ];
 const EXTRACTION_WARNING = "Automatic text extraction could not read this source. Daily assignments are study guidance; use the assigned pages in the original document for the lesson content.";
 
-function curriculumError(message, status) {
-  return Object.assign(new Error(message), { status });
+function curriculumError(message, status, details = {}) {
+  return Object.assign(new Error(message), { status, ...details });
 }
 
 function cleanText(value) {
@@ -516,15 +516,7 @@ export async function buildDocumentCurriculum({
   documentTitle,
   moduleCount,
 }) {
-  const extension = path.extname(filename).toLowerCase();
-  let extracted;
-  if (extension === ".pdf") {
-    extracted = await extractPdfSections(sourceBytes);
-  } else if (extension === ".docx") {
-    extracted = await extractDocxSections(sourceBytes);
-  } else {
-    throw curriculumError("Document curricula are available for PDF and DOCX files only.", 400);
-  }
+  const extracted = await extractDocumentSections({ filename, sourceBytes });
 
   return buildDocumentCurriculumFromSections({
     documentTitle,
@@ -533,4 +525,46 @@ export async function buildDocumentCurriculum({
     sections: extracted.sections,
     sourceExtractionFallback: extracted.sourceExtractionFallback,
   });
+}
+
+export async function extractDocumentSections({ filename, sourceBytes }) {
+  const extension = path.extname(filename).toLowerCase();
+  if (extension === ".pdf") return extractPdfSections(sourceBytes);
+  if (extension === ".docx") return extractDocxSections(sourceBytes);
+  throw curriculumError("Document curricula are available for PDF and DOCX files only.", 400);
+}
+
+export function splitDocumentSectionsByModule(sections, moduleCount) {
+  if (!Array.isArray(sections) || !Number.isInteger(moduleCount) || moduleCount < 1) {
+    return { chunks: [], wordCount: 0 };
+  }
+  const sourceText = sections.map((section) =>
+    typeof section.text === "string" ? section.text : "").filter(Boolean).join("\n\n").trim();
+  const text = sections.map((section) => [
+    Number.isInteger(section.pageNumber) ? `Source page ${section.pageNumber}.` : "",
+    typeof section.text === "string" ? section.text : "",
+  ].filter(Boolean).join("\n")).filter(Boolean).join("\n\n").trim();
+  if (text.length > MAX_SOURCE_CHARACTERS) {
+    throw curriculumError("This document contains too much text to draft in one curriculum.", 413, {
+      failureKind: "unreadable",
+      providerCode: "source_too_large",
+    });
+  }
+  const wordCount = sourceText.match(/\S+/g)?.length || 0;
+  const words = text.match(/\S+/g) || [];
+  if (!wordCount) return { chunks: [], wordCount: 0 };
+  if (wordCount < moduleCount) {
+    return { chunks: Array.from({ length: moduleCount }, () => text), wordCount };
+  }
+
+  const chunks = [];
+  let offset = 0;
+  for (let moduleIndex = 0; moduleIndex < moduleCount; moduleIndex += 1) {
+    const remainingWords = words.length - offset;
+    const remainingModules = moduleCount - moduleIndex;
+    const chunkSize = Math.ceil(remainingWords / remainingModules);
+    chunks.push(words.slice(offset, offset + chunkSize).join(" "));
+    offset += chunkSize;
+  }
+  return { chunks, wordCount };
 }

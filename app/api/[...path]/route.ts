@@ -53,8 +53,9 @@ import {
   validateGeneratedCurriculum,
 } from "../../../server/course-curriculum.js";
 import {
+  generateWithCurriculumProviderFallback,
   getCurriculumProviderConfiguration,
-  selectCurriculumProvider,
+  getCurriculumProviderCandidates,
 } from "../../../server/ai-config.js";
 import { validatePublicSubmission } from "../../../server/public-submissions-validation.js";
 import {
@@ -64,6 +65,8 @@ import {
 import type { CorporateContent } from "../../../server/corporate-content-validation.js";
 import {
   buildDocumentCurriculum,
+  extractDocumentSections,
+  splitDocumentSectionsByModule,
 } from "../../../server/document-curriculum.js";
 import {
   generateOpenAICurriculum,
@@ -317,11 +320,15 @@ function jsonResponse(
   });
 }
 
-function safeLogFailure(operation: string, error: unknown): void {
+function safeLogFailure(operation: string, error: unknown, referenceCode?: string): void {
   const code =
     error && typeof error === "object" && "code" in error
       ? String((error as { code?: unknown }).code || "unexpected")
       : "unexpected";
+  if (referenceCode) {
+    console.error(`${operation} failed (error code: ${code}).`, { referenceCode });
+    return;
+  }
   console.error(`${operation} failed (error code: ${code}).`);
 }
 
@@ -6307,9 +6314,11 @@ function getCurriculumGenerationMessage(error: unknown, contentType = ""): strin
 }
 
 async function processCourseCurriculumGeneration(submissionId: string, moduleCount: number): Promise<void> {
+  const referenceCode = randomUUID().slice(0, 8).toUpperCase();
   let temporaryGeminiFile: { name: string; uri: string; mimeType: string } | null = null;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let contentType = "";
+  let activeProviderName = "unknown";
   try {
     const config = getCurriculumProviderConfiguration();
     await ensureSchema();
@@ -6346,15 +6355,14 @@ async function processCourseCurriculumGeneration(submissionId: string, moduleCou
 
     const isVideo = contentType.startsWith("video/");
     const isImage = contentType.startsWith("image/");
-    const provider = selectCurriculumProvider({
+    const providers = getCurriculumProviderCandidates({
       isVideo,
       openAiApiKey: config.openAiApiKey,
       geminiApiKey: config.geminiApiKey,
     });
-    if (!provider) {
+    if (!providers.length) {
       throw curriculumGenerationError("Required AI provider is not configured.", "configuration", "missing_provider_key");
     }
-    const apiKey = provider.apiKey;
     const source = await fetchPrivateCloudinaryAsset(
       submission.cloudinary_public_id,
       submission.cloudinary_format,
@@ -6368,9 +6376,40 @@ async function processCourseCurriculumGeneration(submissionId: string, moduleCou
       throw curriculumGenerationError("The stored source file is empty.", "unreadable", "empty_source");
     }
     const sourceFilename = courseUploadDisplayFilename(submission.title, submission.cloudinary_format);
+    let moduleSourceChunks: string[] | null = null;
+    let moduleSourcePageRanges: Array<[number, number] | null> = [];
+    let sourceWordCount = 0;
+    let sourceExtractionFallback = false;
+    const sourceExtension = path.extname(sourceFilename).toLowerCase();
+    if (!isVideo && !isImage && [".pdf", ".docx"].includes(sourceExtension)) {
+      const extracted = await extractDocumentSections({ filename: sourceFilename, sourceBytes });
+      const split = splitDocumentSectionsByModule(extracted.sections, moduleCount);
+      sourceWordCount = split.wordCount;
+      moduleSourceChunks = split.chunks.length ? split.chunks : null;
+      sourceExtractionFallback = Boolean(extracted.sourceExtractionFallback) || !sourceWordCount;
+      const pageNumbers = extracted.sections
+        .map((section) => {
+          const pageNumber = "pageNumber" in section ? section.pageNumber : null;
+          return typeof pageNumber === "number" ? pageNumber : null;
+        })
+        .filter((pageNumber): pageNumber is number =>
+          pageNumber !== null && Number.isInteger(pageNumber) && pageNumber > 0);
+      moduleSourcePageRanges = Array.from({ length: moduleCount }, (_, moduleIndex) => {
+        const startIndex = Math.floor(moduleIndex * pageNumbers.length / moduleCount);
+        const endIndex = Math.floor((moduleIndex + 1) * pageNumbers.length / moduleCount) - 1;
+        return startIndex <= endIndex && pageNumbers.length
+          ? [pageNumbers[startIndex], pageNumbers[endIndex]]
+          : null;
+      });
+    }
     if (isVideo) {
+      const videoProvider = providers.find((provider) => provider.name === "gemini");
+      if (!videoProvider) {
+        throw curriculumGenerationError("Video drafting is not available.", "configuration", "missing_video_provider");
+      }
+      activeProviderName = videoProvider.name;
       temporaryGeminiFile = await uploadGeminiVideo({
-        apiKey,
+        apiKey: videoProvider.apiKey,
         filename: sourceFilename,
         mimeType: contentType,
         sourceBytes,
@@ -6382,7 +6421,7 @@ async function processCourseCurriculumGeneration(submissionId: string, moduleCou
         ? "Review the entire uploaded course video, including spoken explanations, on-screen text, demonstrations, and examples."
         : isImage
           ? "Inspect the uploaded course image, including visible text, diagrams, and examples."
-          : "Read the entire uploaded document, including all pages, headings, tables, examples, and procedures.",
+          : "Use the assigned source segment for this module. The document is divided in original reading order.",
       isVideo && submission.duration_seconds
         ? `The video is ${submission.duration_seconds} seconds long.`
         : "",
@@ -6414,49 +6453,52 @@ async function processCourseCurriculumGeneration(submissionId: string, moduleCou
     }
 
     for (let index = partial.length; index < moduleCount; index += 1) {
-      const prompt = `${promptPrefix}\nGenerate module ${index + 1} of ${moduleCount}. Cover its next portion of the source without duplicating previous modules.`;
-      let generatedModule: GeneratedCurriculumDraft["modules"][number] | null = null;
-      let lastError: unknown = null;
-      for (let attempt = 1; attempt <= 3; attempt += 1) {
-        try {
-          const generated = provider.name === "gemini"
-            ? await generateGeminiCurriculum({
-              apiKey,
-              model: config.geminiModel,
-              filename: sourceFilename,
-              videoUri: temporaryGeminiFile?.uri,
-              videoMimeType: temporaryGeminiFile?.mimeType,
-              prompt,
-              responseSchema: generatedCurriculumSchema,
-            })
-            : await generateOpenAICurriculum({
-              apiKey,
-              model: config.openAiModel,
-              filename: sourceFilename,
-              sourceBytes,
-              prompt,
-              responseSchema: generatedCurriculumSchema,
-            });
-          const validated = validateGeneratedCurriculum(generated, 1, true);
-          if (validated.error || !validated.curriculum) {
-            throw curriculumGenerationError(
-              validated.error || "Generated module structure is incomplete.",
-              "temporary",
-              "invalid_curriculum_structure",
-            );
-          }
-          generatedModule = validated.curriculum.modules[0];
-          break;
-        } catch (error) {
-          lastError = error;
-          const failureKind = error && typeof error === "object" && "failureKind" in error
-            ? String((error as { failureKind: unknown }).failureKind)
-            : "";
-          if (failureKind === "configuration" || failureKind === "unreadable" || attempt === 3) break;
-          await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+      const pageRange = moduleSourcePageRanges[index];
+      const moduleSource = moduleSourceChunks?.[index];
+      const sourceInstruction = moduleSource
+        ? "Use only the ordered source segment supplied for this module."
+        : pageRange
+          ? `The original PDF is attached. For this module, focus on source pages ${pageRange[0]}-${pageRange[1]}.`
+          : "Use the attached source and continue in order without duplicating earlier modules.";
+      const prompt = [
+        promptPrefix,
+        `Generate module ${index + 1} of ${moduleCount}. ${sourceInstruction}`,
+        "If this segment has little material, expand it with suitable practice and application while staying faithful to the source.",
+      ].join("\n");
+      const generatedModule = await generateWithCurriculumProviderFallback(
+        providers,
+        async (provider) => {
+        activeProviderName = provider.name;
+        const generated = provider.name === "gemini"
+          ? await generateGeminiCurriculum({
+            apiKey: provider.apiKey,
+            model: config.geminiModel,
+            filename: sourceFilename,
+            videoUri: temporaryGeminiFile?.uri,
+            videoMimeType: temporaryGeminiFile?.mimeType,
+            sourceText: moduleSource,
+            prompt,
+            responseSchema: generatedCurriculumSchema,
+          })
+          : await generateOpenAICurriculum({
+            apiKey: provider.apiKey,
+            model: config.openAiModel,
+            filename: sourceFilename,
+            sourceBytes,
+            sourceText: moduleSource,
+            prompt,
+            responseSchema: generatedCurriculumSchema,
+          });
+        const validated = validateGeneratedCurriculum(generated, 1, true);
+        if (validated.error || !validated.curriculum) {
+          throw curriculumGenerationError(
+            validated.error || "Generated module structure is incomplete.",
+            "temporary",
+            "invalid_curriculum_structure",
+          );
         }
-      }
-      if (!generatedModule) throw lastError || curriculumGenerationError("Module generation failed.", "temporary");
+        return validated.curriculum.modules[0];
+      });
       partial.push(generatedModule);
       await pool.query(
         `UPDATE tgf_course_submissions
@@ -6467,7 +6509,15 @@ async function processCourseCurriculumGeneration(submissionId: string, moduleCou
       );
     }
 
-    const validated = validateGeneratedCurriculum({ modules: partial }, moduleCount, true);
+    const sourceContentWarning = sourceWordCount > 0 &&
+      sourceWordCount / (moduleCount * 20) < 20
+      ? `The source content is short for ${moduleCount} modules. Review the draft carefully.`
+      : undefined;
+    const validated = validateGeneratedCurriculum({
+      modules: partial,
+      ...(sourceExtractionFallback ? { sourceExtractionFallback: true } : {}),
+      ...(sourceContentWarning ? { sourceContentWarning } : {}),
+    }, moduleCount, true);
     if (validated.error || !validated.curriculum) {
       throw curriculumGenerationError(
         validated.error || "The completed curriculum is invalid.",
@@ -6497,7 +6547,9 @@ async function processCourseCurriculumGeneration(submissionId: string, moduleCou
         ? String((error as { code: unknown }).code)
         : "unclassified";
     console.error("AI course curriculum generation failed.", {
+      referenceCode,
       failureKind,
+      provider: activeProviderName,
       providerStatus,
       providerCode: /^[a-z0-9_.-]{1,80}$/i.test(providerCode) ? providerCode : "unclassified",
     });
@@ -6507,10 +6559,10 @@ async function processCourseCurriculumGeneration(submissionId: string, moduleCou
          SET review_status = 'pending', generation_error = $2,
              generation_heartbeat_at = NULL, updated_at = NOW()
          WHERE id = $1 AND review_status = 'generating'`,
-        [submissionId, getCurriculumGenerationMessage(error, contentType)],
+        [submissionId, `${getCurriculumGenerationMessage(error, contentType)} Reference: ${referenceCode}.`],
       );
     } catch (updateError) {
-      safeLogFailure("AI curriculum job status update", updateError);
+      safeLogFailure("AI curriculum job status update", updateError, referenceCode);
     }
   } finally {
     if (heartbeatTimer) clearInterval(heartbeatTimer);
@@ -6533,8 +6585,11 @@ async function generateCourseCurriculum(submissionId: string, request: Request):
   }
   const config = getCurriculumProviderConfiguration();
   if (!config.openAiApiKey && !config.geminiApiKey) {
-    console.error("AI drafting is not configured: OPENAI_API_KEY and GEMINI_API_KEY are absent from the server environment.");
-    return jsonResponse(503, { error: "AI drafting is not set up on the server." });
+    const referenceCode = randomUUID().slice(0, 8).toUpperCase();
+    console.error("AI drafting is not configured.", { referenceCode });
+    return jsonResponse(503, {
+      error: `AI drafting is not set up on the server. Reference: ${referenceCode}.`,
+    });
   }
   try {
     await ensureSchema();
@@ -6561,13 +6616,17 @@ async function generateCourseCurriculum(submissionId: string, request: Request):
     after(() => processCourseCurriculumGeneration(submissionId, moduleCount));
     return jsonResponse(202, { jobStarted: true, reviewStatus: "generating", moduleCount });
   } catch (error) {
-    safeLogFailure("Course curriculum generation setup", error);
-    return jsonResponse(503, { error: "We couldn't generate the draft right now. Please try again in a minute." });
+    const referenceCode = randomUUID().slice(0, 8).toUpperCase();
+    safeLogFailure("Course curriculum generation setup", error, referenceCode);
+    return jsonResponse(503, {
+      error: `We couldn't generate the draft right now. Please try again in a minute. Reference: ${referenceCode}.`,
+    });
   }
 }
 
 type GeneratedCurriculumDraft = {
   sourceExtractionFallback?: boolean;
+  sourceContentWarning?: string;
   modules: Array<{
     title: string;
     description: string;

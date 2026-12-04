@@ -23,6 +23,9 @@
     scheduleRefreshTimer: 0,
     attendanceRetryAt: 0,
     attendanceRetryDelay: 15000,
+    attendanceRetryAttempts: 0,
+    attendancePollingStopped: false,
+    attendanceResumeTimer: 0,
     attendanceRequestInFlight: false,
     attendanceWeeks: null,
     attendanceLoadFailed: false,
@@ -1185,11 +1188,19 @@
           state.attendanceWeeks = attendanceResult.weeks;
           state.attendanceLoadFailed = false;
           state.attendanceRetryDelay = 15000;
+          state.attendanceRetryAttempts = 0;
+          state.attendancePollingStopped = false;
           state.attendanceRetryAt = 0;
         } catch {
           state.attendanceLoadFailed = true;
-          state.attendanceRetryAt = Date.now() + state.attendanceRetryDelay;
-          state.attendanceRetryDelay = Math.min(state.attendanceRetryDelay * 2, 5 * 60 * 1000);
+          state.attendanceRetryAttempts += 1;
+          if (state.attendanceRetryAttempts >= 5) {
+            state.attendancePollingStopped = true;
+            state.attendanceRetryAt = Number.POSITIVE_INFINITY;
+          } else {
+            state.attendanceRetryAt = Date.now() + state.attendanceRetryDelay;
+            state.attendanceRetryDelay = Math.min(state.attendanceRetryDelay * 2, 5 * 60 * 1000);
+          }
           if (state.attendanceWeeks === null) state.attendanceWeeks = [];
         } finally {
           state.attendanceRequestInFlight = false;
@@ -1233,6 +1244,19 @@
       if (attendance) setEmpty(attendance, error.message);
       weeklyAttendanceLists.forEach((list) => setEmpty(list, error.message));
     }
+  }
+
+  function resumeAttendancePolling() {
+    if (!state.attendancePollingStopped || !state.account || document.visibilityState === "hidden") return;
+    state.attendancePollingStopped = false;
+    state.attendanceRetryAttempts = 0;
+    state.attendanceRetryDelay = 15000;
+    state.attendanceRetryAt = 0;
+    window.clearTimeout(state.attendanceResumeTimer);
+    state.attendanceResumeTimer = window.setTimeout(() => {
+      state.attendanceResumeTimer = 0;
+      if (state.account && document.visibilityState !== "hidden") void loadSchedule();
+    }, 0);
   }
 
   function renderWeeklyAttendance(list, weeks, includeStudent, temporarilyUnavailable = false) {
@@ -1945,6 +1969,10 @@
       state.attendanceLoadFailed = false;
       state.attendanceRetryAt = 0;
       state.attendanceRetryDelay = 15000;
+      state.attendanceRetryAttempts = 0;
+      state.attendancePollingStopped = false;
+      window.clearTimeout(state.attendanceResumeTimer);
+      state.attendanceResumeTimer = 0;
       state.stream?.close();
       setStatus(document.querySelector("[data-user-theme-status]"), "");
       window.clearInterval(state.refreshTimer);
@@ -1953,6 +1981,8 @@
       state.countdownTimer = 0;
       state.serverNow = 0;
     });
+    window.addEventListener("focus", resumeAttendancePolling);
+    document.addEventListener("visibilitychange", resumeAttendancePolling);
     if (document.querySelector("#dashboard-panel") && !document.querySelector("#dashboard-panel").hidden) {
       void request("/api/admin/session").then((result) => {
         if (result.authenticated) return activate({ role: "administrator" });

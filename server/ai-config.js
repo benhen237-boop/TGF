@@ -10,11 +10,47 @@ export function getCurriculumProviderConfiguration() {
   };
 }
 
-export function selectCurriculumProvider({ isVideo, openAiApiKey, geminiApiKey }) {
+export function getCurriculumProviderCandidates({ isVideo, openAiApiKey, geminiApiKey }) {
   if (isVideo) {
-    return geminiApiKey ? { name: "gemini", apiKey: geminiApiKey } : null;
+    return geminiApiKey ? [{ name: "gemini", apiKey: geminiApiKey }] : [];
   }
-  if (openAiApiKey) return { name: "openai", apiKey: openAiApiKey };
-  if (geminiApiKey) return { name: "gemini", apiKey: geminiApiKey };
-  return null;
+  return [
+    ...(openAiApiKey ? [{ name: "openai", apiKey: openAiApiKey }] : []),
+    ...(geminiApiKey ? [{ name: "gemini", apiKey: geminiApiKey }] : []),
+  ];
+}
+
+export function selectCurriculumProvider(configuration) {
+  return getCurriculumProviderCandidates(configuration)[0] || null;
+}
+
+/**
+ * @template T
+ * @param {Array<{name: string, apiKey: string}>} providers
+ * @param {(provider: {name: string, apiKey: string}) => Promise<T>} generate
+ * @returns {Promise<T>}
+ */
+export async function generateWithCurriculumProviderFallback(providers, generate) {
+  if (!providers.length) throw new Error("No curriculum provider is configured.");
+
+  let providerIndex = 0;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      return await generate(providers[providerIndex]);
+    } catch (error) {
+      const failureKind = error && typeof error === "object" && "failureKind" in error
+        ? String(error.failureKind)
+        : "";
+      if (providerIndex + 1 < providers.length &&
+          (failureKind === "configuration" || attempt === 1)) {
+        providerIndex += 1;
+        continue;
+      }
+      if (failureKind === "configuration" || failureKind === "unreadable" || attempt === 3) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+    }
+  }
+  throw new Error("Curriculum generation did not complete.");
 }

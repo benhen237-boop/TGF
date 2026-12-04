@@ -28,6 +28,11 @@ export function validateGeneratedCurriculum(value, expectedModuleCount, requireD
       typeof value.sourceExtractionFallback !== "boolean") {
     return { error: "The generated draft has invalid source extraction status." };
   }
+  if (value.sourceContentWarning !== undefined &&
+      (typeof value.sourceContentWarning !== "string" ||
+       value.sourceContentWarning.trim().length > 300)) {
+    return { error: "The generated draft has an invalid source-content warning." };
+  }
 
   const modules = [];
   for (const [moduleIndex, module] of value.modules.entries()) {
@@ -136,6 +141,9 @@ export function validateGeneratedCurriculum(value, expectedModuleCount, requireD
   return {
     curriculum: {
       ...(value.sourceExtractionFallback ? { sourceExtractionFallback: true } : {}),
+      ...(value.sourceContentWarning
+        ? { sourceContentWarning: value.sourceContentWarning.trim() }
+        : {}),
       modules,
     },
   };
