@@ -880,7 +880,9 @@
   async function reviewTimetable(timetable, action) {
     let reason = "";
     if (action === "reject") {
-      const answer = window.prompt(`Why are you declining the ${timetable.programmeTitle} timetable? (Optional)`);
+      const answer = await window.tgfDialogs.prompt(
+        `Why are you declining the ${timetable.programmeTitle} timetable? (Optional)`,
+      );
       if (answer === null) return;
       reason = answer.trim();
     }
@@ -900,9 +902,9 @@
   }
 
   async function trashTimetable(timetable) {
-    if (!window.confirm(
+    if (!(await window.tgfDialogs.confirm(
       `Move the weekly timetable for "${timetable.programmeTitle}" to recoverable trash?`,
-    )) return;
+    ))) return;
     try {
       await request(`/api/collaboration/timetable/${encodeURIComponent(timetable.id)}`, {
         method: "DELETE",
@@ -1376,9 +1378,9 @@
     deleteButton.type = "button";
     deleteButton.addEventListener("click", async () => {
       if (deleteButton.disabled) return;
-      if (!window.confirm(
+      if (!(await window.tgfDialogs.confirm(
         "Move this class recording to Trash? It will be permanently deleted after 30 days unless restored.",
-      )) return;
+      ))) return;
       deleteButton.disabled = true;
       setRecordingCardNotice(card, "");
       try {
@@ -1563,7 +1565,7 @@
       const renameButton = element("button", "small-action", "Rename");
       renameButton.type = "button";
       renameButton.addEventListener("click", async () => {
-        const title = window.prompt("Recording title", item.title || "");
+        const title = await window.tgfDialogs.prompt("Recording title", item.title || "");
         if (title === null) return;
         renameButton.disabled = true;
         try {
@@ -1585,7 +1587,7 @@
       deleteButton.type = "button";
       deleteButton.addEventListener("click", async () => {
         if (deleteButton.disabled) return;
-        if (!window.confirm("Delete this recording? An admin can restore it from Trash.")) return;
+        if (!(await window.tgfDialogs.confirm("Delete this recording? An admin can restore it from Trash."))) return;
         deleteButton.disabled = true;
         setRecordingCardNotice(card, "");
         try {
@@ -1645,10 +1647,10 @@
                 showRecordingNotice("No failed, legacy, or missing-video entries are eligible for cleanup.");
                 return;
               }
-              if (!window.confirm(
+              if (!(await window.tgfDialogs.confirm(
                 `Permanently remove ${sessionIds.length} failed, legacy, or missing-video entries? ` +
                 "Any stored files must be verified and deleted; class history and attendance will be kept.",
-              )) return;
+              ))) return;
               const result = await request("/api/collaboration/admin/recording-cleanup", {
                 method: "POST",
                 body: JSON.stringify({ sessionIds }),

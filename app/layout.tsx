@@ -26,6 +26,7 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
         />
       </head>
       <body>
+        <Script src="/ui-dialogs.js" strategy="beforeInteractive" />
         {children}
         <Script src="/language.js" strategy="afterInteractive" />
       </body>

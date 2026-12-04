@@ -1315,7 +1315,7 @@ export default function LiveClassRoom() {
   };
 
   const cancelClass = async () => {
-    if (!info || !window.confirm("Cancel this class for everyone?")) return;
+    if (!info || !(await window.tgfDialogs.confirm("Cancel this class for everyone?"))) return;
     setBusy(true);
     setNotice("");
     try {
@@ -1328,7 +1328,7 @@ export default function LiveClassRoom() {
   };
 
   const endClass = async () => {
-    if (!info || !window.confirm("End this class for everyone?")) return;
+    if (!info || !(await window.tgfDialogs.confirm("End this class for everyone?"))) return;
     setBusy(true);
     setNotice("");
     try {

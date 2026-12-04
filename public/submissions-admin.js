@@ -120,7 +120,7 @@
       remove.className = "small-action small-action-danger";
       remove.textContent = "Delete";
       remove.addEventListener("click", async () => {
-        if (!window.confirm("Delete this submission and any securely stored CV? This cannot be undone.")) return;
+        if (!(await window.tgfDialogs.confirm("Delete this submission and any securely stored CV? This cannot be undone."))) return;
         remove.disabled = true;
         try {
           await request(`/api/admin/public-submissions/${encodeURIComponent(item.id)}`, { method: "DELETE" });

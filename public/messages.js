@@ -507,7 +507,7 @@
   async function selectAdminRecipient(recipient) {
     if (adminState.recipient?.userId !== recipient.userId &&
         (adminCenter.querySelector("[data-message-body]").value.trim() || adminState.pendingFiles.length)) {
-      if (!window.confirm("Discard the unsent message and attachments before changing conversations?")) return;
+      if (!(await window.tgfDialogs.confirm("Discard the unsent message and attachments before changing conversations?"))) return;
       clearDraft(adminCenter, adminState);
     }
     adminState.recipient = recipient;

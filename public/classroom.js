@@ -2005,7 +2005,7 @@ async function submitStudentDailyAnswer(event) {
 async function completeStudentModule() {
   const button = document.querySelector("#complete-module");
   const moduleId = button.dataset.moduleId;
-  if (!moduleId || !window.confirm("Mark this module as complete? Your completion unlocks the next released module.")) {
+  if (!moduleId || !(await window.tgfDialogs.confirm("Mark this module as complete? Your completion unlocks the next released module."))) {
     return;
   }
   button.disabled = true;
@@ -2284,9 +2284,9 @@ function renderCourseSourceContent(source) {
 
 async function deleteTeacherCourseSubmission(submission) {
   const message = document.querySelector("#teacher-course-submission-message");
-  if (!window.confirm(
+  if (!(await window.tgfDialogs.confirm(
     `Delete the uploaded video "${submission.title}"?${submission.reviewStatus === "approved" ? " Its approved course lessons will remain available." : ""}`,
-  )) return;
+  ))) return;
   try {
     await requestJson("/api/teacher/course-submissions", {
       method: "DELETE",
@@ -2344,14 +2344,14 @@ function renderTeacherCapstones(submissions) {
 async function reviewTeacherCapstone(submission, action, button) {
   let feedback = "";
   if (action === "request_changes") {
-    feedback = window.prompt(`What should ${submission.learnerName} change?`) || "";
+    feedback = (await window.tgfDialogs.prompt(`What should ${submission.learnerName} change?`)) || "";
     feedback = feedback.trim();
     if (feedback.length < 5 || feedback.length > 2000) {
       showMessage(document.querySelector("#teacher-capstone-message"),
         "Enter required changes between 5 and 2000 characters.", true);
       return;
     }
-  } else if (!window.confirm(`Approve ${submission.learnerName}'s capstone and unlock the next module?`)) {
+  } else if (!(await window.tgfDialogs.confirm(`Approve ${submission.learnerName}'s capstone and unlock the next module?`))) {
     return;
   }
   button.disabled = true;
@@ -2414,14 +2414,14 @@ function renderTeacherDailyAnswers(submissions) {
 async function reviewTeacherDailyAnswer(submission, action, button) {
   let feedback = "";
   if (action === "request_changes") {
-    feedback = window.prompt(`What should ${submission.learnerName} change in this daily answer?`) || "";
+    feedback = (await window.tgfDialogs.prompt(`What should ${submission.learnerName} change in this daily answer?`)) || "";
     feedback = feedback.trim();
     if (feedback.length < 5 || feedback.length > 2000) {
       showMessage(document.querySelector("#teacher-daily-answer-message"),
         "Enter required changes between 5 and 2000 characters.", true);
       return;
     }
-  } else if (!window.confirm(`Approve this daily answer from ${submission.learnerName}?`)) {
+  } else if (!(await window.tgfDialogs.confirm(`Approve this daily answer from ${submission.learnerName}?`))) {
     return;
   }
   button.disabled = true;
@@ -3168,7 +3168,7 @@ function handleTeacherProfilePhotoChange(event) {
 }
 
 async function cancelTeacherClass(liveClass) {
-  if (!window.confirm(`Cancel ${liveClass.title}?`)) return;
+  if (!(await window.tgfDialogs.confirm(`Cancel ${liveClass.title}?`))) return;
   try {
     await requestJson(`/api/teacher/classes/${encodeURIComponent(liveClass.id)}`, {
       method: "PATCH",
@@ -3653,8 +3653,8 @@ if (isTeacherPage) {
     drawBoard(document.querySelector("#teacher-board-canvas"), activeCanvasState.strokes);
     void saveTeacherBoard();
   });
-  document.querySelector("#board-clear").addEventListener("click", () => {
-    if (!window.confirm("Clear and save the shared classroom whiteboard?")) return;
+  document.querySelector("#board-clear").addEventListener("click", async () => {
+    if (!(await window.tgfDialogs.confirm("Clear and save the shared classroom whiteboard?"))) return;
     activeCanvasState.strokes = [];
     drawBoard(document.querySelector("#teacher-board-canvas"), []);
     void saveTeacherBoard();

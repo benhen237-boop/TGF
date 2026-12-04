@@ -535,7 +535,7 @@ async function loadAdminTrash() {
       const purge = makeTag("button", "small-action small-action-danger", "Delete permanently");
       purge.type = "button";
       purge.addEventListener("click", async () => {
-        if (!window.confirm(`Permanently delete "${item.title}" from trash? This cannot be undone.`)) return;
+        if (!(await window.tgfDialogs.confirm(`Permanently delete "${item.title}" from trash? This cannot be undone.`))) return;
         try {
           const deleteUrl = item.entityType === "class-recording"
             ? `/api/admin/trash/recordings/${encodeURIComponent(item.id)}`
@@ -1095,10 +1095,10 @@ function renderUsers() {
       user.isFrozen ? "Unsuspend" : "Suspend",
     );
     freeze.type = "button";
-    freeze.addEventListener("click", () => {
+    freeze.addEventListener("click", async () => {
       const freezeReason = user.isFrozen
         ? ""
-        : window.prompt(`Why are you suspending ${user.fullName}?`, "")?.trim();
+        : (await window.tgfDialogs.prompt(`Why are you suspending ${user.fullName}?`, ""))?.trim();
       if (!user.isFrozen && !freezeReason) {
         setMessage(accountMessage, "Enter a reason to suspend this account.", true);
         return;
@@ -1504,16 +1504,16 @@ async function saveCourseDraftEdits(submission, card, button) {
 async function reviewCourseSubmission(submission, action, button) {
   let feedback = "";
   if (action === "reject") {
-    feedback = window.prompt(`Why is "${submission.title}" being rejected?`);
+    feedback = await window.tgfDialogs.prompt(`Why is "${submission.title}" being rejected?`);
     if (feedback === null) return;
     feedback = feedback.trim();
     if (feedback.length < 5 || feedback.length > 2000) {
       setMessage(courseSubmissionsMessage, "Enter rejection feedback between 5 and 2000 characters.", true);
       return;
     }
-  } else if (!window.confirm(
+  } else if (!(await window.tgfDialogs.confirm(
     `Approve this ${submission.moduleCount}-module curriculum and release its first module to enrolled learners?`,
-  )) {
+  ))) {
     return;
   }
   button.disabled = true;
@@ -1557,7 +1557,7 @@ function openBoardEditor(member = null) {
 }
 
 async function removeBoardMember(member) {
-  if (!window.confirm(`Delete ${member.fullName}'s public profile?`)) return;
+  if (!(await window.tgfDialogs.confirm(`Delete ${member.fullName}'s public profile?`))) return;
   try {
     await requestJson(`/api/admin/board-members/${encodeURIComponent(member.id)}`, { method: "DELETE" });
     boardMembers = boardMembers.filter((entry) => entry.id !== member.id);
@@ -1582,10 +1582,10 @@ async function toggleProgramme(programme) {
 }
 
 async function trashProgramme(programme) {
-  if (!window.confirm(
+  if (!(await window.tgfDialogs.confirm(
     `Move "${programme.title}" and its generated course content to recoverable trash? ` +
     "Learners will lose access until the course is restored.",
-  )) return;
+  ))) return;
   try {
     await requestJson(`/api/admin/programmes/${encodeURIComponent(programme.id)}`, {
       method: "DELETE",
@@ -1858,7 +1858,7 @@ async function loadAdminStudents() {
 async function toggleStudentSuspension(student, button) {
   const freezeReason = student.isFrozen
     ? ""
-    : window.prompt(`Why are you suspending ${student.fullName}?`, "")?.trim();
+    : (await window.tgfDialogs.prompt(`Why are you suspending ${student.fullName}?`, ""))?.trim();
   if (!student.isFrozen && !freezeReason) {
     setMessage(studentsMessage, "Enter a reason to suspend this account.", true);
     return;
@@ -1997,9 +1997,9 @@ async function saveUser(
 }
 
 async function deleteUser(user, messageTarget = accountMessage) {
-  if (!window.confirm(
+  if (!(await window.tgfDialogs.confirm(
     `Remove ${user.fullName}'s account access and anonymize their account profile? Linked class, learning, attendance, and payment history will be preserved. This cannot be undone.`,
-  )) return false;
+  ))) return false;
   try {
     await requestJson(`/api/admin/users/${encodeURIComponent(user.id)}`, { method: "DELETE" });
     users = users.filter((item) => item.id !== user.id);
@@ -2849,7 +2849,7 @@ async function generateLearningMaterialCurriculum(material, moduleCountSelect, b
 async function reviewLearningMaterial(material, action, button, assignment) {
   let feedback = "";
   if (action === "reject") {
-    feedback = window.prompt(`Why is "${material.title}" being rejected?`);
+    feedback = await window.tgfDialogs.prompt(`Why is "${material.title}" being rejected?`);
     if (feedback === null) return;
     feedback = feedback.trim();
     if (feedback.length < 5) {
@@ -2862,9 +2862,9 @@ async function reviewLearningMaterial(material, action, button, assignment) {
   }
   const publishesCurriculum = action === "approve" &&
     /\.(pdf|docx)$/i.test(material.originalFilename);
-  if (publishesCurriculum && !window.confirm(
+  if (publishesCurriculum && !(await window.tgfDialogs.confirm(
     `Approve ${material.aiModuleCount} modules with four weeks and five study days per week, and replace this course's current curriculum? Each module capstone is at the end of Week 4. Students will begin with the first module.`,
-  )) {
+  ))) {
     return;
   }
   button.disabled = true;
@@ -3077,7 +3077,7 @@ async function saveAdminTimetable(event) {
 }
 
 async function trashAdminTimetable(liveClass, button) {
-  if (!window.confirm(`Move "${liveClass.title}" to the recoverable trash?`)) return;
+  if (!(await window.tgfDialogs.confirm(`Move "${liveClass.title}" to the recoverable trash?`))) return;
   button.disabled = true;
   try {
     await requestJson(`/api/admin/timetables/${encodeURIComponent(liveClass.id)}`, { method: "DELETE" });
@@ -3425,7 +3425,7 @@ async function uploadPhoto(file, folder = "locations") {
 }
 
 async function deleteLocation(location) {
-  if (!window.confirm(`Delete the ${location.city} location? This cannot be undone.`)) return;
+  if (!(await window.tgfDialogs.confirm(`Delete the ${location.city} location? This cannot be undone.`))) return;
   setMessage(dashboardMessage, `Deleting ${location.city}…`);
   try {
     await requestJson(`/api/admin/locations/${encodeURIComponent(location.id)}`, {
@@ -3555,7 +3555,7 @@ document.querySelector("#cancel-account-password").addEventListener("click", () 
 
 document.querySelector("#generate-temporary-password")?.addEventListener("click", async () => {
   if (!accountBeingPasswordUpdated) return;
-  if (!window.confirm(`Generate a one-time temporary password for ${accountBeingPasswordUpdated.fullName}?`)) return;
+  if (!(await window.tgfDialogs.confirm(`Generate a one-time temporary password for ${accountBeingPasswordUpdated.fullName}?`))) return;
   const button = document.querySelector("#generate-temporary-password");
   button.disabled = true;
   setMessage(accountPasswordMessage, "Generating temporary password…");
@@ -3911,9 +3911,9 @@ document.querySelector("#refresh-teacher-profiles").addEventListener("click", ()
 document.querySelector("#refresh-attendance").addEventListener("click", () => void loadAdminActivity());
 document.querySelector("#refresh-trash").addEventListener("click", () => void loadAdminTrash());
 emptyTrashButton.addEventListener("click", async () => {
-  if (!window.confirm(
+  if (!(await window.tgfDialogs.confirm(
     "Permanently delete every item currently in Trash, including courses, timetables, class recordings, and their related data? This cannot be undone.",
-  )) return;
+  ))) return;
   emptyTrashButton.disabled = true;
   try {
     const result = await requestJson("/api/admin/trash", { method: "DELETE" });
