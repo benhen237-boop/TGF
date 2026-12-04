@@ -88,6 +88,8 @@ interface PeerConversationRow extends QueryResultRow {
 const MAX_CHAT_BODY_LENGTH = 2000;
 const MAX_CHAT_FILES = 5;
 const MAX_CHAT_TOTAL_BYTES = 100 * 1024 * 1024;
+// Rotate before Vercel's 300-second function cap; EventSource reconnects on EOF.
+const COLLABORATION_EVENT_STREAM_LIFETIME_MS = 240_000;
 const ADMIN_EVENT_CHANNEL = "tgf_chat_admin";
 const CAMEROON_TIMEZONE = "Africa/Douala";
 let lastLiveClassIceWarning = "";
@@ -468,11 +470,13 @@ async function openRealtimeStream(
 
   const encoder = new TextEncoder();
   let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let streamLifetime: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
   const cleanup = async () => {
     if (closed) return;
     closed = true;
     if (heartbeat) clearInterval(heartbeat);
+    if (streamLifetime) clearTimeout(streamLifetime);
     client.removeListener("notification", onNotification);
     try {
       await client.query("UNLISTEN *");
@@ -504,6 +508,14 @@ async function openRealtimeStream(
           void cleanup();
         }
       }, 20000);
+      streamLifetime = setTimeout(() => {
+        try {
+          controller.close();
+        } catch (error) {
+          services.safeLogFailure("Collaboration event stream rotation", error);
+        }
+        void cleanup();
+      }, COLLABORATION_EVENT_STREAM_LIFETIME_MS);
     },
     cancel() {
       void cleanup();
