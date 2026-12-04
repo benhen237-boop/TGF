@@ -6319,8 +6319,8 @@ async function processCourseCurriculumGeneration(submissionId: string, moduleCou
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let contentType = "";
   let activeProviderName = "unknown";
+  const config = getCurriculumProviderConfiguration();
   try {
-    const config = getCurriculumProviderConfiguration();
     await ensureSchema();
     const selected = await pool.query<{
       programme_title: string;
@@ -6452,7 +6452,7 @@ async function processCourseCurriculumGeneration(submissionId: string, moduleCou
       );
     }
 
-    for (let index = partial.length; index < moduleCount; index += 1) {
+    for (let index = partial.length; index < Math.min(partial.length + 1, moduleCount); index += 1) {
       const pageRange = moduleSourcePageRanges[index];
       const moduleSource = moduleSourceChunks?.[index];
       const sourceInstruction = moduleSource
@@ -6503,10 +6503,13 @@ async function processCourseCurriculumGeneration(submissionId: string, moduleCou
       await pool.query(
         `UPDATE tgf_course_submissions
          SET generation_partial_draft = $2::jsonb, generation_progress = $3,
-             generation_heartbeat_at = NOW(), updated_at = NOW()
+             generation_heartbeat_at = CASE WHEN $3 < $4
+               THEN NOW() - INTERVAL '4 minutes' ELSE NOW() END,
+             updated_at = NOW()
          WHERE id = $1 AND review_status = 'generating' AND module_count = $4`,
         [submissionId, JSON.stringify({ modules: partial }), index + 1, moduleCount],
       );
+      if (index + 1 < moduleCount) return;
     }
 
     const sourceContentWarning = sourceWordCount > 0 &&
@@ -6546,12 +6549,21 @@ async function processCourseCurriculumGeneration(submissionId: string, moduleCou
       : error && typeof error === "object" && "code" in error
         ? String((error as { code: unknown }).code)
         : "unclassified";
+    let errorMessage = error instanceof Error ? error.message.slice(0, 240) : typeof error;
+    for (const secret of [config.openAiApiKey, config.geminiApiKey].filter(Boolean)) {
+      errorMessage = errorMessage.split(secret).join("[REDACTED]");
+    }
+    errorMessage = errorMessage
+      .replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]")
+      .replace(/https?:\/\/\S+/gi, "[URL]");
     console.error("AI course curriculum generation failed.", {
       referenceCode,
       failureKind,
       provider: activeProviderName,
       providerStatus,
       providerCode: /^[a-z0-9_.-]{1,80}$/i.test(providerCode) ? providerCode : "unclassified",
+      errorName: error instanceof Error ? error.name : typeof error,
+      errorMessage,
     });
     try {
       await pool.query(

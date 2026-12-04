@@ -7,6 +7,7 @@ export function calculateAttendancePercent(classesAttended, classesHeld) {
 
 export async function listWeeklyLiveAttendance(pool, account) {
   const weekShiftDays = (8 - ATTENDANCE_WEEK_START_ISO_DAY) % 7;
+  const accountId = account.role === "administrator" ? null : account.id;
   const result = await pool.query(
     `WITH live_classes AS (
        SELECT session.id, session.programme_id, session.teacher_id, session.class_date,
@@ -48,7 +49,7 @@ export async function listWeeklyLiveAttendance(pool, account) {
               student.id, student.full_name, class.week_start
      ORDER BY class.week_start DESC, programme.title, student.full_name
      LIMIT 5000`,
-    [account.role, account.id],
+    [account.role, accountId],
   );
   return result.rows.map((row) => {
     const classesHeld = Number(row.classes_held);
