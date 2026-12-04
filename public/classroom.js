@@ -9,6 +9,7 @@ const studentEnrollmentPanel = document.querySelector("#student-enrollment-panel
 const studentEnrollmentList = document.querySelector("#student-enrollment-list");
 const studentEnrollmentMessage = document.querySelector("#student-enrollment-message");
 const studentPaymentProof = document.querySelector("#student-payment-proof");
+const studentPaymentProofMessage = document.querySelector("#student-payment-proof-message");
 const studentPendingPanel = document.querySelector("#student-pending-panel");
 const studentPendingProgrammes = document.querySelector("#student-pending-programmes");
 const studentPendingMessage = document.querySelector("#student-pending-message");
@@ -1255,13 +1256,8 @@ async function submitStudentPaymentProof() {
   if (!file || (paymentMode === "installment"
     ? !studentPaymentProof.dataset.enrollmentId
     : !programmeId)) return;
-  const message = !studentPendingPanel.hidden
-    ? studentPendingMessage
-    : studentDashboard.hidden
-      ? studentEnrollmentMessage
-      : document.querySelector("#student-course-message");
   if (file.size > 10 * 1024 * 1024) {
-    showMessage(message, "Files must be smaller than 10 MB.", true);
+    showMessage(studentPaymentProofMessage, "Files must be smaller than 10 MB.", true);
     return;
   }
   const form = new FormData();
@@ -1273,15 +1269,17 @@ async function submitStudentPaymentProof() {
     form.set("programmeId", programmeId);
   }
   form.set("paymentProof", file);
-  showMessage(message, "Submitting payment evidence…");
+  showMessage(studentPaymentProofMessage, `Uploading ${file.name}…`);
   try {
     await requestJson(paymentMode === "installment" ? "/api/student/payments" : "/api/student/enrollments", {
       method: "POST",
       body: form,
     });
+    studentPaymentProof.value = "";
     await loadStudentCourses();
+    showMessage(studentPaymentProofMessage, "Payment evidence submitted. The administrator will review it.");
   } catch (error) {
-    showMessage(message, error.message, true);
+    showMessage(studentPaymentProofMessage, `Payment evidence could not be submitted: ${error.message}`, true);
   }
 }
 
