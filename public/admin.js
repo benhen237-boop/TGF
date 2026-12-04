@@ -306,6 +306,8 @@ function renderAdminOverview(overview) {
   const pendingPayments = overview.tasks.pendingPayments;
   paymentNavCount.textContent = String(pendingPayments);
   paymentNavCount.hidden = pendingPayments === 0;
+  enrollmentNavCount.textContent = String(overview.tasks.pendingEnrollments);
+  enrollmentNavCount.hidden = overview.tasks.pendingEnrollments === 0;
 
   const taskItems = [
     {
@@ -3904,6 +3906,7 @@ document.querySelectorAll("[data-admin-view]").forEach((control) => {
 document.querySelector("#refresh-overview").addEventListener("click", () => void loadAdminOverview());
 document.querySelector("#refresh-students").addEventListener("click", () => void loadAdminStudents());
 document.querySelector("#refresh-pending-accounts").addEventListener("click", () => void loadPendingAccounts());
+document.querySelector("#refresh-enrollments").addEventListener("click", () => void loadEnrollments());
 document.querySelector("#refresh-materials").addEventListener("click", () => void loadLearningMaterials());
 document.querySelector("#refresh-course-submissions").addEventListener("click", () => void loadCourseSubmissions());
 document.querySelector("#refresh-payments").addEventListener("click", () => void loadPayments());
@@ -3999,6 +4002,7 @@ rejectAccountForm.addEventListener("submit", async (event) => {
 window.setInterval(() => {
   if (dashboardPanel.hidden) return;
   if (!document.querySelector("[data-admin-view-panel=overview]").hidden) void loadAdminOverview();
+  if (!document.querySelector("[data-admin-view-panel=enrollments]").hidden) void loadEnrollments();
   if (!document.querySelector("[data-admin-view-panel=students]").hidden) void loadAdminStudents();
   if (!document.querySelector("[data-admin-view-panel=payments]").hidden) void loadPayments();
 }, 30000);
