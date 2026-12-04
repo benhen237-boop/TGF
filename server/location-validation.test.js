@@ -3,8 +3,11 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { validateLocation } from "./location-validation.js";
 import {
+  getPaymentProofMaxBytes,
   getPrivateCloudinaryUploadMismatches,
   getPrivateFileType,
+  MAX_PAYMENT_PROOF_FILE_BYTES,
+  MAX_PAYMENT_PROOF_VIDEO_BYTES,
 } from "./private-file-validation.js";
 import {
   ACCOUNT_ROLES,
@@ -107,6 +110,15 @@ test("validates private material documents, images and videos by type and signat
     getPrivateFileType(".pdf", "application/pdf", new TextEncoder().encode("not a PDF")),
     null,
   );
+});
+
+test("sets the payment-proof size limit by supported file type", () => {
+  assert.equal(getPaymentProofMaxBytes(".pdf"), MAX_PAYMENT_PROOF_FILE_BYTES);
+  assert.equal(getPaymentProofMaxBytes(".webp"), MAX_PAYMENT_PROOF_FILE_BYTES);
+  assert.equal(getPaymentProofMaxBytes(".MP4"), MAX_PAYMENT_PROOF_VIDEO_BYTES);
+  assert.equal(getPaymentProofMaxBytes(".mov"), MAX_PAYMENT_PROOF_VIDEO_BYTES);
+  assert.equal(getPaymentProofMaxBytes(".webm"), MAX_PAYMENT_PROOF_VIDEO_BYTES);
+  assert.equal(getPaymentProofMaxBytes(".gif"), null);
 });
 
 test("verifies private Cloudinary uploads without relying on raw asset format metadata", () => {
@@ -378,8 +390,19 @@ test("validates programme payment plans against fee and ordered installment tota
     totalFee: 250000,
     paymentInstructions: "Pay using the account details provided by the office.",
     installments: [
-      { label: "Registration fee", paymentCategory: "registration", amount: 50000, dueDaysAfterEnrollment: 0 },
-      { label: "Course balance", amount: 200000, dueDaysAfterEnrollment: 30 },
+      {
+        label: "Registration fee",
+        paymentCategory: "registration",
+        amount: 50000,
+        windowStartDate: "2025-01-01",
+        windowEndDate: "2025-01-31",
+      },
+      {
+        label: "Course balance",
+        amount: 200000,
+        windowStartDate: "2025-02-01",
+        windowEndDate: "2025-03-31",
+      },
     ],
   };
   assert.equal(validateProgrammePaymentPlan(plan, 50000).paymentPlan.installments.length, 2);
@@ -393,6 +416,20 @@ test("validates programme payment plans against fee and ordered installment tota
     ...plan,
     installments: [plan.installments[1], plan.installments[0]],
   }).error);
+  assert.ok(validateProgrammePaymentPlan({
+    ...plan,
+    installments: [
+      plan.installments[0],
+      { ...plan.installments[1], windowStartDate: "2025-01-31" },
+    ],
+  }).error);
+  assert.ok(validateProgrammePaymentPlan({
+    ...plan,
+    installments: [
+      plan.installments[0],
+      { ...plan.installments[1], windowEndDate: "2025-02-30" },
+    ],
+  }).error);
   assert.deepEqual(validateProgrammePaymentPlan({
     totalFee: 0,
     paymentInstructions: "",
@@ -405,10 +442,34 @@ test("validates registration followed by three installments", () => {
     totalFee: 50000,
     paymentInstructions: "",
     installments: [
-      { label: "Registration fee", paymentCategory: "registration", amount: 5000, dueDaysAfterEnrollment: 0 },
-      { label: "First installment", paymentCategory: "installment", amount: 15000, dueDaysAfterEnrollment: 0 },
-      { label: "Second installment", paymentCategory: "installment", amount: 15000, dueDaysAfterEnrollment: 30 },
-      { label: "Third installment", paymentCategory: "installment", amount: 15000, dueDaysAfterEnrollment: 60 },
+      {
+        label: "Registration fee",
+        paymentCategory: "registration",
+        amount: 5000,
+        windowStartDate: "2025-01-01",
+        windowEndDate: "2025-01-31",
+      },
+      {
+        label: "First installment",
+        paymentCategory: "installment",
+        amount: 15000,
+        windowStartDate: "2025-02-01",
+        windowEndDate: "2025-02-28",
+      },
+      {
+        label: "Second installment",
+        paymentCategory: "installment",
+        amount: 15000,
+        windowStartDate: "2025-03-01",
+        windowEndDate: "2025-03-31",
+      },
+      {
+        label: "Third installment",
+        paymentCategory: "installment",
+        amount: 15000,
+        windowStartDate: "2025-04-01",
+        windowEndDate: "2025-04-30",
+      },
     ],
   }, 5000);
   assert.equal(plan.paymentPlan.installments[0].paymentCategory, "registration");

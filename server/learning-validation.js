@@ -37,6 +37,16 @@ function validImageUrl(value, cloudName) {
   }
 }
 
+function validDateOnly(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [year, month, day] = value.split("-").map(Number);
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const date = new Date(0);
+  date.setUTCHours(0, 0, 0, 0);
+  date.setUTCFullYear(year, month - 1, day);
+  return date.toISOString().slice(0, 10) === value;
+}
+
 export function getBoardGroups() {
   return [...boardGroups];
 }
@@ -128,7 +138,7 @@ export function validateProgrammePaymentPlan(value, registrationFee = 0) {
   }
   const installments = [];
   let amountTotal = 0;
-  let previousDueDays = -1;
+  let previousWindowEnd = "";
   let registrationInstallmentSeen = false;
   for (const [index, item] of value.installments.entries()) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
@@ -140,10 +150,12 @@ export function validateProgrammePaymentPlan(value, registrationFee = 0) {
         amountTotal > Number.MAX_SAFE_INTEGER - item.amount) {
       return { error: "Enter valid payment interval amounts." };
     }
-    if (!Number.isInteger(item.dueDaysAfterEnrollment) ||
-        item.dueDaysAfterEnrollment < 0 || item.dueDaysAfterEnrollment > 3650 ||
-        item.dueDaysAfterEnrollment < previousDueDays) {
-      return { error: "Payment due days must be ordered from 0 to 3650 days after enrollment." };
+    const windowStartDate = item.windowStartDate;
+    const windowEndDate = item.windowEndDate;
+    if (!validDateOnly(windowStartDate) || !validDateOnly(windowEndDate) ||
+        windowEndDate < windowStartDate ||
+        (previousWindowEnd && windowStartDate <= previousWindowEnd)) {
+      return { error: "Enter valid, non-overlapping payment date windows in chronological order." };
     }
     const paymentCategory = item.paymentCategory === undefined
       ? "installment"
@@ -153,18 +165,19 @@ export function validateProgrammePaymentPlan(value, registrationFee = 0) {
     }
     if (paymentCategory === "registration") {
       if (registrationInstallmentSeen || index !== 0 || item.amount !== registrationFee ||
-          item.dueDaysAfterEnrollment !== 0) {
-        return { error: "The registration payment must be the first interval and match the registration fee." };
+          !windowStartDate || !windowEndDate) {
+        return { error: "The registration payment must be first and match the registration fee." };
       }
       registrationInstallmentSeen = true;
     }
     amountTotal += item.amount;
-    previousDueDays = item.dueDaysAfterEnrollment;
+    previousWindowEnd = windowEndDate;
     installments.push({
       sequenceNumber: index + 1,
       label: label.value,
       amount: item.amount,
-      dueDaysAfterEnrollment: item.dueDaysAfterEnrollment,
+      windowStartDate,
+      windowEndDate,
       paymentCategory,
     });
   }

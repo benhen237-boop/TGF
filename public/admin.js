@@ -747,8 +747,14 @@ function createProgrammePaymentPlanEditor(programme) {
 
   const paymentChoiceLabel = makeTag("label", "", "How learners can pay the course balance");
   const paymentChoice = document.createElement("select");
+    windowStartDate: item.windowStartDate || "",
+    windowEndDate: item.windowEndDate || "",
   paymentChoice.setAttribute("aria-label", `Payment schedule for ${programme.title}`);
   const fullPayment = document.createElement("option");
+  const windowValues = currentInstallments.map((item) => ({
+    startDate: item.windowStartDate,
+    endDate: item.windowEndDate,
+  }));
   fullPayment.value = "full";
   fullPayment.textContent = "Pay the balance in full";
   const threePayments = document.createElement("option");
@@ -783,6 +789,7 @@ function createProgrammePaymentPlanEditor(programme) {
   if (hasCustomSchedule) {
     const customChoice = document.createElement("option");
     customChoice.value = "custom";
+  const windowsEditor = makeTag("div", "programme-payment-windows");
     customChoice.textContent = "Keep current schedule";
     paymentChoice.append(customChoice);
   }
@@ -864,10 +871,11 @@ function createProgrammePaymentPlanEditor(programme) {
       ? "Enter a valid total fee and registration fee first."
       : enteredTotal - enteredRegistration < 3
         ? "The balance after registration must be at least XAF 3 to split into three installments."
-        : "The three-installment option is available. The remaining balance will be split automatically.";
+        : "Set inclusive payment windows in Africa/Douala. Installments must add up to the total course fee.";
     const installments = createInstallments();
     preview.replaceChildren();
     if (!installments) {
+      windowsEditor.replaceChildren();
       preview.append(makeTag(
         "p",
         "admin-message is-error",
@@ -882,11 +890,61 @@ function createProgrammePaymentPlanEditor(programme) {
       preview.append(makeTag("p", "", "No payment is due for a free programme."));
     } else {
       const rows = makeTag("div", "programme-payment-preview-list");
-      for (const item of installments) {
-        const due = item.dueDaysAfterEnrollment === 0
-          ? "At enrollment"
-          : `${item.dueDaysAfterEnrollment} days after enrollment`;
-        rows.append(makeTag("p", "", `${item.label}: ${formatFee(item.amount)} · ${due}`));
+      windowsEditor.replaceChildren();
+      let allWindowsValid = true;
+      let previousWindowEnd = "";
+      for (const [index, item] of installments.entries()) {
+        const values = windowValues[index] || {
+          startDate: item.windowStartDate || "",
+          endDate: item.windowEndDate || "",
+        };
+        windowValues[index] = values;
+        const itemRows = makeTag("div", "programme-payment-window-row");
+        itemRows.append(makeTag("strong", "", `${item.label}: ${formatFee(item.amount)}`));
+        const startLabel = makeTag("label", "", "From");
+        const startDate = document.createElement("input");
+        startDate.type = "date";
+        startDate.value = values.startDate;
+        startDate.required = true;
+        startDate.setAttribute("aria-label", `${item.label} payment window start date`);
+        startLabel.append(startDate);
+        const endLabel = makeTag("label", "", "To");
+        const endDate = document.createElement("input");
+        endDate.type = "date";
+        endDate.value = values.endDate;
+        endDate.required = true;
+        endDate.setAttribute("aria-label", `${item.label} payment window end date`);
+        endLabel.append(endDate);
+        const updateWindow = () => {
+          values.startDate = startDate.value;
+          values.endDate = endDate.value;
+          renderPreview();
+        };
+        startDate.addEventListener("change", updateWindow);
+        endDate.addEventListener("change", updateWindow);
+        itemRows.append(startLabel, endLabel);
+        windowsEditor.append(itemRows);
+        rows.append(makeTag(
+          "p",
+          "",
+          values.startDate && values.endDate
+            ? `Inclusive window: ${values.startDate} to ${values.endDate}`
+            : "Set an inclusive start and end date.",
+        ));
+        if (!values.startDate || !values.endDate ||
+            values.endDate < values.startDate ||
+      if (!allWindowsValid) {
+        preview.append(makeTag(
+          "p",
+          "admin-message is-error",
+          "Set valid, non-overlapping date windows in chronological order for every payment.",
+        ));
+      }
+      save.dataset.windowsValid = String(allWindowsValid);
+            (previousWindowEnd && values.startDate <= previousWindowEnd)) {
+          allWindowsValid = false;
+        }
+        previousWindowEnd = values.endDate;
       }
       preview.append(rows);
       preview.append(makeTag(
@@ -899,7 +957,8 @@ function createProgrammePaymentPlanEditor(programme) {
       totalFee.value.trim() !== "" &&
       validRegistration;
     const validSchedule = installments.reduce((sum, item) => sum + item.amount, 0) === enteredTotal;
-    save.disabled = !validFee || !validSchedule;
+    const validWindows = installments.length === 0 || save.dataset.windowsValid === "true";
+    save.disabled = !validFee || !validSchedule || !validWindows;
     if (!validFee) {
       preview.append(makeTag(
         "p",
@@ -914,7 +973,10 @@ function createProgrammePaymentPlanEditor(programme) {
   registrationFee.required = true;
   totalFee.addEventListener("input", renderPreview);
   registrationFee.addEventListener("input", renderPreview);
-  paymentChoice.addEventListener("change", renderPreview);
+  paymentChoice.addEventListener("change", () => {
+    if (paymentChoice.value !== "custom") windowValues.length = 0;
+    renderPreview();
+  });
   renderPreview();
   save.addEventListener("click", async () => {
     const installments = createInstallments();
@@ -928,15 +990,17 @@ function createProgrammePaymentPlanEditor(programme) {
           totalFee: Number(totalFee.value),
           registrationFee: Number(registrationFee.value),
           paymentInstructions: instructions.value,
-          installments: installments.map((item) => ({
+          installments: installments.map((item, index) => ({
             label: item.label,
             paymentCategory: item.paymentCategory,
             amount: item.amount,
-            dueDaysAfterEnrollment: item.dueDaysAfterEnrollment,
+            windowStartDate: windowValues[index]?.startDate || "",
+            windowEndDate: windowValues[index]?.endDate || "",
           })),
         }),
       });
       await loadProgrammes();
+    windowsEditor,
       setMessage(courseMessage, `Payment arrangement for ${programme.title} was saved.`);
     } catch (error) {
       setMessage(courseMessage, error.message, true);
@@ -2139,6 +2203,25 @@ function renderEnrollmentRequests(requests) {
     const historyButton = makeTag("button", "small-action", "View history");
     historyButton.type = "button";
     const historyPanel = makeTag("div", "enrollment-history");
+function currentDoualaDate() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Africa/Douala",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function formatDoualaPaymentDate(value) {
+  if (!value) return "";
+  return new Intl.DateTimeFormat("en-CM", {
+    dateStyle: "medium",
+    timeZone: "Africa/Douala",
+  }).format(new Date(`${value}T12:00:00+01:00`));
+}
+
     historyPanel.hidden = true;
     historyButton.addEventListener("click", () => {
       historyPanel.hidden = !historyPanel.hidden;
@@ -2276,7 +2359,28 @@ function renderPaymentManagement() {
 
     let paidToAllocate = Math.max(Number(record.amountPaid) || 0, 0);
     const paymentOptions = record.installments.map((installment, index) => {
+    const nextPaymentWindowNotOpen = Boolean(nextPayment?.windowStartDate) &&
+      currentDoualaDate() < nextPayment.windowStartDate;
       const amount = Number(installment.amount);
+    if (record.paymentStatus === "owing" && record.whatsappNumber && nextPayment) {
+      const digits = String(record.whatsappNumber).replace(/\D/g, "");
+      if (digits) {
+        const dueText = nextPayment.windowEndDate
+          ? ` The current payment window ends ${formatDoualaPaymentDate(nextPayment.windowEndDate)} (Africa/Douala).`
+          : "";
+        const message = `Hello ${record.fullName}, this is a reminder about your ${record.programmeTitle} course balance. The outstanding balance is ${money(record.outstandingBalance)}. Your next scheduled payment is ${nextPayment.label} for ${money(nextPayment.amountDue)}.${dueText} Please contact the school if you need help.`;
+        const reminder = makeTag("a", "small-action", "Prepare WhatsApp reminder");
+        reminder.href = `https://wa.me/${digits}?text=${encodeURIComponent(message)}`;
+        reminder.target = "_blank";
+        reminder.rel = "noopener noreferrer";
+        reminder.setAttribute("aria-label", `Prepare a WhatsApp payment reminder for ${record.fullName}`);
+        card.append(reminder, makeTag(
+          "p",
+          "admin-field-hint",
+          "Review and send the message in WhatsApp. It is not sent automatically.",
+        ));
+      }
+    }
       const paidToward = Math.min(paidToAllocate, amount);
       paidToAllocate -= paidToward;
       return {
@@ -2288,6 +2392,10 @@ function renderPaymentManagement() {
     const nextPayment = paymentOptions.find((installment) => installment.amountDue > 0);
     const paymentPending = Number(record.amountPending) > 0;
     const detailSections = makeTag("div", "payment-record-details");
+        const windowStart = installment.windowStartDate || "";
+        const windowEnd = installment.windowEndDate || "";
+        const windowNotOpen = Boolean(windowStart) && currentDoualaDate() < windowStart;
+        const windowExpired = Boolean(windowEnd) && currentDoualaDate() > windowEnd;
     if (paymentOptions.length) {
       const schedule = makeTag("div", "payment-schedule");
       schedule.append(makeTag(
@@ -2304,7 +2412,11 @@ function renderPaymentManagement() {
           : paymentPending
             ? "Awaiting verification"
             : installment.sequenceNumber === nextPayment?.sequenceNumber
-              ? `Next · ${money(installment.amountDue)}`
+              ? windowNotOpen
+                ? `Opens ${formatDoualaPaymentDate(windowStart)}`
+                : windowExpired
+                  ? `Overdue · ${money(installment.amountDue)}`
+                  : `Next · ${money(installment.amountDue)}`
               : "Due after previous payment";
         const row = makeTag("div", "payment-schedule-row");
         const label = makeTag("div", "payment-schedule-label");
@@ -2313,7 +2425,14 @@ function renderPaymentManagement() {
           makeTag(
             "small",
             "",
-            `Due ${new Intl.DateTimeFormat("en-CM", { dateStyle: "medium" }).format(new Date(installment.dueAt))}`,
+            windowStart && windowEnd
+            ? `Window ${formatDoualaPaymentDate(windowStart)} to ${formatDoualaPaymentDate(windowEnd)} (Africa/Douala)`
+              : installment.dueAt
+                ? `Due ${new Intl.DateTimeFormat("en-CM", {
+                    dateStyle: "medium",
+                    timeZone: "Africa/Douala",
+                  }).format(new Date(installment.dueAt))}`
+                : "Date to be confirmed",
           ),
         );
         row.append(
@@ -2399,6 +2518,9 @@ function renderPaymentManagement() {
       const recordForm = makeTag("form", "record-payment-form");
       recordSection.append(makeTag("summary", "", "Record a payment"));
       if (paymentOptions.length && nextPayment) {
+          const dateWindow = installment.windowStartDate && installment.windowEndDate
+            ? ` · ${formatDoualaPaymentDate(installment.windowStartDate)}–${formatDoualaPaymentDate(installment.windowEndDate)} (Africa/Douala)`
+            : "";
         const categoryLabel = makeTag("label", "", "Payment received for");
         const categoryInput = document.createElement("select");
         categoryInput.name = "sequenceNumber";
@@ -2408,20 +2530,23 @@ function renderPaymentManagement() {
         amountInput.name = "amount";
         amountInput.readOnly = true;
         amountInput.required = true;
+          option.dataset.windowStartDate = installment.windowStartDate || "";
         amountInput.setAttribute("aria-label", "Scheduled amount to record in XAF");
         for (const installment of paymentOptions) {
           const option = makeTag(
             "option",
             "",
             `${installment.label} · ${money(installment.amountDue || installment.amount)}` +
-              (installment.amountDue === 0 ? " · Paid" : ""),
+              (installment.amountDue === 0 ? " · Paid" : dateWindow),
           );
           option.value = String(installment.sequenceNumber);
           option.dataset.amount = String(installment.amountDue);
           option.dataset.paymentCategory = installment.paymentCategory || "installment";
           option.disabled = paymentPending ||
             installment.amountDue === 0 ||
-            installment.sequenceNumber !== nextPayment.sequenceNumber;
+            installment.sequenceNumber !== nextPayment.sequenceNumber ||
+            (Boolean(installment.windowStartDate) &&
+              currentDoualaDate() < installment.windowStartDate);
           categoryInput.append(option);
         }
         categoryInput.value = String(nextPayment.sequenceNumber);
@@ -2434,13 +2559,15 @@ function renderPaymentManagement() {
           amountInput.value = selected?.dataset.amount || "";
         });
         recordForm.append(categoryLabel, amountLabel);
-        if (paymentPending) {
+        if (paymentPending || nextPaymentWindowNotOpen) {
           recordForm.append(makeTag(
             "p",
             "admin-field-hint",
-            "Review the pending student receipt before recording another payment.",
+            paymentPending
+              ? "Review the pending student receipt before recording another payment."
+              : `This payment window opens ${formatDoualaPaymentDate(nextPayment.windowStartDate)}.`,
           ));
-          categoryInput.disabled = true;
+          categoryInput.disabled = paymentPending || nextPaymentWindowNotOpen;
         }
         const methodLabel = makeTag("label", "", "Payment method");
         const methodInput = document.createElement("select");
@@ -2465,7 +2592,7 @@ function renderPaymentManagement() {
         referenceLabel.append(referenceInput);
         const submit = makeTag("button", "small-action", "Record payment");
         submit.type = "submit";
-        submit.disabled = paymentPending;
+        submit.disabled = paymentPending || nextPaymentWindowNotOpen;
         recordForm.append(methodLabel, referenceLabel, submit);
         recordForm.addEventListener("submit", async (event) => {
           event.preventDefault();

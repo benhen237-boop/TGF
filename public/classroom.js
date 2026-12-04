@@ -235,6 +235,57 @@ function formatXaf(amount) {
   return `XAF ${new Intl.NumberFormat("en-CM").format(amount)}`;
 }
 
+function getDoualaToday() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Africa/Douala",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function formatDoualaDate(value) {
+  if (!value) return "";
+  const date = new Date(`${value}T12:00:00+01:00`);
+  return new Intl.DateTimeFormat("en-CM", {
+    dateStyle: "medium",
+    timeZone: "Africa/Douala",
+  }).format(date);
+}
+
+function isPaymentProofVideo(file) {
+  return /\.(mp4|mov|webm)$/i.test(file.name);
+}
+
+function paymentProofSizeLimit(file) {
+  return isPaymentProofVideo(file) ? 100 * 1024 * 1024 : 10 * 1024 * 1024;
+}
+
+function createPaymentPlanSummary(programme) {
+  const installments = Array.isArray(programme.installments) ? programme.installments : [];
+  if (!installments.length) return null;
+  const summary = node("div", "student-fee-schedule");
+  summary.append(
+    node("h4", "", `Total course fee: ${formatXaf(programme.totalFee)}`),
+    node("p", "admin-field-hint", "Payment windows use inclusive dates in Africa/Douala."),
+  );
+  for (const installment of installments) {
+    const window = installment.windowStartDate && installment.windowEndDate
+      ? `${formatDoualaDate(installment.windowStartDate)} – ${formatDoualaDate(installment.windowEndDate)}`
+      : Number.isInteger(installment.dueDaysAfterEnrollment)
+        ? `${installment.dueDaysAfterEnrollment} days after enrollment`
+        : "Date to be confirmed";
+    summary.append(node(
+      "p",
+      "student-fee-installment",
+      `${installment.label}: ${formatXaf(installment.amount)} · ${window}`,
+    ));
+  }
+  return summary;
+}
+
 function parsePageRange(text) {
   const match = String(text || "").match(/\bpages?\s+(\d+)(?:\s*(?:-|–|to)\s*(\d+))?/i);
   if (!match) return null;
@@ -456,9 +507,11 @@ async function loadStudentCourses(programmesSnapshot) {
                   ? "Payment verified. Your enrollment is awaiting administrator approval."
                   : programme.paymentStatus === "pending"
                     ? "Your payment evidence is being reviewed."
-                    : "Upload payment evidence to continue your enrollment request.",
+                    : "Your enrollment request is received. Upload payment evidence for review.",
               ),
             );
+            const paymentPlanSummary = createPaymentPlanSummary(programme);
+            if (paymentPlanSummary) card.append(paymentPlanSummary);
             if (programme.paymentStatus === "not_required") {
               card.append(node("span", "enrollment-badge", "Enrollment pending"));
             } else if (programme.paymentStatus === "approved") {
@@ -468,6 +521,13 @@ async function loadStudentCourses(programmesSnapshot) {
             } else {
               if (programme.paymentRejectionReason) {
                 card.append(node("p", "admin-message is-error", `Payment not accepted: ${programme.paymentRejectionReason}`));
+              }
+              if (Number(programme.registrationFee) > 0) {
+                card.append(node(
+                  "p",
+                  "admin-field-hint",
+                  programme.paymentInstructions || "Contact the administrator for payment instructions.",
+                ));
               }
               card.append(
                 createButton(
@@ -505,12 +565,28 @@ async function loadStudentCourses(programmesSnapshot) {
               : "No registration fee",
           ),
         );
+        const paymentPlanSummary = createPaymentPlanSummary(programme);
+        if (paymentPlanSummary) card.append(paymentPlanSummary);
+        if (Number(programme.registrationFee) > 0) {
+          card.append(
+            node(
+              "p",
+              "admin-field-hint",
+              "You can submit your enrollment request now and upload payment evidence afterward.",
+            ),
+            node(
+              "p",
+              "admin-field-hint",
+              programme.paymentInstructions || "Contact the administrator for payment instructions.",
+            ),
+          );
+        }
         if (programme.enrollmentStatus === "rejected" && programme.rejectionReason) {
           card.append(node("p", "admin-message is-error", `Previous request: ${programme.rejectionReason}`));
         }
         card.append(
           createButton(
-            Number(programme.registrationFee) > 0 ? "Upload proof and request enrollment" : "Request enrollment",
+            "Request enrollment",
             () => void requestStudentEnrollment(programme),
             "button button-orange",
           ),
@@ -595,6 +671,24 @@ async function loadStudentCourses(programmesSnapshot) {
 
       if (programme.enrollmentStatus === "pending") {
         card.append(node("span", "enrollment-badge", "Pending approval"));
+        const paymentPlanSummary = createPaymentPlanSummary(programme);
+        if (paymentPlanSummary) card.append(paymentPlanSummary);
+        if (Number(programme.registrationFee) > 0 &&
+            programme.paymentStatus !== "pending" &&
+            programme.paymentStatus !== "approved") {
+          card.append(
+            node(
+              "p",
+              "admin-field-hint",
+              programme.paymentInstructions || "Contact the administrator for payment instructions.",
+            ),
+            createButton(
+              "Upload payment evidence",
+              () => void requestStudentEnrollment(programme),
+              "button button-orange",
+            ),
+          );
+        }
       } else if (programme.enrollmentStatus !== "approved") {
         const actions = node("div", "course-actions");
         actions.append(node(
@@ -604,9 +698,11 @@ async function loadStudentCourses(programmesSnapshot) {
             ? `Registration fee: XAF ${new Intl.NumberFormat("en-CM").format(programme.registrationFee)}`
             : "No registration fee",
         ));
+        const paymentPlanSummary = createPaymentPlanSummary(programme);
+        if (paymentPlanSummary) card.append(paymentPlanSummary);
         actions.append(
           createButton(
-            Number(programme.registrationFee) > 0 ? "Upload proof and request enrollment" : "Request enrollment",
+            "Request enrollment",
             () => void requestStudentEnrollment(programme),
             "button button-orange",
           ),
@@ -702,6 +798,8 @@ async function loadStudentCourses(programmesSnapshot) {
           };
         });
         const nextInstallment = paymentOptions.find((installment) => installment.amountDue > 0);
+        const nextPaymentWindowNotOpen = Boolean(nextInstallment?.windowStartDate) &&
+          getDoualaToday() < nextInstallment.windowStartDate;
         if (paymentOptions.length) {
           const scheduleSection = node("div", "student-fee-schedule");
           const scheduleHeading = node("div", "student-fee-schedule-heading");
@@ -711,21 +809,35 @@ async function loadStudentCourses(programmesSnapshot) {
           );
           scheduleSection.append(scheduleHeading);
           for (const installment of paymentOptions) {
+            const windowStart = installment.windowStartDate || "";
+            const windowEnd = installment.windowEndDate || "";
             const dueDate = installment.dueAt
-              ? new Intl.DateTimeFormat("en-CM", { dateStyle: "medium" }).format(new Date(installment.dueAt))
+              ? new Intl.DateTimeFormat("en-CM", {
+                  dateStyle: "medium",
+                  timeZone: "Africa/Douala",
+                }).format(new Date(installment.dueAt))
               : "Date to be confirmed";
+            const dateWindow = windowStart && windowEnd
+              ? `Inclusive window: ${formatDoualaDate(windowStart)} – ${formatDoualaDate(windowEnd)} (Africa/Douala)`
+              : `Due ${dueDate}`;
+            const windowNotOpen = Boolean(windowStart) && getDoualaToday() < windowStart;
+            const windowExpired = Boolean(windowEnd) && getDoualaToday() > windowEnd;
             const status = installment.amountDue === 0
               ? "Paid"
               : pendingReview && installment.sequenceNumber === nextInstallment?.sequenceNumber
                 ? "Awaiting review"
                 : installment.sequenceNumber === nextInstallment?.sequenceNumber
-                  ? `Next · ${formatXaf(installment.amountDue)}`
+                  ? windowNotOpen
+                    ? `Opens ${formatDoualaDate(windowStart)}`
+                    : windowExpired
+                      ? `Overdue · ${formatXaf(installment.amountDue)}`
+                      : `Next · ${formatXaf(installment.amountDue)}`
                   : "Due after previous payment";
             const row = node("div", "student-fee-installment");
             const installmentName = node("div", "student-fee-installment-name");
             installmentName.append(
               node("strong", "", installment.label),
-              node("span", "", `Due ${dueDate}`),
+              node("span", "", dateWindow),
             );
             row.append(
               installmentName,
@@ -762,22 +874,35 @@ async function loadStudentCourses(programmesSnapshot) {
                   ? "Registration fee"
                   : `Installment ${index + 1}`);
               const dueDate = installment.dueAt
-                ? new Intl.DateTimeFormat("en-CM", { dateStyle: "medium" }).format(new Date(installment.dueAt))
+                ? new Intl.DateTimeFormat("en-CM", {
+                    dateStyle: "medium",
+                    timeZone: "Africa/Douala",
+                  }).format(new Date(installment.dueAt))
                 : "Date to be confirmed";
+              const windowStart = installment.windowStartDate || "";
+              const windowEnd = installment.windowEndDate || "";
+              const windowNotOpen = Boolean(windowStart) && getDoualaToday() < windowStart;
+              const dateLabel = windowStart && windowEnd
+                ? `${formatDoualaDate(windowStart)}–${formatDoualaDate(windowEnd)} (Africa/Douala)`
+                : dueDate;
               const status = installment.amountDue === 0
                 ? "Paid"
                 : pendingReview
                   ? "Awaiting verification"
                   : installment.sequenceNumber === nextInstallment?.sequenceNumber
-                    ? "Next payment"
+                    ? windowNotOpen
+                      ? `Opens ${formatDoualaDate(windowStart)}`
+                      : "Next payment"
                     : "Available after the previous installment";
               const amountToShow = installment.amountDue || installment.amount;
               option.textContent =
-                `${title} · ${formatXaf(amountToShow)} · due ${dueDate} · ${status}`;
+                `${title} · ${formatXaf(amountToShow)} · ${dateLabel} · ${status}`;
               option.dataset.label = title;
+              option.dataset.windowStartDate = windowStart;
               option.disabled = pendingReview ||
                 installment.amountDue === 0 ||
-                installment.sequenceNumber !== nextInstallment?.sequenceNumber;
+                installment.sequenceNumber !== nextInstallment?.sequenceNumber ||
+                windowNotOpen;
               option.dataset.amount = String(installment.amountDue);
               installmentSelect.append(option);
             }
@@ -791,17 +916,19 @@ async function loadStudentCourses(programmesSnapshot) {
               "admin-field-hint",
               pendingReview
                 ? "Your submitted payment is being reviewed. You can choose the next scheduled payment after verification."
-                : "The next unpaid payment is selected automatically. Attach its payment evidence, then submit.",
+                : nextPaymentWindowNotOpen
+                  ? `This payment window opens ${formatDoualaDate(nextInstallment.windowStartDate)}.`
+                  : "The next unpaid payment is selected automatically. Attach its payment evidence, then submit.",
             );
             const evidenceLabel = document.createElement("label");
             evidenceLabel.className = "student-payment-label";
-            evidenceLabel.textContent = "Payment evidence (PDF, image or Word document; max 10 MB)";
+            evidenceLabel.textContent = "Payment evidence (PDF, image, Word or MP4/MOV/WebM; max 100 MB for video, 10 MB otherwise)";
             const evidenceInput = document.createElement("input");
             evidenceInput.type = "file";
             evidenceInput.name = "paymentProof";
-            evidenceInput.accept = ".pdf,.jpg,.jpeg,.png,.doc,.docx";
+            evidenceInput.accept = ".pdf,.jpg,.jpeg,.png,.webp,.doc,.docx,.mp4,.mov,.webm";
             evidenceInput.setAttribute("aria-label", `Payment evidence for ${programme.title}`);
-            evidenceInput.disabled = pendingReview || !nextInstallment;
+            evidenceInput.disabled = pendingReview || !nextInstallment || nextPaymentWindowNotOpen;
             evidenceLabel.append(evidenceInput);
             const clearPaymentError = () => {
               const message = document.querySelector("#student-course-message");
@@ -818,8 +945,8 @@ async function loadStudentCourses(programmesSnapshot) {
               pendingReview ? "Waiting for approval" : "Submit payment evidence",
             );
             paymentButton.type = "submit";
-            installmentSelect.disabled = pendingReview || !nextInstallment;
-            paymentButton.disabled = pendingReview || !nextInstallment;
+            installmentSelect.disabled = pendingReview || !nextInstallment || nextPaymentWindowNotOpen;
+            paymentButton.disabled = pendingReview || !nextInstallment || nextPaymentWindowNotOpen;
             paymentForm.addEventListener("submit", (event) => {
               event.preventDefault();
               void submitStudentInstallmentPayment(
@@ -928,8 +1055,24 @@ async function loadStudentCourses(programmesSnapshot) {
               ? `Registration fee: ${formatXaf(programme.registrationFee)}`
               : "No registration fee",
           ),
+        );
+        if (Number(programme.registrationFee) > 0) {
+          option.append(
+            node(
+              "p",
+              "admin-field-hint",
+              "You can submit your enrollment request now and upload payment evidence afterward.",
+            ),
+            node(
+              "p",
+              "admin-field-hint",
+              programme.paymentInstructions || "Contact the administrator for payment instructions.",
+            ),
+          );
+        }
+        option.append(
           createButton(
-            Number(programme.registrationFee) > 0 ? "Upload proof and request enrollment" : "Request enrollment",
+            "Request enrollment",
             () => void requestStudentEnrollment(programme),
             "button button-orange",
           ),
@@ -1171,27 +1314,31 @@ async function refreshStudentPaymentStatus() {
 }
 
 async function requestStudentEnrollment(programme) {
-  if (Number(programme.registrationFee) === 0) {
-    const message = !studentPendingPanel.hidden
-      ? studentPendingMessage
-      : studentDashboard.hidden
-        ? studentEnrollmentMessage
-        : document.querySelector("#student-course-message");
-    const form = new FormData();
-    form.set("programmeId", programme.id);
-    showMessage(message, `Requesting enrollment in ${programme.title}…`);
-    try {
-      await requestJson("/api/student/enrollments", { method: "POST", body: form });
-      await loadStudentCourses();
-    } catch (error) {
-      showMessage(message, error.message, true);
-    }
+  if (Number(programme.registrationFee) > 0 && programme.enrollmentStatus === "pending") {
+    studentPaymentProof.value = "";
+    studentPaymentProof.dataset.paymentMode = "activation";
+    studentPaymentProof.dataset.programmeId = programme.id;
+    showMessage(
+      studentPaymentProofMessage,
+      "Choose payment evidence to upload. Submission starts after you select a file.",
+    );
+    studentPaymentProof.click();
     return;
   }
-  studentPaymentProof.value = "";
-  studentPaymentProof.dataset.paymentMode = "activation";
-  studentPaymentProof.dataset.programmeId = programme.id;
-  studentPaymentProof.click();
+  const message = !studentPendingPanel.hidden
+    ? studentPendingMessage
+    : studentDashboard.hidden
+      ? studentEnrollmentMessage
+      : document.querySelector("#student-course-message");
+  const form = new FormData();
+  form.set("programmeId", programme.id);
+  showMessage(message, `Requesting enrollment in ${programme.title}…`);
+  try {
+    await requestJson("/api/student/enrollments", { method: "POST", body: form });
+    await loadStudentCourses();
+  } catch (error) {
+    showMessage(message, error.message, true);
+  }
 }
 
 async function submitStudentInstallmentPayment(
@@ -1215,8 +1362,14 @@ async function submitStudentInstallmentPayment(
     evidenceInput.focus();
     return;
   }
-  if (file.size > 10 * 1024 * 1024) {
-    showMessage(document.querySelector("#student-course-message"), "Files must be smaller than 10 MB.", true);
+  if (file.size > paymentProofSizeLimit(file)) {
+    showMessage(
+      document.querySelector("#student-course-message"),
+      isPaymentProofVideo(file)
+        ? "Payment evidence videos must be 100 MB or smaller."
+        : "Payment evidence files must be smaller than 10 MB.",
+      true,
+    );
     evidenceInput.focus();
     return;
   }
@@ -1256,8 +1409,14 @@ async function submitStudentPaymentProof() {
   if (!file || (paymentMode === "installment"
     ? !studentPaymentProof.dataset.enrollmentId
     : !programmeId)) return;
-  if (file.size > 10 * 1024 * 1024) {
-    showMessage(studentPaymentProofMessage, "Files must be smaller than 10 MB.", true);
+  if (file.size > paymentProofSizeLimit(file)) {
+    showMessage(
+      studentPaymentProofMessage,
+      isPaymentProofVideo(file)
+        ? "Payment evidence videos must be 100 MB or smaller."
+        : "Payment evidence files must be smaller than 10 MB.",
+      true,
+    );
     return;
   }
   const form = new FormData();

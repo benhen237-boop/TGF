@@ -4707,6 +4707,26 @@ article {
   .admin-panel-heading h2 {
     font-size: 18px;
   }
+.programme-payment-windows {
+  display: grid;
+  gap: 8px;
+}
+
+.programme-payment-window-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  align-items: end;
+  gap: 8px;
+  border: 1px solid #e6e1d9;
+  border-radius: 8px;
+  padding: 10px;
+  background: #fff;
+}
+
+.programme-payment-window-row strong {
+  grid-column: 1 / -1;
+}
+
 
   .add-location {
     min-height: 38px;

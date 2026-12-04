@@ -15,6 +15,21 @@ const PRIVATE_FILE_TYPES = new Map([
   [".webm", { contentType: "video/webm", format: "webm", media: true }],
 ]);
 
+const PAYMENT_PROOF_FORMATS = new Set([
+  "pdf", "jpg", "png", "doc", "docx", "webp", "mp4", "mov", "webm",
+]);
+
+export const MAX_PAYMENT_PROOF_FILE_BYTES = 10 * 1024 * 1024;
+export const MAX_PAYMENT_PROOF_VIDEO_BYTES = 100 * 1024 * 1024;
+
+export function getPaymentProofMaxBytes(extension) {
+  const expected = PRIVATE_FILE_TYPES.get(String(extension).toLowerCase());
+  if (!expected || !PAYMENT_PROOF_FORMATS.has(expected.format)) return null;
+  return ["mp4", "mov", "webm"].includes(expected.format)
+    ? MAX_PAYMENT_PROOF_VIDEO_BYTES
+    : MAX_PAYMENT_PROOF_FILE_BYTES;
+}
+
 export function getPrivateFileType(extension, contentType, header, allowMedia = false) {
   const expected = PRIVATE_FILE_TYPES.get(extension);
   if (!expected || (expected.media && !allowMedia) || expected.contentType !== contentType) {
