@@ -747,14 +747,8 @@ function createProgrammePaymentPlanEditor(programme) {
 
   const paymentChoiceLabel = makeTag("label", "", "How learners can pay the course balance");
   const paymentChoice = document.createElement("select");
-    windowStartDate: item.windowStartDate || "",
-    windowEndDate: item.windowEndDate || "",
   paymentChoice.setAttribute("aria-label", `Payment schedule for ${programme.title}`);
   const fullPayment = document.createElement("option");
-  const windowValues = currentInstallments.map((item) => ({
-    startDate: item.windowStartDate,
-    endDate: item.windowEndDate,
-  }));
   fullPayment.value = "full";
   fullPayment.textContent = "Pay the balance in full";
   const threePayments = document.createElement("option");
@@ -764,7 +758,13 @@ function createProgrammePaymentPlanEditor(programme) {
     label: item.label,
     amount: Number(item.amount),
     dueDaysAfterEnrollment: item.dueDaysAfterEnrollment,
+    windowStartDate: item.windowStartDate || "",
+    windowEndDate: item.windowEndDate || "",
     paymentCategory: item.paymentCategory || "installment",
+  }));
+  const windowValues = currentInstallments.map((item) => ({
+    startDate: item.windowStartDate,
+    endDate: item.windowEndDate,
   }));
   const currentTotal = Number(programme.totalFee || 0);
   const currentRegistrationFee = Number(programme.registrationFee || 0);
@@ -789,7 +789,6 @@ function createProgrammePaymentPlanEditor(programme) {
   if (hasCustomSchedule) {
     const customChoice = document.createElement("option");
     customChoice.value = "custom";
-  const windowsEditor = makeTag("div", "programme-payment-windows");
     customChoice.textContent = "Keep current schedule";
     paymentChoice.append(customChoice);
   }
@@ -801,6 +800,7 @@ function createProgrammePaymentPlanEditor(programme) {
       : "full";
   paymentChoiceLabel.append(paymentChoice);
   const scheduleHint = makeTag("p", "admin-field-hint", "");
+  const windowsEditor = makeTag("div", "programme-payment-windows");
 
   const instructionsLabel = makeTag("label", "", "Payment method or account details (optional)");
   const instructions = document.createElement("textarea");
@@ -875,7 +875,6 @@ function createProgrammePaymentPlanEditor(programme) {
     const installments = createInstallments();
     preview.replaceChildren();
     if (!installments) {
-      windowsEditor.replaceChildren();
       preview.append(makeTag(
         "p",
         "admin-message is-error",
@@ -887,6 +886,7 @@ function createProgrammePaymentPlanEditor(programme) {
       return;
     }
     if (!installments.length) {
+      windowsEditor.replaceChildren();
       preview.append(makeTag("p", "", "No payment is due for a free programme."));
     } else {
       const rows = makeTag("div", "programme-payment-preview-list");
@@ -933,14 +933,6 @@ function createProgrammePaymentPlanEditor(programme) {
         ));
         if (!values.startDate || !values.endDate ||
             values.endDate < values.startDate ||
-      if (!allWindowsValid) {
-        preview.append(makeTag(
-          "p",
-          "admin-message is-error",
-          "Set valid, non-overlapping date windows in chronological order for every payment.",
-        ));
-      }
-      save.dataset.windowsValid = String(allWindowsValid);
             (previousWindowEnd && values.startDate <= previousWindowEnd)) {
           allWindowsValid = false;
         }
@@ -952,6 +944,14 @@ function createProgrammePaymentPlanEditor(programme) {
         "programme-payment-preview-total",
         `Total: ${formatFee(installments.reduce((sum, item) => sum + item.amount, 0))}`,
       ));
+      if (!allWindowsValid) {
+        preview.append(makeTag(
+          "p",
+          "admin-message is-error",
+          "Set valid, non-overlapping date windows in chronological order for every payment.",
+        ));
+      }
+      save.dataset.windowsValid = String(allWindowsValid);
     }
     const validFee = Number.isSafeInteger(enteredTotal) &&
       totalFee.value.trim() !== "" &&
@@ -1000,7 +1000,6 @@ function createProgrammePaymentPlanEditor(programme) {
         }),
       });
       await loadProgrammes();
-    windowsEditor,
       setMessage(courseMessage, `Payment arrangement for ${programme.title} was saved.`);
     } catch (error) {
       setMessage(courseMessage, error.message, true);
@@ -1012,6 +1011,7 @@ function createProgrammePaymentPlanEditor(programme) {
     registrationLabel,
     paymentChoiceLabel,
     scheduleHint,
+    windowsEditor,
     instructionsLabel,
     instructions,
     makeTag("p", "admin-field-hint", "Registration is included in the total. The remaining balance is paid in full or split into three monthly installments. Amounts are generated automatically."),
@@ -2203,6 +2203,17 @@ function renderEnrollmentRequests(requests) {
     const historyButton = makeTag("button", "small-action", "View history");
     historyButton.type = "button";
     const historyPanel = makeTag("div", "enrollment-history");
+    historyPanel.hidden = true;
+    historyButton.addEventListener("click", () => {
+      historyPanel.hidden = !historyPanel.hidden;
+      if (!historyPanel.hidden) void loadEnrollmentHistory(request, historyPanel);
+    });
+    actions.append(approveEnrollmentButton, rejectEnrollmentButton, historyButton);
+    row.append(details, actions, historyPanel);
+    enrollmentList.append(row);
+  }
+}
+
 function currentDoualaDate() {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone: "Africa/Douala",
@@ -2220,17 +2231,6 @@ function formatDoualaPaymentDate(value) {
     dateStyle: "medium",
     timeZone: "Africa/Douala",
   }).format(new Date(`${value}T12:00:00+01:00`));
-}
-
-    historyPanel.hidden = true;
-    historyButton.addEventListener("click", () => {
-      historyPanel.hidden = !historyPanel.hidden;
-      if (!historyPanel.hidden) void loadEnrollmentHistory(request, historyPanel);
-    });
-    actions.append(approveEnrollmentButton, rejectEnrollmentButton, historyButton);
-    row.append(details, actions, historyPanel);
-    enrollmentList.append(row);
-  }
 }
 
 function renderPaymentManagement() {
@@ -2359,9 +2359,20 @@ function renderPaymentManagement() {
 
     let paidToAllocate = Math.max(Number(record.amountPaid) || 0, 0);
     const paymentOptions = record.installments.map((installment, index) => {
+      const amount = Number(installment.amount);
+      const paidToward = Math.min(paidToAllocate, amount);
+      paidToAllocate -= paidToward;
+      return {
+        ...installment,
+        sequenceNumber: Number(installment.sequenceNumber) || index + 1,
+        amountDue: Math.max(amount - paidToward, 0),
+      };
+    });
+    const nextPayment = paymentOptions.find((installment) => installment.amountDue > 0);
+    const paymentPending = Number(record.amountPending) > 0;
     const nextPaymentWindowNotOpen = Boolean(nextPayment?.windowStartDate) &&
       currentDoualaDate() < nextPayment.windowStartDate;
-      const amount = Number(installment.amount);
+    const detailSections = makeTag("div", "payment-record-details");
     if (record.paymentStatus === "owing" && record.whatsappNumber && nextPayment) {
       const digits = String(record.whatsappNumber).replace(/\D/g, "");
       if (digits) {
@@ -2381,21 +2392,6 @@ function renderPaymentManagement() {
         ));
       }
     }
-      const paidToward = Math.min(paidToAllocate, amount);
-      paidToAllocate -= paidToward;
-      return {
-        ...installment,
-        sequenceNumber: Number(installment.sequenceNumber) || index + 1,
-        amountDue: Math.max(amount - paidToward, 0),
-      };
-    });
-    const nextPayment = paymentOptions.find((installment) => installment.amountDue > 0);
-    const paymentPending = Number(record.amountPending) > 0;
-    const detailSections = makeTag("div", "payment-record-details");
-        const windowStart = installment.windowStartDate || "";
-        const windowEnd = installment.windowEndDate || "";
-        const windowNotOpen = Boolean(windowStart) && currentDoualaDate() < windowStart;
-        const windowExpired = Boolean(windowEnd) && currentDoualaDate() > windowEnd;
     if (paymentOptions.length) {
       const schedule = makeTag("div", "payment-schedule");
       schedule.append(makeTag(
@@ -2407,6 +2403,10 @@ function renderPaymentManagement() {
         schedule.append(makeTag("p", "payment-schedule-note", record.paymentInstructions));
       }
       for (const installment of paymentOptions) {
+        const windowStart = installment.windowStartDate || "";
+        const windowEnd = installment.windowEndDate || "";
+        const windowNotOpen = Boolean(windowStart) && currentDoualaDate() < windowStart;
+        const windowExpired = Boolean(windowEnd) && currentDoualaDate() > windowEnd;
         const statusText = installment.amountDue === 0
           ? "Paid"
           : paymentPending
@@ -2518,9 +2518,6 @@ function renderPaymentManagement() {
       const recordForm = makeTag("form", "record-payment-form");
       recordSection.append(makeTag("summary", "", "Record a payment"));
       if (paymentOptions.length && nextPayment) {
-          const dateWindow = installment.windowStartDate && installment.windowEndDate
-            ? ` · ${formatDoualaPaymentDate(installment.windowStartDate)}–${formatDoualaPaymentDate(installment.windowEndDate)} (Africa/Douala)`
-            : "";
         const categoryLabel = makeTag("label", "", "Payment received for");
         const categoryInput = document.createElement("select");
         categoryInput.name = "sequenceNumber";
@@ -2530,9 +2527,11 @@ function renderPaymentManagement() {
         amountInput.name = "amount";
         amountInput.readOnly = true;
         amountInput.required = true;
-          option.dataset.windowStartDate = installment.windowStartDate || "";
         amountInput.setAttribute("aria-label", "Scheduled amount to record in XAF");
         for (const installment of paymentOptions) {
+          const dateWindow = installment.windowStartDate && installment.windowEndDate
+            ? ` · ${formatDoualaPaymentDate(installment.windowStartDate)}–${formatDoualaPaymentDate(installment.windowEndDate)} (Africa/Douala)`
+            : "";
           const option = makeTag(
             "option",
             "",
@@ -2542,6 +2541,7 @@ function renderPaymentManagement() {
           option.value = String(installment.sequenceNumber);
           option.dataset.amount = String(installment.amountDue);
           option.dataset.paymentCategory = installment.paymentCategory || "installment";
+          option.dataset.windowStartDate = installment.windowStartDate || "";
           option.disabled = paymentPending ||
             installment.amountDue === 0 ||
             installment.sequenceNumber !== nextPayment.sequenceNumber ||

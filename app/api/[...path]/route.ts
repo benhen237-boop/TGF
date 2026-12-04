@@ -36,8 +36,10 @@ import {
   validateWhiteboardStrokes,
 } from "../../../server/learning-validation.js";
 import {
+  getPaymentProofMaxBytes,
   getPrivateCloudinaryUploadMismatches,
   getPrivateFileType,
+  MAX_PAYMENT_PROOF_VIDEO_BYTES,
 } from "../../../server/private-file-validation.js";
 import {
   COURSE_UPLOAD_LIMITS,
@@ -2024,6 +2026,8 @@ function serializeProgramme(programme: ProgrammeRow) {
             label: installment.label,
             amount: Number(installment.amount),
             dueDaysAfterEnrollment: installment.due_days_after_enrollment,
+            windowStartDate: installment.window_start_date || null,
+            windowEndDate: installment.window_end_date || null,
             paymentCategory: installment.payment_category,
           })),
         }
@@ -2379,32 +2383,16 @@ async function listProgrammes(admin = false): Promise<Response> {
                     'label', inst.label,
                     'amount', inst.amount,
                     'due_days_after_enrollment', inst.due_days_after_enrollment,
+                    'window_start_date', inst.window_start_date,
+                    'window_end_date', inst.window_end_date,
                     'payment_category', inst.payment_category
-      const planVersion = await client.query<{ id: string }>(
-        `INSERT INTO tgf_programme_payment_plan_versions
-           (programme_id, version_number, total_fee, registration_fee, effective_from)
-         VALUES ($1, 1, $2, $3, NOW())
-         RETURNING id`,
-        [created.rows[0].id, programme.registrationFee, programme.registrationFee],
-      );
-      await client.query(
-        `UPDATE tgf_programmes
-         SET current_payment_plan_version_id = $2
-         WHERE id = $1`,
-        [created.rows[0].id, planVersion.rows[0].id],
-      );
                   ) ORDER BY inst.sequence_number)
-        await client.query(
-          `INSERT INTO tgf_programme_payment_plan_version_installments
-             (plan_version_id, sequence_number, label, amount, payment_category,
-              due_days_after_enrollment)
-           VALUES ($1, 1, 'Registration fee', $2, 'registration', 0)`,
-          [planVersion.rows[0].id, programme.registrationFee],
-        );
                   FROM tgf_programme_payment_plan_version_installments inst
                   WHERE inst.plan_version_id = version.id
                 ), '[]'::json) AS payment_installments` : ""}
        FROM tgf_programmes p
+       ${admin ? `LEFT JOIN tgf_programme_payment_plan_versions version
+         ON version.id = p.current_payment_plan_version_id` : ""}
        WHERE p.deleted_at IS NULL ${admin ? "" : "AND p.is_active = TRUE"}
        ORDER BY p.sort_order ASC, lower(p.title) ASC`,
     );
@@ -2443,30 +2431,43 @@ async function saveProgramme(request: Request, id?: string): Promise<Response> {
           });
         }
         const updated = await client.query<ProgrammeRow>(
-        version_id: string | null;
-        version_number: number | null;
           `UPDATE tgf_programmes SET title = $2, description = $3, sort_order = $4,
              is_active = $5, registration_fee = $6, updated_at = NOW()
            WHERE id = $1
            RETURNING id, title, description, sort_order, is_active, registration_fee::text`,
           [id, programme.title, programme.description, programme.sortOrder, programme.isActive, programme.registrationFee],
         );
-          window_start_date: string | null;
-          window_end_date: string | null;
         await client.query("COMMIT");
         return jsonResponse(200, serializeProgramme(updated.rows[0]));
       }
-                version.id AS version_id, version.version_number,
       const created = await client.query<ProgrammeRow>(
         `INSERT INTO tgf_programmes
            (title, description, sort_order, is_active, registration_fee, total_fee)
          VALUES ($1, $2, $3, $4, $5, $5)
          RETURNING id, title, description, sort_order, is_active, registration_fee::text`,
         [programme.title, programme.description, programme.sortOrder, programme.isActive, programme.registrationFee],
-                    'window_start_date', inst.window_start_date,
-                    'window_end_date', inst.window_end_date,
+      );
+      const planVersion = await client.query<{ id: string }>(
+        `INSERT INTO tgf_programme_payment_plan_versions
+           (programme_id, version_number, total_fee, registration_fee, effective_from)
+         VALUES ($1, 1, $2, $3, NOW())
+         RETURNING id`,
+        [created.rows[0].id, programme.registrationFee, programme.registrationFee],
+      );
+      await client.query(
+        `UPDATE tgf_programmes
+         SET current_payment_plan_version_id = $2
+         WHERE id = $1`,
+        [created.rows[0].id, planVersion.rows[0].id],
       );
       if (programme.registrationFee > 0) {
+        await client.query(
+          `INSERT INTO tgf_programme_payment_plan_version_installments
+             (plan_version_id, sequence_number, label, amount, payment_category,
+              due_days_after_enrollment)
+           VALUES ($1, 1, 'Registration fee', $2, 'registration', 0)`,
+          [planVersion.rows[0].id, programme.registrationFee],
+        );
         await client.query(
           `INSERT INTO tgf_programme_payment_installments
              (programme_id, sequence_number, label, amount, due_days_after_enrollment, payment_category)
@@ -2503,52 +2504,34 @@ async function saveProgrammePaymentPlan(
     const body = await readJson(request);
     const client = await pool.connect();
     try {
-          current.rows[0].registration_fee,
       await client.query("BEGIN");
       const current = await client.query<{
         title: string;
         registration_fee: string;
         total_fee: string;
-      if (current.rows[0].version_id) {
-        await client.query(
-          `UPDATE tgf_programme_payment_plan_versions
-           SET effective_to = NOW()
-           WHERE id = $1 AND effective_to IS NULL`,
-          [current.rows[0].version_id],
-        );
-      }
-      const version = await client.query<{ id: string }>(
-        `INSERT INTO tgf_programme_payment_plan_versions
-           (programme_id, version_number, total_fee, registration_fee,
-            payment_instructions, effective_from, changed_by)
-         VALUES ($1, $2, $3, $4, $5, NOW(), $6)
-         RETURNING id`,
-        [
-          programmeId,
-          (current.rows[0].version_number || 0) + 1,
-          validation.paymentPlan.totalFee,
-          registrationFee,
-          validation.paymentPlan.paymentInstructions,
-          databaseActorId(administratorId),
-        ],
-      );
         payment_instructions: string;
+        version_id: string | null;
+        version_number: number | null;
         installments: Array<{
           sequence_number: number;
           label: string;
           amount: string;
           due_days_after_enrollment: number | null;
           payment_category: string;
+          window_start_date: string | null;
+          window_end_date: string | null;
         }>;
       }>(
         `SELECT p.title, p.registration_fee::text, p.total_fee::text, p.payment_instructions,
-          version.rows[0].id,
+                version.id AS version_id, version.version_number,
                 COALESCE((
                   SELECT json_agg(json_build_object(
                     'sequence_number', inst.sequence_number,
                     'label', inst.label,
                     'amount', inst.amount::text,
                     'due_days_after_enrollment', inst.due_days_after_enrollment,
+                    'window_start_date', inst.window_start_date,
+                    'window_end_date', inst.window_end_date,
                     'payment_category', inst.payment_category
                   ) ORDER BY inst.sequence_number)
                   FROM tgf_programme_payment_plan_version_installments inst
@@ -2557,8 +2540,6 @@ async function saveProgrammePaymentPlan(
          FROM tgf_programmes p
          LEFT JOIN tgf_programme_payment_plan_versions version
            ON version.id = p.current_payment_plan_version_id
-            installment.windowStartDate,
-            installment.windowEndDate,
          WHERE p.id = $1
          FOR UPDATE OF p`,
         [programmeId],
@@ -2589,8 +2570,32 @@ async function saveProgrammePaymentPlan(
           programmeId,
           current.rows[0].title,
           current.rows[0].total_fee,
+          current.rows[0].registration_fee,
           current.rows[0].payment_instructions,
           JSON.stringify(current.rows[0].installments),
+          databaseActorId(administratorId),
+        ],
+      );
+      if (current.rows[0].version_id) {
+        await client.query(
+          `UPDATE tgf_programme_payment_plan_versions
+           SET effective_to = NOW()
+           WHERE id = $1 AND effective_to IS NULL`,
+          [current.rows[0].version_id],
+        );
+      }
+      const version = await client.query<{ id: string }>(
+        `INSERT INTO tgf_programme_payment_plan_versions
+           (programme_id, version_number, total_fee, registration_fee,
+            payment_instructions, effective_from, changed_by)
+         VALUES ($1, $2, $3, $4, $5, NOW(), $6)
+         RETURNING id`,
+        [
+          programmeId,
+          (current.rows[0].version_number || 0) + 1,
+          validation.paymentPlan.totalFee,
+          registrationFee,
+          validation.paymentPlan.paymentInstructions,
           databaseActorId(administratorId),
         ],
       );
@@ -2604,6 +2609,7 @@ async function saveProgrammePaymentPlan(
           validation.paymentPlan.totalFee,
           registrationFee,
           validation.paymentPlan.paymentInstructions,
+          version.rows[0].id,
         ],
       );
       for (const installment of validation.paymentPlan.installments) {
@@ -2618,6 +2624,8 @@ async function saveProgrammePaymentPlan(
             installment.label,
             installment.amount,
             installment.paymentCategory,
+            installment.windowStartDate,
+            installment.windowEndDate,
           ],
         );
       }
@@ -2935,6 +2943,7 @@ async function listStudentCourses(userId: string): Promise<Response> {
       course_content_id: string | null;
       course_content_title: string | null;
       course_content_type: string | null;
+      payment_plan_version_id: string | null;
     }>(
         `SELECT p.id, p.title, p.description, p.sort_order, p.is_active,
                 p.curriculum_module_count,
@@ -2942,8 +2951,6 @@ async function listStudentCourses(userId: string): Promise<Response> {
                 source.content_type AS course_content_type,
                 COALESCE(e.registration_fee, payment_plan.registration_fee,
                   p.registration_fee)::text AS registration_fee,
-              windowStartDate: installment.window_start_date,
-              windowEndDate: installment.window_end_date,
                 COALESCE(payment_plan.total_fee, p.total_fee)::text AS total_fee,
                 COALESCE(payment_plan.payment_instructions, p.payment_instructions) AS payment_instructions,
                 payment_plan.id AS payment_plan_version_id,
@@ -2959,6 +2966,8 @@ async function listStudentCourses(userId: string): Promise<Response> {
                     'label', inst.label,
                     'amount', inst.amount::text,
                     'due_days_after_enrollment', inst.due_days_after_enrollment,
+                    'window_start_date', inst.window_start_date,
+                    'window_end_date', inst.window_end_date,
                     'payment_category', inst.payment_category
                   ) ORDER BY inst.sequence_number)
                   FROM tgf_programme_payment_plan_version_installments inst
@@ -2980,6 +2989,9 @@ async function listStudentCourses(userId: string): Promise<Response> {
                 ), 0)::text AS amount_pending
          FROM tgf_programmes p
          LEFT JOIN tgf_enrollments e ON e.programme_id = p.id AND e.user_id = $1
+         LEFT JOIN tgf_programme_payment_plan_versions payment_plan
+           ON payment_plan.id = COALESCE(e.payment_plan_version_id,
+             p.current_payment_plan_version_id)
          LEFT JOIN tgf_course_submissions source
            ON source.id = p.curriculum_submission_id AND source.review_status = 'approved'
          LEFT JOIN LATERAL (
@@ -3003,6 +3015,8 @@ async function listStudentCourses(userId: string): Promise<Response> {
               label: installment.label,
               amount: Number(installment.amount),
               dueDaysAfterEnrollment: installment.due_days_after_enrollment,
+              windowStartDate: installment.window_start_date,
+              windowEndDate: installment.window_end_date,
               paymentCategory: installment.payment_category,
               dueAt: installment.due_days_after_enrollment !== null && programme.enrolled_at
                 ? new Date(new Date(programme.enrolled_at).getTime() +
@@ -3069,8 +3083,6 @@ async function listStudentCourses(userId: string): Promise<Response> {
              LEFT JOIN tgf_locations location ON location.id = l.location_id
              WHERE p.id = $1 AND l.is_active = TRUE AND l.deleted_at IS NULL
                AND l.approval_status = 'approved'
-            windowStartDate: installment.window_start_date,
-            windowEndDate: installment.window_end_date,
                AND t.account_status = 'active' AND t.is_frozen = FALSE
                AND l.starts_at >= NOW() - INTERVAL '2 hours'
              ORDER BY l.starts_at LIMIT 50`,
@@ -3105,18 +3117,6 @@ async function listStudentCourses(userId: string): Promise<Response> {
           return {
             ...serializeModule(
               module,
-const MAX_PAYMENT_PROOF_REQUEST_BYTES = MAX_PAYMENT_PROOF_VIDEO_BYTES + 128 * 1024;
-
-function getCurrentDateInDouala(): string {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Africa/Douala",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(new Date());
-  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-  return `${values.year}-${values.month}-${values.day}`;
-}
               isUnlocked,
               weeks,
             ),
@@ -3142,6 +3142,8 @@ function getCurrentDateInDouala(): string {
             label: installment.label,
             amount: Number(installment.amount),
             dueDaysAfterEnrollment: installment.due_days_after_enrollment,
+            windowStartDate: installment.window_start_date,
+            windowEndDate: installment.window_end_date,
             paymentCategory: installment.payment_category,
             dueAt: installment.due_days_after_enrollment !== null && programme.enrolled_at
               ? new Date(new Date(programme.enrolled_at).getTime() +
@@ -3176,6 +3178,18 @@ function getCurrentDateInDouala(): string {
 }
 
 const MAX_PRIVATE_UPLOAD_BYTES = COURSE_UPLOAD_LIMITS.documentBytes;
+const MAX_PAYMENT_PROOF_REQUEST_BYTES = MAX_PAYMENT_PROOF_VIDEO_BYTES + 128 * 1024;
+
+function getCurrentDateInDouala(): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Africa/Douala",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
 
 function cloudinaryParameterSignature(parameters: Record<string, string>): string {
   const apiSecret = process.env.CLOUDINARY_API_SECRET;
@@ -3273,6 +3287,22 @@ async function validatePrivateUpload(
 
   const filename = path.basename(file.name.replace(/[\u0000-\u001f\u007f]/g, "")).slice(0, 200);
   return { ...expected, filename };
+}
+
+async function validatePaymentProofUpload(file: File): Promise<{
+  contentType: string;
+  format: string;
+  filename: string;
+}> {
+  const extension = path.extname(file.name).toLowerCase();
+  const maxBytes = getPaymentProofMaxBytes(extension);
+  if (!maxBytes) {
+    throw Object.assign(
+      new Error("Upload PDF, JPG, PNG, WebP, DOC, DOCX, MP4, MOV or WebM payment evidence."),
+      { status: 400 },
+    );
+  }
+  return validatePrivateUpload(file, true, maxBytes);
 }
 
 async function uploadPrivateCloudinaryFile(
@@ -4111,7 +4141,6 @@ async function submitStudentPayment(request: Request, userId: string): Promise<R
       ? String(form.get("enrollmentId"))
       : "";
     const amountValue = typeof form.get("amount") === "string" ? String(form.get("amount")) : "";
-        window_start_date: string | null;
     const amount = /^\d+$/.test(amountValue) ? Number(amountValue) : NaN;
     const sequenceValue = typeof form.get("sequenceNumber") === "string"
       ? String(form.get("sequenceNumber"))
@@ -4145,15 +4174,6 @@ async function submitStudentPayment(request: Request, userId: string): Promise<R
          FOR UPDATE OF e`,
         [enrollmentId, userId],
       );
-      if (selectedPayment.window_start_date &&
-          getCurrentDateInDouala() < selectedPayment.window_start_date) {
-        await client.query("ROLLBACK");
-        await destroyPrivateCloudinaryAsset(uploaded.publicId);
-        uploaded = null;
-        return jsonResponse(409, {
-          error: "This payment window has not opened yet. You can submit evidence from its start date.",
-        });
-      }
       if (!enrollment.rowCount) {
         await client.query("ROLLBACK");
         await destroyPrivateCloudinaryAsset(uploaded.publicId);
@@ -4180,6 +4200,7 @@ async function submitStudentPayment(request: Request, userId: string): Promise<R
         sequence_number: number;
         amount: string;
         label: string;
+        window_start_date: string | null;
       }>(
         `SELECT sequence_number, amount::text, label, window_start_date::text
          FROM tgf_programme_payment_plan_version_installments
@@ -4212,6 +4233,15 @@ async function submitStudentPayment(request: Request, userId: string): Promise<R
         await destroyPrivateCloudinaryAsset(uploaded.publicId);
         uploaded = null;
         return jsonResponse(409, { error: "The selected payment is no longer available. Refresh and try again." });
+      }
+      if (selectedPayment.window_start_date &&
+          getCurrentDateInDouala() < selectedPayment.window_start_date) {
+        await client.query("ROLLBACK");
+        await destroyPrivateCloudinaryAsset(uploaded.publicId);
+        uploaded = null;
+        return jsonResponse(409, {
+          error: "This payment window has not opened yet. You can submit evidence from its start date.",
+        });
       }
       const remaining = Number(enrollment.rows[0].total_fee) -
         Number(totals.rows[0].approved) - Number(totals.rows[0].pending);
@@ -4401,6 +4431,8 @@ async function listPaymentManagement(): Promise<Response> {
         amount: string;
         due_days_after_enrollment: number | null;
         payment_category: string;
+        window_start_date: string | null;
+        window_end_date: string | null;
       }>;
       payments: Array<{
         id: string;
@@ -4438,12 +4470,17 @@ async function listPaymentManagement(): Promise<Response> {
            SUM(amount) FILTER (WHERE status = 'pending') AS amount_pending
          FROM tgf_payment_submissions WHERE enrollment_id = e.id
        ) totals ON TRUE
+       LEFT JOIN tgf_programme_payment_plan_versions plan
+         ON plan.id = COALESCE(e.payment_plan_version_id,
+           p.current_payment_plan_version_id)
        LEFT JOIN LATERAL (
          SELECT json_agg(json_build_object(
            'sequence_number', i.sequence_number,
            'label', i.label,
            'amount', i.amount::text,
            'due_days_after_enrollment', i.due_days_after_enrollment,
+           'window_start_date', i.window_start_date,
+           'window_end_date', i.window_end_date,
            'payment_category', i.payment_category
          ) ORDER BY i.sequence_number) AS installments
          FROM tgf_programme_payment_plan_version_installments i
@@ -4451,8 +4488,6 @@ async function listPaymentManagement(): Promise<Response> {
        ) inst ON TRUE
        LEFT JOIN LATERAL (
          SELECT json_agg(payment_entry.entry ORDER BY payment_entry.submitted_at DESC) AS payments
-        windowStartDate: installment.window_start_date,
-        windowEndDate: installment.window_end_date,
          FROM (
            SELECT json_build_object(
              'id', payment.id,
@@ -4464,7 +4499,6 @@ async function listPaymentManagement(): Promise<Response> {
              'rejection_reason', payment.rejection_reason,
              'original_filename', payment.original_filename,
              'submitted_at', payment.submitted_at
-        whatsappNumber: row.whatsapp_number,
            ) AS entry, payment.submitted_at
            FROM tgf_payment_submissions payment
            WHERE payment.enrollment_id = e.id
@@ -4513,6 +4547,8 @@ async function listPaymentManagement(): Promise<Response> {
         label: installment.label,
         amount: Number(installment.amount),
         dueDaysAfterEnrollment: installment.due_days_after_enrollment,
+        windowStartDate: installment.window_start_date,
+        windowEndDate: installment.window_end_date,
         paymentCategory: installment.payment_category,
         dueAt: installment.due_days_after_enrollment !== null
           ? new Date(new Date(row.enrolled_at).getTime() +
@@ -4524,6 +4560,7 @@ async function listPaymentManagement(): Promise<Response> {
         userId: row.user_id,
         fullName: row.full_name,
         email: row.email,
+        whatsappNumber: row.whatsapp_number,
         programmeId: row.programme_id,
         programmeTitle: row.programme_title,
         enrollmentStatus: row.approval_status,
@@ -4566,7 +4603,6 @@ async function recordAdminPayment(request: Request, enrollmentId: string, admini
     const paymentCategory = typeof body.paymentCategory === "string"
       ? body.paymentCategory.trim()
       : "";
-        window_start_date: string | null;
     const sequenceNumber = typeof body.sequenceNumber === "number"
       ? body.sequenceNumber
       : Number(body.sequenceNumber);
@@ -4594,11 +4630,6 @@ async function recordAdminPayment(request: Request, enrollmentId: string, admini
       const enrollment = await client.query<{ total_fee: string; plan_version_id: string }>(
         `SELECT version.total_fee::text, version.id AS plan_version_id
          FROM tgf_enrollments e
-      if (selectedInstallment.window_start_date &&
-          getCurrentDateInDouala() < selectedInstallment.window_start_date) {
-        await client.query("ROLLBACK");
-        return jsonResponse(409, { error: "This payment window has not opened yet." });
-      }
          JOIN tgf_programme_payment_plan_versions version
            ON version.id = e.payment_plan_version_id
          WHERE e.id = $1 AND e.approval_status = 'approved'
@@ -4631,6 +4662,7 @@ async function recordAdminPayment(request: Request, enrollmentId: string, admini
         amount: string;
         payment_category: string;
         label: string;
+        window_start_date: string | null;
       }>(
         `SELECT sequence_number, amount::text, payment_category, label,
                 window_start_date::text
@@ -4657,6 +4689,11 @@ async function recordAdminPayment(request: Request, enrollmentId: string, admini
         return jsonResponse(409, {
           error: "Choose the next unpaid payment category and its exact scheduled amount.",
         });
+      }
+      if (selectedInstallment.window_start_date &&
+          getCurrentDateInDouala() < selectedInstallment.window_start_date) {
+        await client.query("ROLLBACK");
+        return jsonResponse(409, { error: "This payment window has not opened yet." });
       }
 
       await client.query(
