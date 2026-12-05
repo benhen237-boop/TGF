@@ -806,8 +806,44 @@
 }
 
 .enrollment-approve:disabled {
-  cursor: wait;
+  cursor: not-allowed;
   opacity: 0.6;
+}
+
+.enrollment-approve:not(:disabled) {
+  cursor: pointer;
+}
+
+.enrollment-request .small-action {
+  min-height: 44px;
+}
+
+.enrollment-approval-reason {
+  flex-basis: 100%;
+  margin: 0;
+  color: #625d57;
+}
+
+.button.is-loading,
+.small-action.is-loading,
+.button.is-loading:hover,
+.small-action.is-loading:hover {
+  cursor: progress !important;
+}
+
+.button-spinner {
+  display: inline-block;
+  width: 0.9em;
+  height: 0.9em;
+  flex: 0 0 0.9em;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: button-spinner-rotation 700ms linear infinite;
+}
+
+@keyframes button-spinner-rotation {
+  to { transform: rotate(360deg); }
 }
 
 .receipt-viewer-dialog {
@@ -2630,6 +2666,10 @@
   font-weight: 600;
 }
 
+.small-action:disabled {
+  cursor: not-allowed;
+}
+
 .small-action:hover {
   border-color: var(--admin-accent);
   background: var(--admin-accent-soft);
@@ -2852,7 +2892,7 @@
 }
 
 .admin-form-actions .button:disabled {
-  cursor: wait;
+  cursor: not-allowed;
   opacity: 0.65;
 }
 
@@ -2916,7 +2956,7 @@
 }
 
 .login-form .button:disabled {
-  cursor: wait;
+  cursor: not-allowed;
   opacity: 0.65;
 }
 
@@ -6996,7 +7036,7 @@
 }
 
 .livekit-theme-toggle:disabled {
-  cursor: wait;
+  cursor: not-allowed;
   opacity: 0.65;
 }
 
@@ -7044,7 +7084,7 @@
 }
 
 .livekit-header-actions .button-danger:disabled {
-  cursor: wait;
+  cursor: not-allowed;
   opacity: 0.7;
 }
 

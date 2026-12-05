@@ -270,6 +270,26 @@ function setMessage(element, message, isError = false) {
   element.classList.toggle("is-error", isError);
 }
 
+function setButtonLoading(button, loading, label = "") {
+  if (!button) return;
+  if (loading) {
+    button.dataset.originalLabel = button.textContent;
+    button.disabled = true;
+    button.classList.add("is-loading");
+    button.setAttribute("aria-busy", "true");
+    const spinner = makeTag("span", "button-spinner");
+    spinner.setAttribute("aria-hidden", "true");
+    button.replaceChildren(spinner, document.createTextNode(label || button.dataset.originalLabel));
+    return;
+  }
+  const originalLabel = button.dataset.originalLabel || button.textContent;
+  button.classList.remove("is-loading");
+  button.removeAttribute("aria-busy");
+  button.removeAttribute("data-original-label");
+  button.disabled = false;
+  button.textContent = originalLabel;
+}
+
 function setDashboardView(viewName) {
   const panels = [...dashboardPanel.querySelectorAll("[data-admin-view-panel]")];
   const selectedPanel = panels.find((panel) => panel.dataset.adminViewPanel === viewName);
@@ -2410,26 +2430,43 @@ function renderEnrollmentRequests(requests) {
         ? "visibility-badge"
         : "visibility-badge is-hidden",
       request.paymentStatus
-        ? `Payment ${request.paymentStatus}`
+        ? request.paymentStatus === "approved"
+          ? "Payment verified"
+          : request.paymentStatus === "pending"
+            ? "Payment pending"
+            : `Payment ${request.paymentStatus}`
         : Number(request.registrationFee) === 0
           ? "Payment not required"
           : "Payment evidence missing",
     );
     actions.append(paymentStatus);
     if (request.paymentId && request.paymentStatus === "pending") {
-      if (viewedPaymentEvidence.has(request.paymentId)) {
-        appendPaymentReviewButtons(actions, { ...request, enrollmentId: request.id }, {
-          id: request.paymentId,
-        });
-      }
+      const verifyPaymentButton = makeTag("button", "small-action", "Mark payment as verified");
+      verifyPaymentButton.type = "button";
+      verifyPaymentButton.addEventListener("click", () => void reviewPayment({
+        fullName: request.fullName,
+        paymentId: request.paymentId,
+        enrollmentId: request.id,
+      }, "approve", verifyPaymentButton));
+      const rejectPaymentButton = makeTag("button", "small-action small-action-danger", "Reject payment");
+      rejectPaymentButton.type = "button";
+      rejectPaymentButton.addEventListener("click", () => void reviewPayment({
+        fullName: request.fullName,
+        paymentId: request.paymentId,
+        enrollmentId: request.id,
+      }, "reject", rejectPaymentButton));
+      actions.append(verifyPaymentButton, rejectPaymentButton);
     }
     const approveEnrollmentButton = makeTag("button", "small-action enrollment-approve", "Approve enrollment");
     approveEnrollmentButton.type = "button";
     const canApproveEnrollment = Number(request.registrationFee) === 0 || request.paymentStatus === "approved";
     approveEnrollmentButton.disabled = !canApproveEnrollment;
-    approveEnrollmentButton.title = canApproveEnrollment
-      ? ""
-      : "Verify the payment before approving enrollment.";
+    const approvalReason = !canApproveEnrollment
+      ? request.paymentId
+        ? "Verify the payment receipt first."
+        : "A receipt must be submitted and verified before enrollment approval."
+      : "";
+    approveEnrollmentButton.title = approvalReason;
     approveEnrollmentButton.addEventListener("click", () =>
       void reviewEnrollment(request, "approve", approveEnrollmentButton));
     const rejectEnrollmentButton = makeTag("button", "small-action small-action-danger", "Reject enrollment");
@@ -2445,6 +2482,12 @@ function renderEnrollmentRequests(requests) {
       if (!historyPanel.hidden) void loadEnrollmentHistory(request, historyPanel);
     });
     actions.append(approveEnrollmentButton, rejectEnrollmentButton, historyButton);
+    if (approvalReason) {
+      const reasonNote = makeTag("p", "admin-location-subtitle enrollment-approval-reason", approvalReason);
+      reasonNote.id = `enrollment-approval-reason-${request.id}`;
+      approveEnrollmentButton.setAttribute("aria-describedby", reasonNote.id);
+      actions.append(reasonNote);
+    }
     row.append(details, actions, historyPanel);
     enrollmentList.append(row);
   }
@@ -3060,8 +3103,10 @@ async function loadEnrollments() {
     const requests = await requestJson("/api/admin/enrollments");
     renderEnrollmentRequests(requests);
     setMessage(enrollmentMessage, "");
+    return true;
   } catch (error) {
     setMessage(enrollmentMessage, error.message, true);
+    return false;
   }
 }
 
@@ -3717,6 +3762,8 @@ function promptForRejectionReason(title) {
 }
 
 async function reviewPayment(request, action, button) {
+  if (button.dataset.actionRunning === "true") return;
+  button.dataset.actionRunning = "true";
   button.disabled = true;
   const statusMessage = document.querySelector("[data-admin-view-panel=payments]").hidden
     ? enrollmentMessage
@@ -3726,52 +3773,93 @@ async function reviewPayment(request, action, button) {
     : "";
   if (action === "reject" && reason === null) {
     button.disabled = false;
+    delete button.dataset.actionRunning;
     return;
   }
   if (action === "reject" && reason.trim().length < 5) {
     setMessage(enrollmentMessage, "Enter a rejection reason of at least 5 characters.", true);
     button.disabled = false;
+    delete button.dataset.actionRunning;
     return;
   }
+  if (action === "approve" && !(await window.tgfDialogs.confirm(
+    `Mark ${request.fullName}'s payment as verified?`,
+  ))) {
+    button.disabled = false;
+    delete button.dataset.actionRunning;
+    return;
+  }
+  setButtonLoading(button, true, action === "approve" ? "Verifying payment…" : "Rejecting payment…");
   setMessage(statusMessage, `${action === "approve" ? "Approving" : "Declining"} ${request.fullName}'s payment…`);
   try {
     await requestJson(`/api/admin/payments/${encodeURIComponent(request.paymentId)}/review`, {
       method: "POST",
       body: JSON.stringify({ action, ...(action === "reject" ? { reason: reason.trim() } : {}) }),
     });
-    await Promise.all([loadEnrollments(), loadPayments()]);
-    setMessage(statusMessage, `${request.fullName}'s payment was ${action === "approve" ? "approved" : "declined"}.`);
+    const [enrollmentsRefreshed] = await Promise.all([loadEnrollments(), loadPayments()]);
+    setMessage(statusMessage, action === "approve"
+      ? enrollmentsRefreshed
+        ? `Payment verified for ${request.fullName}. Enrollment can now be approved.`
+        : `Payment verified for ${request.fullName}, but the enrollment list could not be refreshed. Refresh to continue.`
+      : `${request.fullName}'s payment was declined.`);
   } catch (error) {
     setMessage(statusMessage, error.message, true);
-    button.disabled = false;
+    setButtonLoading(button, false);
+  } finally {
+    delete button.dataset.actionRunning;
   }
 }
 
 async function reviewEnrollment(request, action, button) {
+  if (button.dataset.actionRunning === "true") return;
+  button.dataset.actionRunning = "true";
   button.disabled = true;
+  if (action === "approve" && !(await window.tgfDialogs.confirm(
+    `Approve ${request.fullName}'s enrollment in ${request.programmeTitle}?`,
+  ))) {
+    button.disabled = false;
+    delete button.dataset.actionRunning;
+    return;
+  }
   const reason = action === "reject"
     ? await promptForRejectionReason(`Reject ${request.fullName}'s enrollment`)
     : "";
   if (action === "reject" && reason === null) {
     button.disabled = false;
+    delete button.dataset.actionRunning;
     return;
   }
   if (action === "reject" && reason.trim().length < 5) {
     setMessage(enrollmentMessage, "Enter a rejection reason of at least 5 characters.", true);
     button.disabled = false;
+    delete button.dataset.actionRunning;
     return;
   }
+  setButtonLoading(button, true, action === "approve" ? "Approving enrollment…" : "Rejecting enrollment…");
   setMessage(enrollmentMessage, `${action === "approve" ? "Approving" : "Rejecting"} ${request.fullName}'s enrollment…`);
   try {
     await requestJson(`/api/admin/enrollments/${encodeURIComponent(request.id)}/review`, {
       method: "POST",
       body: JSON.stringify({ action, ...(action === "reject" ? { reason: reason.trim() } : {}) }),
     });
-    await Promise.all([loadEnrollments(), loadPayments()]);
-    setMessage(enrollmentMessage, `${request.fullName}'s enrollment was ${action === "approve" ? "approved" : "rejected"}.`);
+    const [enrollmentsRefreshed] = await Promise.all([loadEnrollments(), loadPayments()]);
+    if (!enrollmentsRefreshed) {
+      setButtonLoading(button, false);
+      setMessage(
+        enrollmentMessage,
+        `Enrollment was ${action === "approve" ? "approved" : "rejected"} for ${request.fullName}, but the list could not be refreshed. Refresh to confirm.`,
+        true,
+      );
+      return;
+    }
+    setMessage(enrollmentMessage, action === "approve"
+      ? `Enrollment approved for ${request.fullName}.`
+      : `${request.fullName}'s enrollment was rejected.`);
   } catch (error) {
     setMessage(enrollmentMessage, error.message, true);
-    button.disabled = false;
+    setButtonLoading(button, false);
+  } finally {
+    delete button.dataset.actionRunning;
   }
 }
 function openEditor(location = null) {
