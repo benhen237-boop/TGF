@@ -2920,9 +2920,6 @@ async function listStudentCourses(userId: string): Promise<Response> {
   try {
     await ensureSchema();
     const programmeResult = await pool.query<ProgrammeRow & {
-         LEFT JOIN tgf_programme_payment_plan_versions payment_plan
-           ON payment_plan.id = COALESCE(e.payment_plan_version_id,
-             p.current_payment_plan_version_id)
       enrollment_status: string | null;
       registration_fee: string;
       total_fee: string;
