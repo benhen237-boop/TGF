@@ -2877,7 +2877,6 @@ async function registerAccount(
            (user_id, account_email, status, actor_kind, changed_at)
          VALUES ($1, $2, 'pending', 'system', NOW())`,
         [id, email],
-      payment_plan_version_id: string | null;
       );
       await client.query("COMMIT");
     } catch (error) {
