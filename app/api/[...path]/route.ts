@@ -2319,16 +2319,12 @@ async function saveBoardMember(request: Request, id?: string): Promise<Response>
             member.hierarchyGroup,
             member.biography,
             member.photoUrl,
-                    'window_start_date', inst.window_start_date,
-                    'window_end_date', inst.window_end_date,
             member.sortOrder,
             member.isActive,
           ],
         )
       : await pool.query<BoardMemberRow>(
           `INSERT INTO tgf_board_members
-       ${admin ? `LEFT JOIN tgf_programme_payment_plan_versions version
-         ON version.id = p.current_payment_plan_version_id` : ""}
              (full_name, position_title, hierarchy_group, biography, photo_url, sort_order, is_active)
            VALUES ($1, $2, $3, $4, $5, $6, $7)
            RETURNING id, full_name, position_title, hierarchy_group, biography,
@@ -4342,7 +4338,6 @@ async function completeStudentModule(userId: string, moduleId: string): Promise<
     return jsonResponse(503, { error: "Your module completion could not be saved." });
   }
 }
-      whatsapp_number: string | null;
 
 async function listPendingEnrollments(): Promise<Response> {
   try {
@@ -4403,6 +4398,7 @@ async function listPaymentManagement(): Promise<Response> {
       enrollment_id: string;
       user_id: string;
       full_name: string;
+      whatsapp_number: string | null;
       email: string;
       programme_id: string;
       programme_title: string;
