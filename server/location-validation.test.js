@@ -499,7 +499,7 @@ test("validates 2-4 enrollment-relative installments with ordered 30-day default
       ...Array.from({ length: count }, (_, index) => ({
         label: `Installment ${index + 1}`,
         paymentCategory: "installment",
-        amount: base + (index < remainder ? 1 : 0),
+        amount: base + (index === count - 1 ? remainder : 0),
         dueDaysAfterEnrollment: (index + 1) * 30,
       })),
     ];
@@ -510,6 +510,10 @@ test("validates 2-4 enrollment-relative installments with ordered 30-day default
     }, 500);
     assert.equal(result.error, undefined);
     assert.equal(result.paymentPlan.installments.length, count + 1);
+    assert.deepEqual(
+      result.paymentPlan.installments.slice(1).map((item) => item.amount),
+      Array.from({ length: count }, (_, index) => base + (index === count - 1 ? remainder : 0)),
+    );
     assert.equal(
       result.paymentPlan.installments.reduce((sum, item) => sum + item.amount, 0),
       balance + 500,
@@ -527,11 +531,32 @@ test("validates enrollment-relative due-day order and keeps timing modes separat
     ],
   };
   assert.equal(validateProgrammePaymentPlan(plan).paymentPlan.installments.length, 2);
+  assert.equal(validateProgrammePaymentPlan({
+    ...plan,
+    installments: [
+      { ...plan.installments[0], dueDaysAfterEnrollment: 45 },
+      plan.installments[1],
+    ],
+  }).error, undefined);
   assert.ok(validateProgrammePaymentPlan({
     ...plan,
     installments: [
       plan.installments[0],
       { ...plan.installments[1], dueDaysAfterEnrollment: 29 },
+    ],
+  }).error);
+  assert.ok(validateProgrammePaymentPlan({
+    ...plan,
+    installments: [
+      { ...plan.installments[0], dueDaysAfterEnrollment: 0 },
+      plan.installments[1],
+    ],
+  }).error);
+  assert.ok(validateProgrammePaymentPlan({
+    ...plan,
+    installments: [
+      plan.installments[0],
+      { ...plan.installments[1], dueDaysAfterEnrollment: 30 },
     ],
   }).error);
   assert.ok(validateProgrammePaymentPlan({

@@ -994,6 +994,8 @@
 }
 
 .course-admin-card {
+  min-width: 0;
+  max-width: 100%;
   margin-top: 12px;
 }
 
@@ -4644,12 +4646,22 @@
 
 .programme-payment-plan {
   display: grid;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   gap: 10px;
   margin-top: 12px;
   border: 1px solid #e6e1d9;
   border-radius: 12px;
   padding: 12px;
   background: #faf9f7;
+  color: #34302b;
+}
+
+.programme-payment-plan > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .programme-payment-plan summary {
@@ -4661,8 +4673,8 @@
 .programme-payment-plan label {
   display: grid;
   gap: 5px;
-  color: var(--admin-ink-soft);
-  font-size: 0.82rem;
+  color: #45403a;
+  font-size: 0.9rem;
   font-weight: 700;
 }
 
@@ -4680,6 +4692,46 @@
   font: inherit;
 }
 
+.programme-payment-plan :is(input, select, textarea):focus-visible {
+  outline: 3px solid #a64b13;
+  outline-offset: 2px;
+}
+
+.programme-payment-plan input[readonly] {
+  background: #f3f1ed;
+  color: #34302b;
+  cursor: default;
+}
+
+.programme-payment-plan .programme-payment-note,
+.programme-payment-plan .admin-field-hint {
+  margin: 0;
+  color: #514b44;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.programme-payment-balance {
+  margin: 0;
+  border-left: 3px solid #a64b13;
+  padding: 8px 10px;
+  background: #fff;
+  color: #282521;
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+.programme-payment-warning {
+  margin: 0;
+  border: 1px solid #d8ae7d;
+  border-radius: 8px;
+  padding: 9px 10px;
+  background: #fff4e6;
+  color: #3d321f;
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+
 .programme-payment-preview {
   display: grid;
   gap: 8px;
@@ -4687,8 +4739,9 @@
   border-radius: 8px;
   padding: 10px;
   background: #fff;
-  color: var(--admin-ink);
-  font-size: 0.85rem;
+  color: #34302b;
+  font-size: 0.95rem;
+  line-height: 1.5;
 }
 
 .programme-payment-preview-list {
@@ -4725,6 +4778,18 @@
 
 .programme-payment-window-row strong {
   grid-column: 1 / -1;
+  color: #282521;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 420px) {
+  .programme-payment-plan {
+    padding: 10px;
+  }
+
+  .programme-payment-window-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .payment-history,

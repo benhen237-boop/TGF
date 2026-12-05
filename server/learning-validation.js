@@ -153,7 +153,7 @@ export function validateProgrammePaymentPlan(value, registrationFee = 0) {
     return { error: "Enter a valid non-negative programme fee." };
   }
   if (!Number.isSafeInteger(registrationFee) || registrationFee < 0 || totalFee < registrationFee) {
-    return { error: "The total programme fee cannot be less than the activation fee." };
+    return { error: "The total course fee must be at least the registration fee." };
   }
   if (!Array.isArray(value.installments) || value.installments.length > 24) {
     return { error: "Add between one and 24 payment intervals for a programme fee, or none for a free programme." };
@@ -168,6 +168,9 @@ export function validateProgrammePaymentPlan(value, registrationFee = 0) {
   let previousDueDays = -1;
   let registrationInstallmentSeen = false;
   let timingMode = "";
+  const courseInstallmentCount = value.installments.filter(
+    (item) => item?.paymentCategory !== "registration",
+  ).length;
   for (const [index, item] of value.installments.entries()) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
       return { error: "Enter valid payment interval details." };
@@ -177,6 +180,12 @@ export function validateProgrammePaymentPlan(value, registrationFee = 0) {
     if (!Number.isSafeInteger(item.amount) || item.amount <= 0 ||
         amountTotal > Number.MAX_SAFE_INTEGER - item.amount) {
       return { error: "Enter valid payment interval amounts." };
+    }
+    const paymentCategory = item.paymentCategory === undefined
+      ? "installment"
+      : item.paymentCategory;
+    if (!["registration", "installment"].includes(paymentCategory)) {
+      return { error: "Choose registration or installment for each payment interval." };
     }
     const hasDueDays = item.dueDaysAfterEnrollment !== undefined &&
       item.dueDaysAfterEnrollment !== null;
@@ -195,8 +204,13 @@ export function validateProgrammePaymentPlan(value, registrationFee = 0) {
       if (!Number.isSafeInteger(dueDaysAfterEnrollment) ||
           dueDaysAfterEnrollment < 0 ||
           dueDaysAfterEnrollment > 3650 ||
-          dueDaysAfterEnrollment < previousDueDays) {
-        return { error: "Enter whole-number due days in chronological order, from 0 to 3650 days after enrollment." };
+          (paymentCategory === "registration" &&
+            (index !== 0 || dueDaysAfterEnrollment !== 0)) ||
+          (paymentCategory === "installment" &&
+            (courseInstallmentCount > 1
+              ? dueDaysAfterEnrollment <= 0 || dueDaysAfterEnrollment <= previousDueDays
+              : dueDaysAfterEnrollment < previousDueDays))) {
+        return { error: "Enter whole-number due days in order, from 0 to 3650; multiple installments must be greater than 0 and strictly increasing." };
       }
       previousDueDays = dueDaysAfterEnrollment;
     } else {
@@ -206,12 +220,6 @@ export function validateProgrammePaymentPlan(value, registrationFee = 0) {
         return { error: "Enter valid, non-overlapping payment date windows in chronological order." };
       }
       previousWindowEnd = windowEndDate;
-    }
-    const paymentCategory = item.paymentCategory === undefined
-      ? "installment"
-      : item.paymentCategory;
-    if (!["registration", "installment"].includes(paymentCategory)) {
-      return { error: "Choose registration or installment for each payment interval." };
     }
     if (paymentCategory === "registration") {
       if (registrationInstallmentSeen || index !== 0 || item.amount !== registrationFee ||
@@ -232,7 +240,7 @@ export function validateProgrammePaymentPlan(value, registrationFee = 0) {
     });
   }
   if (amountTotal !== totalFee) {
-    return { error: "Payment intervals must add up to the total programme fee." };
+    return { error: "Payment intervals must add up to the total course fee." };
   }
   if (registrationFee > 0 && !registrationInstallmentSeen) {
     return { error: "Add the registration fee as the first scheduled payment." };

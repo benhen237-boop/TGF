@@ -169,6 +169,7 @@ interface ProgrammeRow {
   payment_instructions?: string;
   current_payment_plan_version_id?: string | null;
   payment_plan_version_id?: string | null;
+  enrollment_count?: string;
   payment_installments?: Array<{
     id?: string;
     sequence_number: number;
@@ -1959,6 +1960,9 @@ function serializeProgramme(programme: ProgrammeRow) {
       ? {
           totalFee: Number(programme.total_fee),
           paymentInstructions: programme.payment_instructions || "",
+          ...(programme.enrollment_count !== undefined
+            ? { enrollmentCount: Number(programme.enrollment_count) }
+            : {}),
           installments: (programme.payment_installments || []).map((installment) => ({
             id: installment.id,
             sequenceNumber: installment.sequence_number,
@@ -2311,6 +2315,8 @@ async function listProgrammes(admin = false): Promise<Response> {
               ${admin ? `,
                 version.total_fee::text, version.payment_instructions,
                 version.id AS current_payment_plan_version_id,
+                (SELECT COUNT(*)::text FROM tgf_enrollments enrollment
+                 WHERE enrollment.programme_id = p.id) AS enrollment_count,
                 COALESCE((
                   SELECT json_agg(json_build_object(
                     'id', inst.id,
@@ -2318,6 +2324,8 @@ async function listProgrammes(admin = false): Promise<Response> {
                     'label', inst.label,
                     'amount', inst.amount,
                     'due_days_after_enrollment', inst.due_days_after_enrollment,
+                    'window_start_date', inst.window_start_date,
+                    'window_end_date', inst.window_end_date,
                     'payment_category', inst.payment_category
                   ) ORDER BY inst.sequence_number)
                   FROM tgf_programme_payment_plan_version_installments inst

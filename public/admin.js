@@ -715,7 +715,7 @@ function renderCourses() {
 function createProgrammePaymentPlanEditor(programme) {
   const editor = makeTag("details", "programme-payment-plan");
   editor.append(makeTag("summary", "", "Payment arrangement"));
-  const totalLabel = makeTag("label", "", "Total course fee in XAF (registration included)");
+  const totalLabel = makeTag("label", "", "Total course fee (XAF)");
   const totalFee = document.createElement("input");
   totalFee.type = "number";
   totalFee.min = "0";
@@ -724,7 +724,7 @@ function createProgrammePaymentPlanEditor(programme) {
   totalFee.value = String(programme.totalFee || 0);
   totalFee.setAttribute("aria-label", `Total programme fee for ${programme.title}`);
   totalLabel.append(totalFee);
-  const registrationLabel = makeTag("label", "", "Registration fee included in total (XAF)");
+  const registrationLabel = makeTag("label", "", "Registration fee (XAF) (paid at enrollment)");
   const registrationFee = document.createElement("input");
   registrationFee.type = "number";
   registrationFee.min = "0";
@@ -733,6 +733,13 @@ function createProgrammePaymentPlanEditor(programme) {
   registrationFee.value = String(programme.registrationFee || 0);
   registrationFee.setAttribute("aria-label", `Registration fee for ${programme.title}`);
   registrationLabel.append(registrationFee);
+  const pricingNote = makeTag(
+    "p",
+    "admin-field-hint programme-payment-note",
+    "The registration fee is included in the total course fee. Balance = total course fee minus registration fee.",
+  );
+  const balanceSummary = makeTag("p", "programme-payment-balance", "");
+  balanceSummary.setAttribute("aria-live", "polite");
 
   const paymentChoiceLabel = makeTag("label", "", "How learners can pay the course balance");
   const paymentChoice = document.createElement("select");
@@ -742,13 +749,13 @@ function createProgrammePaymentPlanEditor(programme) {
   fullPayment.textContent = "Pay the balance in full";
   const twoPayments = document.createElement("option");
   twoPayments.value = "2";
-  twoPayments.textContent = "Split the balance into 2 monthly installments";
+  twoPayments.textContent = "2 equal installments";
   const threePayments = document.createElement("option");
   threePayments.value = "3";
-  threePayments.textContent = "Split the balance into 3 monthly installments";
+  threePayments.textContent = "3 equal installments";
   const fourPayments = document.createElement("option");
   fourPayments.value = "4";
-  fourPayments.textContent = "Split the balance into 4 monthly installments";
+  fourPayments.textContent = "4 equal installments";
   const currentInstallments = (programme.installments || []).map((item) => ({
     label: item.label,
     amount: Number(item.amount),
@@ -770,13 +777,20 @@ function createProgrammePaymentPlanEditor(programme) {
     : currentRegistration?.amount === currentRegistrationFee;
   const hasRelativeSchedule = currentInstallments.length > 0 &&
     currentInstallments.every((item) => Number.isSafeInteger(item.dueDaysAfterEnrollment));
-  const matchesMonthlyPaymentCount = (count) =>
-    registrationIsCurrent &&
-    hasRelativeSchedule &&
-    currentCoursePayments.length === count &&
-    currentCoursePayments.every((item, index) => item.dueDaysAfterEnrollment === (index + 1) * 30) &&
-    currentCoursePayments.reduce((sum, item) => sum + item.amount, 0) ===
-      currentTotal - currentRegistrationFee;
+  const matchesMonthlyPaymentCount = (count) => {
+    const balance = currentTotal - currentRegistrationFee;
+    const base = Math.floor(balance / count);
+    const remainder = balance % count;
+    return registrationIsCurrent &&
+      hasRelativeSchedule &&
+      currentCoursePayments.length === count &&
+      currentCoursePayments.every((item, index) =>
+        item.amount === base + (index === count - 1 ? remainder : 0) &&
+        item.dueDaysAfterEnrollment > (index
+          ? currentCoursePayments[index - 1].dueDaysAfterEnrollment
+          : 0)) &&
+      currentCoursePayments.reduce((sum, item) => sum + item.amount, 0) === balance;
+  };
   const monthlyPaymentCount = [2, 3, 4].find(matchesMonthlyPaymentCount);
   const isFullPayment = registrationIsCurrent && hasRelativeSchedule &&
     (currentCoursePayments.length === 0
@@ -804,6 +818,16 @@ function createProgrammePaymentPlanEditor(programme) {
         : "full";
   paymentChoiceLabel.append(paymentChoice);
   const scheduleHint = makeTag("p", "admin-field-hint", "");
+  scheduleHint.setAttribute("role", "status");
+  scheduleHint.setAttribute("aria-live", "polite");
+  const enrollmentCount = Number(programme.enrollmentCount || 0);
+  const enrollmentWarning = enrollmentCount > 0
+    ? makeTag(
+        "p",
+        "programme-payment-warning",
+        `${enrollmentCount} existing ${enrollmentCount === 1 ? "learner has" : "learners have"} an enrollment. Changes apply to new enrollments; existing learners keep their saved arrangement.`,
+      )
+    : null;
   const windowsEditor = makeTag("div", "programme-payment-windows");
 
   const instructionsLabel = makeTag("label", "", "Payment method or account details (optional)");
@@ -815,6 +839,9 @@ function createProgrammePaymentPlanEditor(programme) {
   const preview = makeTag("div", "programme-payment-preview");
   const save = makeTag("button", "small-action", "Save arrangement");
   save.type = "button";
+  const savedMonthlyDueDays = monthlyPaymentCount
+    ? currentCoursePayments.map((item) => item.dueDaysAfterEnrollment)
+    : null;
   let monthlyDueDays = [];
   let customDueDays = currentInstallments.map((item) => item.dueDaysAfterEnrollment);
   let fullPaymentDueDays = 0;
@@ -824,20 +851,23 @@ function createProgrammePaymentPlanEditor(programme) {
     } else if (paymentChoice.value === "full") {
       fullPaymentDueDays = 0;
     } else {
-      monthlyDueDays = Array.from(
-        { length: Number(paymentChoice.value) },
-        (_, index) => (index + 1) * 30,
-      );
+      const count = Number(paymentChoice.value);
+      monthlyDueDays = count === monthlyPaymentCount && savedMonthlyDueDays
+        ? [...savedMonthlyDueDays]
+        : Array.from({ length: count }, (_, index) => (index + 1) * 30);
     }
   };
   resetDueDaysForChoice();
   const createInstallments = () => {
     const total = Number(totalFee.value);
     const registration = Number(registrationFee.value);
-    if (!Number.isSafeInteger(total) || total < 0 ||
+    if (!totalFee.value.trim() || !registrationFee.value.trim() ||
+        !Number.isSafeInteger(total) || total < 0 ||
         !Number.isSafeInteger(registration) || registration < 0 || registration > total) return null;
     const courseBalance = total - registration;
-    if (total === 0) return [];
+    const monthlyCount = Number(paymentChoice.value);
+    if ([2, 3, 4].includes(monthlyCount) && courseBalance < monthlyCount) return null;
+    if (total === 0) return paymentChoice.value === "full" ? [] : null;
     if (paymentChoice.value === "custom") {
       if (total !== currentTotal || registration !== currentRegistrationFee) return null;
       return currentInstallments.map((item, index) => ({
@@ -854,9 +884,7 @@ function createProgrammePaymentPlanEditor(programme) {
           paymentCategory: "registration",
         }]
       : [];
-    const monthlyCount = Number(paymentChoice.value);
     if ([2, 3, 4].includes(monthlyCount)) {
-      if (courseBalance < monthlyCount) return null;
       const base = Math.floor(courseBalance / monthlyCount);
       const remainder = courseBalance % monthlyCount;
       const labels = {
@@ -868,7 +896,7 @@ function createProgrammePaymentPlanEditor(programme) {
         ...schedule,
         ...Array.from({ length: monthlyCount }, (_, index) => ({
           label: labels[monthlyCount][index],
-          amount: base + (index < remainder ? 1 : 0),
+          amount: base + (index === monthlyCount - 1 ? remainder : 0),
           dueDaysAfterEnrollment: monthlyDueDays[index],
           paymentCategory: "installment",
         })),
@@ -891,26 +919,41 @@ function createProgrammePaymentPlanEditor(programme) {
   const renderPreview = () => {
     const enteredTotal = Number(totalFee.value);
     const enteredRegistration = Number(registrationFee.value);
-    const validRegistration = Number.isSafeInteger(enteredRegistration) &&
+    windowsEditor.replaceChildren();
+    const hasTotal = totalFee.value.trim() !== "";
+    const hasRegistration = registrationFee.value.trim() !== "";
+    const validRegistration = hasTotal &&
+      hasRegistration &&
+      Number.isSafeInteger(enteredRegistration) &&
       enteredRegistration >= 0 &&
       Number.isSafeInteger(enteredTotal) &&
       enteredTotal >= enteredRegistration;
-    for (const [option, count] of [[twoPayments, 2], [threePayments, 3], [fourPayments, 4]]) {
-      option.disabled = !validRegistration || enteredTotal - enteredRegistration < count;
-    }
-    scheduleHint.textContent = !validRegistration
-      ? "Enter a valid total fee and registration fee first."
-      : paymentChoice.value === "custom" && !hasRelativeSchedule
-        ? "Set inclusive payment windows in Africa/Douala."
-        : "Installments default to 30-day intervals after enrollment. Adjust the due days if needed.";
+    const balance = validRegistration ? enteredTotal - enteredRegistration : null;
+    balanceSummary.textContent = balance === null
+      ? "Balance to pay after registration: —"
+      : `Balance to pay after registration: ${formatFee(balance)}`;
+    const selectedCount = [2, 3, 4].includes(Number(paymentChoice.value))
+      ? Number(paymentChoice.value)
+      : 0;
+    scheduleHint.textContent = selectedCount && (!validRegistration || balance === 0)
+      ? "Set a total course fee higher than the registration fee to split the balance into installments."
+      : selectedCount && balance !== null && balance < selectedCount
+        ? `The balance must be at least ${selectedCount} XAF to split it into ${selectedCount} installments.`
+        : !validRegistration
+          ? "Enter a whole-number total course fee and registration fee, with registration no higher than the total."
+          : paymentChoice.value === "custom" && !hasRelativeSchedule
+            ? "Set inclusive payment windows in Africa/Douala."
+            : "Installments default to 30-day intervals after enrollment. Adjust the due days if needed.";
     const installments = createInstallments();
     preview.replaceChildren();
     if (!installments) {
       preview.append(makeTag(
         "p",
         "admin-message is-error",
-        ["2", "3", "4"].includes(paymentChoice.value)
-          ? `The balance after registration must be at least ${paymentChoice.value} XAF to split into ${paymentChoice.value} installments.`
+        selectedCount && (!validRegistration || balance === 0)
+          ? "Set a total course fee higher than the registration fee to split the balance into installments."
+          : selectedCount && balance !== null && balance < selectedCount
+            ? `The balance must be at least ${selectedCount} XAF to split it into ${selectedCount} installments.`
           : "Choose a valid fee and schedule. Select a standard schedule to replace a changed custom plan.",
       ));
       save.disabled = true;
@@ -927,6 +970,9 @@ function createProgrammePaymentPlanEditor(programme) {
       let previousWindowEnd = "";
       let previousDueDays = -1;
       let monthlyIndex = 0;
+      const coursePaymentCount = installments.filter(
+        (item) => item.paymentCategory !== "registration",
+      ).length;
       for (const [index, item] of installments.entries()) {
         const itemRows = makeTag("div", "programme-payment-window-row");
         itemRows.append(makeTag("strong", "", `${item.label}: ${formatFee(item.amount)}`));
@@ -937,19 +983,25 @@ function createProgrammePaymentPlanEditor(programme) {
           const dueLabel = makeTag("label", "", "Due after enrollment (days)");
           const dueInput = document.createElement("input");
           dueInput.type = "number";
-          dueInput.min = "0";
+          dueInput.min = item.paymentCategory === "registration" || coursePaymentCount === 1
+            ? "0"
+            : "1";
           dueInput.max = "3650";
           dueInput.step = "1";
           dueInput.value = Number.isSafeInteger(dueDays) ? String(dueDays) : "";
           dueInput.required = true;
           dueInput.setAttribute("aria-label", `${item.label} due days after enrollment`);
-          dueInput.disabled = item.paymentCategory === "registration";
+          dueInput.readOnly = item.paymentCategory === "registration";
           dueLabel.append(dueInput);
           itemRows.append(dueLabel);
           windowsEditor.append(itemRows);
           if (item.paymentCategory === "registration") {
             dueInput.value = "0";
-            rows.append(makeTag("p", "", "Due at enrollment."));
+            rows.append(makeTag(
+              "p",
+              "",
+              `Registration: ${formatFee(item.amount)} at enrollment.`,
+            ));
             if (dueDays !== 0) allTimingValid = false;
             previousDueDays = Math.max(previousDueDays, dueDays);
           } else {
@@ -962,18 +1014,26 @@ function createProgrammePaymentPlanEditor(programme) {
               } else {
                 monthlyDueDays[itemMonthlyIndex] = value;
               }
+              const keepFocus = document.activeElement === dueInput;
               renderPreview();
+              if (keepFocus) {
+                windowsEditor.querySelector(`[data-payment-due-index="${index}"]`)?.focus();
+              }
             };
-            dueInput.addEventListener("change", updateDueDays);
+            dueInput.dataset.paymentDueIndex = String(index);
+            dueInput.addEventListener("input", updateDueDays);
             rows.append(makeTag(
               "p",
               "",
               Number.isSafeInteger(dueDays) && dueDays >= 0
-                ? `Due ${dueDays === 0 ? "at enrollment" : `${dueDays} days after enrollment`}.`
+                ? `${item.label}: ${formatFee(item.amount)}, ${dueDays === 0 ? "due at enrollment" : `${dueDays} days after enrollment`}.`
                 : "Enter a whole number of days from 0 to 3650.",
             ));
             if (!Number.isSafeInteger(dueDays) || dueDays < 0 ||
-                dueDays > 3650 || dueDays < previousDueDays) {
+                dueDays > 3650 ||
+                (coursePaymentCount > 1
+                  ? dueDays <= 0 || dueDays <= previousDueDays
+                  : dueDays < previousDueDays)) {
               allTimingValid = false;
             }
             if (Number.isSafeInteger(dueDays)) previousDueDays = dueDays;
@@ -1011,7 +1071,7 @@ function createProgrammePaymentPlanEditor(programme) {
             "p",
             "",
             values.startDate && values.endDate
-              ? `Inclusive window: ${values.startDate} to ${values.endDate}`
+              ? `${item.label}: ${formatFee(item.amount)}. Inclusive window: ${values.startDate} to ${values.endDate}`
               : "Set an inclusive start and end date.",
           ));
           if (!values.startDate || !values.endDate ||
@@ -1033,7 +1093,7 @@ function createProgrammePaymentPlanEditor(programme) {
           "p",
           "admin-message is-error",
           relativeSchedule
-            ? "Enter whole-number due days in chronological order, from 0 to 3650."
+              ? "For multiple installments, enter whole-number due days greater than 0 in strictly increasing order, up to 3650."
             : "Set valid, non-overlapping date windows in chronological order for every payment.",
         ));
       }
@@ -1100,12 +1160,15 @@ function createProgrammePaymentPlanEditor(programme) {
   editor.append(
     totalLabel,
     registrationLabel,
+    pricingNote,
+    balanceSummary,
     paymentChoiceLabel,
     scheduleHint,
     windowsEditor,
+    ...(enrollmentWarning ? [enrollmentWarning] : []),
     instructionsLabel,
     instructions,
-    makeTag("p", "admin-field-hint", "Registration is due at enrollment. Choose 2, 3, or 4 equal installments for the remaining balance. The first is due 30 days after enrollment, then every 30 days; you can adjust the due days."),
+    makeTag("p", "admin-field-hint programme-payment-note", "Registration is due at enrollment. Choose 2, 3, or 4 installments for the remaining balance; defaults are due 30, 60, and 90 days after enrollment."),
     preview,
     save,
   );
