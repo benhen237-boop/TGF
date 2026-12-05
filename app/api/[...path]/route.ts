@@ -1966,8 +1966,6 @@ async function deleteUser(id: string, actorId: string): Promise<Response> {
         "UPDATE tgf_user_status_history SET account_email = $2 WHERE user_id = $1",
         [id, anonymizedEmail],
       );
-            windowStartDate: installment.window_start_date || null,
-            windowEndDate: installment.window_end_date || null,
       await client.query(
         `INSERT INTO tgf_user_status_history
            (user_id, account_email, status, reason, actor_kind, actor_user_id, changed_at)
