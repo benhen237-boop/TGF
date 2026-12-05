@@ -4397,17 +4397,12 @@ async function listPendingEnrollments(): Promise<Response> {
 }
 
 async function listPaymentManagement(): Promise<Response> {
-       LEFT JOIN tgf_programme_payment_plan_versions plan
-         ON plan.id = COALESCE(e.payment_plan_version_id,
-           p.current_payment_plan_version_id)
   try {
     await ensureSchema();
     const result = await pool.query<{
       enrollment_id: string;
       user_id: string;
       full_name: string;
-           'window_start_date', i.window_start_date,
-           'window_end_date', i.window_end_date,
       email: string;
       programme_id: string;
       programme_title: string;
