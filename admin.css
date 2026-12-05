@@ -9,122 +9,6 @@
   --admin-ink-soft: #5f5954;
 }
 
-/* Shared responsive and account-lock protections */
-html,
-body {
-  max-width: 100%;
-  overflow-x: hidden;
-}
-
-.admin-page,
-.classroom-page,
-.container,
-.student-dashboard-shell,
-.student-dashboard-content,
-.admin-dashboard-layout,
-.admin-dashboard-content,
-.admin-user,
-.admin-user-details,
-.pending-account-row,
-.account-approval-banner,
-.admin-dialog,
-.admin-form,
-main,
-section,
-article {
-  min-width: 0;
-  max-width: 100%;
-}
-
-.admin-page :is(p, h1, h2, h3, h4, strong, span, a, label, td, th, code),
-.classroom-page :is(p, h1, h2, h3, h4, strong, span, a, label, td, th, code) {
-  max-width: 100%;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-
-.account-approval-banner {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 8px 12px;
-  margin-bottom: 18px;
-  border: 1px solid #d8ae7d;
-  border-radius: 12px;
-  padding: 12px 14px;
-  background: #fff4e6;
-  color: #3d321f;
-}
-
-.is-account-locked [data-teacher-dashboard-view],
-.is-account-locked .student-dashboard-view,
-.is-account-locked .student-dashboard-section,
-.is-account-locked .student-dashboard-overview {
-  opacity: 0.72;
-}
-
-.is-account-locked button,
-.is-account-locked input,
-.is-account-locked select,
-.is-account-locked textarea,
-.is-account-locked a {
-  cursor: not-allowed;
-}
-
-.admin-dialog {
-  width: min(560px, calc(100vw - 24px));
-  max-height: calc(100vh - 24px);
-  overflow-y: auto;
-}
-
-.admin-dialog .dialog-actions,
-.admin-dialog .admin-form-actions {
-  flex-wrap: wrap;
-}
-
-@media (max-width: 620px) {
-  .admin-heading {
-    align-items: flex-start;
-  }
-
-  .admin-heading h1 {
-    white-space: normal;
-  }
-
-  .account-approval-banner {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .admin-dashboard-layout,
-  .student-dashboard-shell,
-  .admin-workspace,
-  .admin-workspace.is-editing,
-  .admin-view-heading,
-  .admin-panel-heading,
-  .admin-user,
-  .admin-user-controls,
-  .dialog-actions,
-  .admin-form-actions {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .admin-sidebar nav button,
-  .student-sidebar nav a,
-  .button,
-  .small-action,
-  dialog button,
-  dialog a {
-    min-height: 44px;
-  }
-
-  .admin-user-controls {
-    width: 100%;
-  }
-
-  .admin-user-controls > * {
-    max-width: 100%;
-  }
-}
-
 .corporate-content-shortcuts {
   display: flex;
   flex-wrap: wrap;
@@ -4707,26 +4591,6 @@ article {
   .admin-panel-heading h2 {
     font-size: 18px;
   }
-.programme-payment-windows {
-  display: grid;
-  gap: 8px;
-}
-
-.programme-payment-window-row {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-  align-items: end;
-  gap: 8px;
-  border: 1px solid #e6e1d9;
-  border-radius: 8px;
-  padding: 10px;
-  background: #fff;
-}
-
-.programme-payment-window-row strong {
-  grid-column: 1 / -1;
-}
-
 
   .add-location {
     min-height: 38px;
@@ -4841,6 +4705,26 @@ article {
   border-top: 1px solid #e6e1d9;
   padding-top: 7px;
   font-weight: 700;
+}
+
+.programme-payment-windows {
+  display: grid;
+  gap: 8px;
+}
+
+.programme-payment-window-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  align-items: end;
+  gap: 8px;
+  border: 1px solid #e6e1d9;
+  border-radius: 8px;
+  padding: 10px;
+  background: #fff;
+}
+
+.programme-payment-window-row strong {
+  grid-column: 1 / -1;
 }
 
 .payment-history,

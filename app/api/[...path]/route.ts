@@ -25,8 +25,8 @@ import {
   SITE_SETTING_DEFAULTS,
   validateSiteSettings,
 } from "../../../server/site-settings.js";
-  getEnrollmentDueDate,
 import {
+  getEnrollmentDueDate,
   getBoardGroups,
   getNextInstallmentPayment,
   validateBoardMember,
@@ -309,7 +309,6 @@ const expectedPasswordHash = loginPassword
   : Buffer.alloc(64);
 const loginAttempts = new Map<string, LoginAttempt>();
 const registrationAttempts = new Map<string, LoginAttempt>();
-const credentialResetAttempts = new Map<string, LoginAttempt>();
 const publicSubmissionAttempts = new Map<string, LoginAttempt>();
 let schemaReady: Promise<void> | null = null;
 
@@ -1381,21 +1380,6 @@ async function listPendingAccounts(): Promise<Response> {
   }
 }
 
-function accountPendingResponse(account: UserSessionRow | null): Response | null {
-  if (!account) return null;
-  if (account.account_status === "pending") {
-    return jsonResponse(403, { error: "ACCOUNT_PENDING", code: "ACCOUNT_PENDING" });
-  }
-  if (account.account_status === "rejected") {
-    return jsonResponse(403, {
-      error: "ACCOUNT_REJECTED",
-      code: "ACCOUNT_REJECTED",
-      rejectionReason: account.rejection_reason || "",
-    });
-  }
-  return null;
-}
-
 async function reviewPendingAccount(
   request: Request,
   accountId: string,
@@ -1485,51 +1469,6 @@ async function reviewPendingAccount(
     if (status) return jsonResponse(status, { error: error instanceof Error ? error.message : "The review request is invalid." });
     safeLogFailure("Learner account review", error);
     return jsonResponse(503, { error: "The student account could not be reviewed." });
-  }
-}
-
-async function setGeneratedTemporaryPassword(
-  targetId: string,
-  actor: UserSessionRow,
-): Promise<Response> {
-  try {
-    await ensureSchema();
-    const target = await pool.query<{ id: string; full_name: string; email: string }>(
-      "SELECT id, full_name, email FROM tgf_users WHERE id = $1 AND deleted_at IS NULL",
-      [targetId],
-    );
-    if (!target.rowCount) return jsonResponse(404, { error: "This account was not found." });
-    const temporaryPassword = generateTemporaryPassword();
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-      await client.query(
-        `UPDATE tgf_users
-         SET password_hash = $2, must_change_password = TRUE, updated_at = NOW()
-         WHERE id = $1`,
-        [targetId, hashPassword(temporaryPassword)],
-      );
-      await client.query(
-        `INSERT INTO tgf_user_support_access_audit
-           (actor_user_id, target_user_id, actor_name, target_name, reason, created_at)
-         VALUES ($1, $2, $3, $4, 'Temporary password generated', NOW())`,
-        [actor.id, targetId, actor.full_name, target.rows[0].full_name],
-      );
-      await client.query("COMMIT");
-    } catch (error) {
-      await client.query("ROLLBACK");
-      throw error;
-    } finally {
-      client.release();
-    }
-    return jsonResponse(200, {
-      temporaryPassword,
-      mustChangePassword: true,
-      email: target.rows[0].email,
-    });
-  } catch (error) {
-    safeLogFailure("Generated temporary password", error);
-    return jsonResponse(503, { error: "A temporary password could not be created." });
   }
 }
 
@@ -2379,8 +2318,6 @@ async function listProgrammes(admin = false): Promise<Response> {
                     'label', inst.label,
                     'amount', inst.amount,
                     'due_days_after_enrollment', inst.due_days_after_enrollment,
-                    'window_start_date', inst.window_start_date,
-                    'window_end_date', inst.window_end_date,
                     'payment_category', inst.payment_category
                   ) ORDER BY inst.sequence_number)
                   FROM tgf_programme_payment_plan_version_installments inst
@@ -2619,8 +2556,8 @@ async function saveProgrammePaymentPlan(
             installment.sequenceNumber,
             installment.label,
             installment.amount,
-            installment.dueDaysAfterEnrollment,
             installment.paymentCategory,
+            installment.dueDaysAfterEnrollment,
             installment.windowStartDate,
             installment.windowEndDate,
           ],
@@ -3179,11 +3116,11 @@ function getCurrentDateInDouala(): string {
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
   return `${values.year}-${values.month}-${values.day}`;
 }
+
 function getEnrollmentDueAt(enrolledAt: Date | string, dueDaysAfterEnrollment: number): string | null {
   const dueDate = getEnrollmentDueDate(enrolledAt, dueDaysAfterEnrollment);
   return dueDate ? new Date(`${dueDate}T12:00:00+01:00`).toISOString() : null;
 }
-
 
 function cloudinaryParameterSignature(parameters: Record<string, string>): string {
   const apiSecret = process.env.CLOUDINARY_API_SECRET;
@@ -3208,22 +3145,6 @@ async function fetchPrivateCloudinaryAsset(
     throw Object.assign(new Error("Private document storage is not configured."), { status: 503 });
   }
   const timestamp = String(Math.floor(Date.now() / 1000));
-async function validatePaymentProofUpload(file: File): Promise<{
-  contentType: string;
-  format: string;
-  filename: string;
-}> {
-  const extension = path.extname(file.name).toLowerCase();
-  const maxBytes = getPaymentProofMaxBytes(extension);
-  if (!maxBytes) {
-    throw Object.assign(
-      new Error("Upload PDF, JPG, PNG, WebP, DOC, DOCX, MP4, MOV or WebM payment evidence."),
-      { status: 400 },
-    );
-  }
-  return validatePrivateUpload(file, true, maxBytes);
-}
-
   const parameters = {
     public_id: publicId,
     format,
@@ -3591,8 +3512,8 @@ async function submitPublicForm(request: Request, kind: "career" | "community" |
   let uploaded: { publicId: string; format: string } | null = null;
   try {
     const contentLength = Number(request.headers.get("content-length") || 0);
-    if (contentLength > MAX_PRIVATE_UPLOAD_BYTES + 128 * 1024) {
-      return jsonResponse(413, { error: "Files must be smaller than 10 MB." });
+    if (contentLength > MAX_PAYMENT_PROOF_REQUEST_BYTES) {
+      return jsonResponse(413, { error: "Payment evidence videos must be 100 MB or smaller." });
     }
 
     let form: FormData;
@@ -4198,7 +4119,8 @@ async function submitStudentPayment(request: Request, userId: string): Promise<R
         due_days_after_enrollment: number | null;
         window_start_date: string | null;
       }>(
-        `SELECT sequence_number, amount::text, label, window_start_date::text
+        `SELECT sequence_number, amount::text, label, due_days_after_enrollment,
+                window_start_date::text
          FROM tgf_programme_payment_plan_version_installments
          WHERE plan_version_id = $1
          ORDER BY sequence_number`,
@@ -4371,8 +4293,6 @@ async function listPendingEnrollments(): Promise<Response> {
       payment_status: string | null;
       payment_reason: string;
       payment_filename: string | null;
-        window_start_date: string | null;
-        window_end_date: string | null;
     }>(
       `SELECT e.id, u.full_name, u.email, p.title AS programme_title, e.enrolled_at,
               e.registration_fee::text AS registration_fee,
@@ -4416,8 +4336,8 @@ async function listPaymentManagement(): Promise<Response> {
       enrollment_id: string;
       user_id: string;
       full_name: string;
-      whatsapp_number: string | null;
       email: string;
+      whatsapp_number: string | null;
       programme_id: string;
       programme_title: string;
       approval_status: string;
@@ -10739,30 +10659,6 @@ async function handleRequest(request: Request): Promise<Response> {
       }
       return deleteUser(segments[3], administrator.id);
     }
-  }
-
-  if (
-    segments.length === 5 &&
-    segments.slice(0, 3).join("/") === "api/admin/users" &&
-    segments[4] === "temporary-password"
-  ) {
-    let administrator: UserSessionRow | null;
-    try {
-      administrator = await requireAdministrator(request);
-    } catch (error) {
-      safeLogFailure("Temporary password administrator access check", error);
-      return jsonResponse(503, { error: "Admin access could not be verified." });
-    }
-    if (!administrator) return jsonResponse(403, { error: "An administrator account is required to continue." });
-    if (!isUuid(segments[3])) return jsonResponse(404, { error: "The requested account was not found." });
-    if (!hasSameOrigin(request)) return jsonResponse(403, { error: "This request must come from the TGFVP website." });
-    if (request.method !== "POST") return jsonResponse(405, { error: "Method not allowed." });
-    if (!consumeRateLimit(credentialResetAttempts, request, 5)) {
-      return jsonResponse(429, { error: "Too many temporary-password requests. Try again later." });
-    }
-    const confirmation = await readJson(request);
-    if (confirmation.confirm !== true) return jsonResponse(400, { error: "Confirmation is required." });
-    return setGeneratedTemporaryPassword(segments[3], administrator);
   }
 
   if (

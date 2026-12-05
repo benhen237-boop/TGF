@@ -111,11 +111,6 @@ const trashList = document.querySelector("#admin-trash-list");
 const trashMessage = document.querySelector("#trash-message");
 const emptyTrashButton = document.querySelector("#empty-trash");
 const pendingAccountList = document.querySelector("#pending-accounts-list");
-const recentlyApprovedList = document.querySelector("#recently-approved-accounts");
-const accountApprovedDialog = document.querySelector("#account-approved-dialog");
-const accountApprovedName = document.querySelector("#account-approved-name");
-const accountApprovedMessage = document.querySelector("#account-approved-message");
-const accountApprovedWhatsapp = document.querySelector("#account-approved-whatsapp");
 const pendingAccountCount = document.querySelector("#pending-accounts-count");
 const pendingAccountNavCount = document.querySelector("#pending-accounts-nav-count");
 const paymentNavCount = document.querySelector("#payment-nav-count");
@@ -174,12 +169,6 @@ let finishRejectionReason = null;
 let accountBeingPasswordUpdated = null;
 let accountPasswordStatusTarget = accountMessage;
 let credentialIsTemporary = true;
-const recentlyApprovedAccounts = [];
-const approvalMessages = Object.freeze({
-  common: "Congratulations, {name}! Your account has been created successfully. You can now log in to your account: {login}",
-  teacher: "Log in to add your profile picture, edit your bio, and set up your course outline.",
-  learner: "Log in and enroll for your course.",
-});
 const roleOptions = [
   ["administrator", "Administrator"],
   ["executive", "Executive"],
@@ -750,16 +739,16 @@ function createProgrammePaymentPlanEditor(programme) {
   paymentChoice.setAttribute("aria-label", `Payment schedule for ${programme.title}`);
   const fullPayment = document.createElement("option");
   fullPayment.value = "full";
+  fullPayment.textContent = "Pay the balance in full";
   const twoPayments = document.createElement("option");
   twoPayments.value = "2";
   twoPayments.textContent = "Split the balance into 2 monthly installments";
-  fullPayment.textContent = "Pay the balance in full";
   const threePayments = document.createElement("option");
-  threePayments.value = "three";
+  threePayments.value = "3";
+  threePayments.textContent = "Split the balance into 3 monthly installments";
   const fourPayments = document.createElement("option");
   fourPayments.value = "4";
   fourPayments.textContent = "Split the balance into 4 monthly installments";
-  threePayments.textContent = "Split the balance into 3 monthly installments";
   const currentInstallments = (programme.installments || []).map((item) => ({
     label: item.label,
     amount: Number(item.amount),
@@ -825,6 +814,7 @@ function createProgrammePaymentPlanEditor(programme) {
   instructions.setAttribute("aria-label", `Payment method or account details for ${programme.title}`);
   const preview = makeTag("div", "programme-payment-preview");
   const save = makeTag("button", "small-action", "Save arrangement");
+  save.type = "button";
   let monthlyDueDays = [];
   let customDueDays = currentInstallments.map((item) => item.dueDaysAfterEnrollment);
   let fullPaymentDueDays = 0;
@@ -841,7 +831,6 @@ function createProgrammePaymentPlanEditor(programme) {
     }
   };
   resetDueDaysForChoice();
-  save.type = "button";
   const createInstallments = () => {
     const total = Number(totalFee.value);
     const registration = Number(registrationFee.value);
@@ -865,14 +854,20 @@ function createProgrammePaymentPlanEditor(programme) {
           paymentCategory: "registration",
         }]
       : [];
-    if (paymentChoice.value === "three") {
-      if (courseBalance < 3) return null;
-      const base = Math.floor(courseBalance / 3);
-      const remainder = courseBalance % 3;
+    const monthlyCount = Number(paymentChoice.value);
+    if ([2, 3, 4].includes(monthlyCount)) {
+      if (courseBalance < monthlyCount) return null;
+      const base = Math.floor(courseBalance / monthlyCount);
+      const remainder = courseBalance % monthlyCount;
+      const labels = {
+        2: ["First installment", "Second installment"],
+        3: ["First installment", "Second installment", "Third installment"],
+        4: ["First installment", "Second installment", "Third installment", "Fourth installment"],
+      };
       return [
         ...schedule,
-        ...[0, 1, 2].map((index) => ({
-          label: ["First installment", "Second installment", "Third installment"][index],
+        ...Array.from({ length: monthlyCount }, (_, index) => ({
+          label: labels[monthlyCount][index],
           amount: base + (index < remainder ? 1 : 0),
           dueDaysAfterEnrollment: monthlyDueDays[index],
           paymentCategory: "installment",
@@ -914,8 +909,8 @@ function createProgrammePaymentPlanEditor(programme) {
       preview.append(makeTag(
         "p",
         "admin-message is-error",
-        paymentChoice.value === "three"
-          ? "The balance after registration must be at least 3 XAF to split into three installments."
+        ["2", "3", "4"].includes(paymentChoice.value)
+          ? `The balance after registration must be at least ${paymentChoice.value} XAF to split into ${paymentChoice.value} installments.`
           : "Choose a valid fee and schedule. Select a standard schedule to replace a changed custom plan.",
       ));
       save.disabled = true;
@@ -927,14 +922,12 @@ function createProgrammePaymentPlanEditor(programme) {
     } else {
       const rows = makeTag("div", "programme-payment-preview-list");
       windowsEditor.replaceChildren();
-      let allWindowsValid = true;
+      const relativeSchedule = paymentChoice.value !== "custom" || hasRelativeSchedule;
+      let allTimingValid = true;
       let previousWindowEnd = "";
+      let previousDueDays = -1;
+      let monthlyIndex = 0;
       for (const [index, item] of installments.entries()) {
-        const values = windowValues[index] || {
-          startDate: item.windowStartDate || "",
-          endDate: item.windowEndDate || "",
-        };
-        windowValues[index] = values;
         const itemRows = makeTag("div", "programme-payment-window-row");
         itemRows.append(makeTag("strong", "", `${item.label}: ${formatFee(item.amount)}`));
         if (relativeSchedule) {
@@ -1028,7 +1021,6 @@ function createProgrammePaymentPlanEditor(programme) {
           }
           previousWindowEnd = values.endDate;
         }
-        previousWindowEnd = values.endDate;
       }
       preview.append(rows);
       preview.append(makeTag(
@@ -1036,11 +1028,13 @@ function createProgrammePaymentPlanEditor(programme) {
         "programme-payment-preview-total",
         `Total: ${formatFee(installments.reduce((sum, item) => sum + item.amount, 0))}`,
       ));
-      if (!allWindowsValid) {
+      if (!allTimingValid) {
         preview.append(makeTag(
           "p",
           "admin-message is-error",
-          "Set valid, non-overlapping date windows in chronological order for every payment.",
+          relativeSchedule
+            ? "Enter whole-number due days in chronological order, from 0 to 3650."
+            : "Set valid, non-overlapping date windows in chronological order for every payment.",
         ));
       }
       save.dataset.timingValid = String(allTimingValid);
@@ -1066,6 +1060,7 @@ function createProgrammePaymentPlanEditor(programme) {
   totalFee.addEventListener("input", renderPreview);
   registrationFee.addEventListener("input", renderPreview);
   paymentChoice.addEventListener("change", () => {
+    resetDueDaysForChoice();
     if (paymentChoice.value !== "custom") windowValues.length = 0;
     renderPreview();
   });
@@ -2328,6 +2323,7 @@ function formatDoualaPaymentDate(value) {
     timeZone: "Africa/Douala",
   }).format(new Date(`${value}T12:00:00+01:00`));
 }
+
 function getInstallmentAvailableDate(installment) {
   if (installment.windowStartDate) return installment.windowStartDate;
   if (!installment.dueAt) return "";
@@ -2340,7 +2336,6 @@ function getInstallmentAvailableDate(installment) {
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
   return `${values.year}-${values.month}-${values.day}`;
 }
-
 
 function renderPaymentManagement() {
   const search = paymentSearch.value.trim().toLowerCase();
@@ -2641,8 +2636,8 @@ function renderPaymentManagement() {
         amountInput.readOnly = true;
         amountInput.required = true;
         amountInput.setAttribute("aria-label", "Scheduled amount to record in XAF");
-          const availableDate = getInstallmentAvailableDate(installment);
         for (const installment of paymentOptions) {
+          const availableDate = getInstallmentAvailableDate(installment);
           const dateWindow = installment.windowStartDate && installment.windowEndDate
             ? ` · ${formatDoualaPaymentDate(installment.windowStartDate)}–${formatDoualaPaymentDate(installment.windowEndDate)} (Africa/Douala)`
             : availableDate
@@ -3404,71 +3399,6 @@ async function setTeacherProfileVisibility(profile, button) {
   }
 }
 
-function normalizedWhatsAppNumber(value) {
-  return String(value || "").replace(/\D/g, "");
-}
-
-function buildApprovalWhatsApp(account) {
-  const digits = normalizedWhatsAppNumber(account.whatsappNumber);
-  if (!digits) return "";
-  const loginPath = account.role === "teacher" ? "/teacher" : "/student";
-  const login = new URL(loginPath, window.location.origin).href;
-  const common = approvalMessages.common
-    .replace("{name}", account.fullName)
-    .replace("{login}", login);
-  const extra = account.role === "teacher" ? approvalMessages.teacher : approvalMessages.learner;
-  return `https://wa.me/${digits}?text=${encodeURIComponent(`${common} ${extra}`)}`;
-}
-
-function renderRecentlyApprovedAccounts() {
-  if (!recentlyApprovedList) return;
-  recentlyApprovedList.replaceChildren();
-  if (!recentlyApprovedAccounts.length) return;
-  recentlyApprovedList.append(makeTag("p", "micro-label", "Recently approved"));
-  for (const account of recentlyApprovedAccounts) {
-    const row = makeTag("article", "admin-user");
-    row.append(
-      makeTag("h3", "", account.fullName),
-      makeTag("p", "admin-location-subtitle", account.role === "teacher" ? "Teacher account" : "Student account"),
-    );
-    const link = makeTag("a", "small-action", "Message on WhatsApp");
-    const whatsappUrl = buildApprovalWhatsApp(account);
-    if (!whatsappUrl) {
-      link.setAttribute("aria-disabled", "true");
-      link.classList.add("is-disabled");
-      link.textContent = "No valid WhatsApp number";
-      link.removeAttribute("href");
-    } else {
-      link.href = whatsappUrl;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-    }
-    row.append(link);
-    recentlyApprovedList.append(row);
-  }
-}
-
-function showApprovalDialog(account) {
-  if (!accountApprovedDialog) return;
-  accountApprovedName.textContent = account.fullName;
-  const whatsappUrl = buildApprovalWhatsApp(account);
-  if (whatsappUrl) {
-    accountApprovedWhatsapp.href = whatsappUrl;
-    accountApprovedWhatsapp.hidden = false;
-    accountApprovedWhatsapp.removeAttribute("aria-disabled");
-    accountApprovedWhatsapp.classList.remove("is-disabled");
-    accountApprovedWhatsapp.textContent = `Message ${account.fullName} on WhatsApp`;
-  } else {
-    accountApprovedWhatsapp.removeAttribute("href");
-    accountApprovedWhatsapp.hidden = false;
-    accountApprovedWhatsapp.setAttribute("aria-disabled", "true");
-    accountApprovedWhatsapp.classList.add("is-disabled");
-    accountApprovedWhatsapp.textContent = "No valid WhatsApp number";
-  }
-  accountApprovedMessage.textContent = "The account is active. WhatsApp will open only when you click the button.";
-  if (!accountApprovedDialog.open) accountApprovedDialog.showModal();
-}
-
 function renderPendingAccounts() {
   pendingAccountList.replaceChildren();
   pendingAccountCount.textContent = String(pendingAccounts.length);
@@ -3520,18 +3450,12 @@ async function reviewPendingAccount(account, action, button) {
   button.disabled = true;
   setMessage(pendingAccountMessage, `${action === "approve" ? "Approving" : "Rejecting"} ${account.fullName}…`);
   try {
-    const result = await requestJson(`/api/admin/pending-accounts/${encodeURIComponent(account.id)}/review`, {
+    await requestJson(`/api/admin/pending-accounts/${encodeURIComponent(account.id)}/review`, {
       method: "POST",
       body: JSON.stringify({ action, ...(action === "reject" ? { reason: rejectAccountReason.value.trim() } : {}) }),
     });
     await Promise.all([loadPendingAccounts(), loadUsers()]);
     setMessage(pendingAccountMessage, `${account.fullName}'s account was ${action === "approve" ? "approved" : "rejected"}.`);
-    if (action === "approve") {
-      const approved = result.account || account;
-      recentlyApprovedAccounts.unshift(approved);
-      renderRecentlyApprovedAccounts();
-      showApprovalDialog(approved);
-    }
     return true;
   } catch (error) {
     setMessage(action === "reject" ? rejectAccountMessage : pendingAccountMessage, error.message, true);
@@ -4205,7 +4129,6 @@ document.querySelector("#close-student-modules").addEventListener("click", () =>
   studentModuleList.replaceChildren();
 });
 document.querySelector("#cancel-reject-account").addEventListener("click", () => rejectAccountDialog.close());
-document.querySelector("#close-account-approved")?.addEventListener("click", () => accountApprovedDialog.close());
 document.querySelector("#cancel-rejection-reason").addEventListener("click", () => {
   if (finishRejectionReason) finishRejectionReason(null);
 });
