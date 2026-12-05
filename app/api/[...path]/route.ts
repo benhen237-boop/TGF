@@ -2899,8 +2899,6 @@ async function registerAccount(
     );
   } catch (error) {
     if (error && typeof error === "object" && "code" in error) {
-                    'window_start_date', inst.window_start_date,
-                    'window_end_date', inst.window_end_date,
       if (String((error as { code: unknown }).code) === "23505") {
         return jsonResponse(409, { error: "An account already uses this email address. Sign in instead." });
       }
