@@ -810,6 +810,142 @@
   opacity: 0.6;
 }
 
+.receipt-viewer-dialog {
+  width: min(96vw, 1040px);
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 24px);
+  padding: 0;
+  overflow: hidden;
+}
+
+.receipt-viewer-shell {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-height: calc(100dvh - 26px);
+}
+
+.receipt-viewer-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid #e3dfd8;
+  padding: 16px;
+  background: #fff;
+}
+
+.receipt-viewer-header h2 {
+  margin: 0;
+}
+
+.receipt-viewer-actions,
+.receipt-viewer-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.receipt-viewer-tools {
+  justify-content: center;
+  padding: 10px;
+}
+
+.receipt-viewer-content {
+  display: grid;
+  min-width: 0;
+  min-height: 180px;
+  flex: 1 1 auto;
+  place-items: center;
+  overflow: auto;
+  padding: 12px;
+  background: #f5f3ef;
+}
+
+.receipt-viewer-content iframe,
+.receipt-viewer-content video {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  height: min(72vh, 760px);
+  border: 0;
+  background: #111;
+}
+
+.receipt-viewer-content img {
+  display: block;
+  max-width: 100%;
+  max-height: 72vh;
+  transform: scale(var(--receipt-zoom, 1)) rotate(var(--receipt-rotation, 0deg));
+  transform-origin: center;
+}
+
+.receipt-viewer-unavailable {
+  margin: 10px 16px;
+}
+
+.receipt-viewer-icon {
+  display: inline-grid;
+  width: 34px;
+  height: 34px;
+  flex: 0 0 34px;
+  place-items: center;
+  border: 1px solid var(--admin-border);
+  border-radius: 6px;
+  background: var(--admin-surface-alt);
+  color: var(--admin-ink);
+  font-size: 0.65rem;
+  font-weight: 800;
+}
+
+.enrollment-history-entry {
+  display: grid;
+  gap: 6px;
+  border-bottom: 1px solid var(--admin-border);
+  padding: 10px 0;
+}
+
+.enrollment-history-receipt {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.enrollment-history-entry p {
+  margin: 0;
+}
+
+.admin-page.is-dark .receipt-viewer-header {
+  border-color: var(--admin-border);
+  background: var(--admin-surface);
+  color: var(--admin-ink);
+}
+
+.admin-page.is-dark .receipt-viewer-content {
+  background: #171615;
+}
+
+@media (max-width: 540px) {
+  .receipt-viewer-header {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .receipt-viewer-actions {
+    width: 100%;
+  }
+
+  .receipt-viewer-actions > * {
+    flex: 1 1 auto;
+    text-align: center;
+  }
+}
+
 .admin-dialog {
   width: min(100% - 32px, 520px);
   max-width: 520px;
@@ -5615,23 +5751,6 @@
   align-items: start;
 }
 
-.course-submission-card .admin-user-details {
-  display: grid;
-  gap: 8px;
-}
-
-.course-submission-card .admin-user-controls {
-  justify-content: flex-start;
-}
-
-.course-submission-card .admin-user-controls label {
-  display: grid;
-  gap: 5px;
-  min-width: 180px;
-  font-size: 0.85rem;
-  font-weight: 700;
-}
-
 .course-upload-preview[hidden],
 .course-upload-progress[hidden] {
   display: none;
@@ -5692,48 +5811,6 @@
   background: #111;
 }
 
-.course-curriculum-preview,
-.course-draft-module,
-.course-draft-week {
-  border: 1px solid var(--admin-border);
-  padding: 10px 12px;
-}
-
-.course-curriculum-preview > summary,
-.course-draft-module > summary,
-.course-draft-week > summary {
-  cursor: pointer;
-  font-weight: 700;
-}
-
-.course-draft-module,
-.course-draft-week {
-  margin-top: 8px;
-}
-
-.course-draft-editor-field {
-  display: grid;
-  gap: 6px;
-  margin: 10px 0;
-  font-size: 0.88rem;
-  font-weight: 700;
-}
-
-.course-draft-editor-field textarea {
-  width: 100%;
-  min-width: 0;
-  min-height: 48px;
-  border: 1px solid var(--admin-border);
-  border-radius: 8px;
-  padding: 9px;
-  background: var(--admin-surface);
-  color: var(--admin-ink);
-  font: inherit;
-  font-weight: 400;
-  line-height: 1.5;
-  resize: vertical;
-}
-
 .module-week-lesson {
   border-left: 3px solid var(--admin-accent);
   margin-top: 10px;
@@ -5762,10 +5839,6 @@
   margin-top: 4px;
 }
 
-.admin-page.is-dark .course-submission-review,
-.admin-page.is-dark .course-curriculum-preview,
-.admin-page.is-dark .course-draft-module,
-.admin-page.is-dark .course-draft-week,
 .admin-page.is-dark .module-capstone {
   border-color: #3c3934;
   background: #201f1d;

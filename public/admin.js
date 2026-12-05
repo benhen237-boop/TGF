@@ -77,6 +77,17 @@ const enrollmentList = document.querySelector("#enrollment-request-list");
 const enrollmentCount = document.querySelector("#enrollment-count");
 const enrollmentNavCount = document.querySelector("#enrollment-nav-count");
 const enrollmentMessage = document.querySelector("#enrollment-message");
+const receiptViewerDialog = document.querySelector("#receipt-viewer-dialog");
+const receiptViewerTitle = document.querySelector("#receipt-viewer-title");
+const receiptViewerClose = document.querySelector("#receipt-viewer-close");
+const receiptViewerNewTab = document.querySelector("#receipt-viewer-new-tab");
+const receiptViewerContent = document.querySelector("#receipt-viewer-content");
+const receiptViewerUnavailable = document.querySelector("#receipt-viewer-unavailable");
+const receiptViewerRefresh = document.querySelector("#receipt-viewer-refresh");
+const receiptImageTools = document.querySelector("#receipt-image-tools");
+const receiptZoomOut = document.querySelector("#receipt-zoom-out");
+const receiptZoomIn = document.querySelector("#receipt-zoom-in");
+const receiptRotate = document.querySelector("#receipt-rotate");
 const paymentsList = document.querySelector("#payment-management-list");
 const paymentsMessage = document.querySelector("#payments-message");
 const paymentStatusFilter = document.querySelector("#payment-status-filter");
@@ -166,6 +177,11 @@ let paymentRecords = [];
 const viewedPaymentEvidence = new Set();
 let accountBeingRejected = null;
 let finishRejectionReason = null;
+let activeReceiptId = "";
+let activeReceiptObjectUrl = "";
+let receiptViewerRequest = 0;
+let receiptImageZoom = 1;
+let receiptImageRotation = 0;
 let accountBeingPasswordUpdated = null;
 let accountPasswordStatusTarget = accountMessage;
 let credentialIsTemporary = true;
@@ -1401,7 +1417,7 @@ async function loadProgrammes() {
       programmes[0]?.id || "",
     );
     renderCourses();
-    void loadCourseSubmissions();
+    void loadAdminCourseUploads();
     return true;
   } catch (error) {
     setMessage(courseMessage, error.message, true);
@@ -1531,6 +1547,77 @@ function renderCurriculumDraft(curriculum, editable = false) {
     preview.append(moduleDetails);
   }
   return preview;
+}
+
+function renderAdminCourseUploads() {
+  courseSubmissionList.replaceChildren();
+  if (!courseSubmissions.length) {
+    courseSubmissionList.append(makeTag("p", "admin-empty", "No teacher uploads found."));
+    return;
+  }
+  for (const submission of courseSubmissions) {
+    const card = makeTag("article", "admin-user course-submission-card");
+    const details = makeTag("div", "admin-user-details");
+    details.append(
+      makeTag("h3", "", submission.title),
+      makeTag("p", "admin-location-subtitle", `${submission.teacherName} · ${submission.programmeTitle}`),
+      makeTag("span", submission.reviewStatus === "approved" ? "visibility-badge" : "visibility-badge is-hidden",
+        submission.reviewStatus),
+    );
+    const fileLink = document.createElement("a");
+    fileLink.className = "small-action";
+    fileLink.href = submission.fileUrl;
+    fileLink.target = "_blank";
+    fileLink.rel = "noopener noreferrer";
+    fileLink.textContent = `Open ${submission.originalFilename}`;
+    details.append(fileLink);
+
+    const controls = makeTag("div", "admin-user-controls");
+    const remove = makeTag("button", "small-action small-action-danger", "Delete upload");
+    remove.type = "button";
+    remove.setAttribute("aria-label", `Delete uploaded file ${submission.title}`);
+    remove.addEventListener("click", () => void deleteAdminCourseUpload(submission, remove));
+    controls.append(remove);
+    card.append(details, controls);
+    courseSubmissionList.append(card);
+  }
+}
+
+async function loadAdminCourseUploads() {
+  setMessage(courseSubmissionsMessage, "Loading uploads...");
+  try {
+    courseSubmissions = await requestJson("/api/admin/course-submissions");
+    renderAdminCourseUploads();
+    setMessage(courseSubmissionsMessage, "");
+    return true;
+  } catch (error) {
+    setMessage(courseSubmissionsMessage, error.message, true);
+    courseSubmissionList.replaceChildren(makeTag("p", "admin-empty", "Course uploads are unavailable."));
+    return false;
+  }
+}
+
+async function deleteAdminCourseUpload(submission, button) {
+  if (!(await window.tgfDialogs.confirm(
+    `Permanently delete "${submission.title}" and its uploaded file? This cannot be undone.`,
+  ))) return;
+  button.disabled = true;
+  try {
+    await requestJson(`/api/admin/course-submissions/${encodeURIComponent(submission.id)}`, {
+      method: "DELETE",
+    });
+    const refreshed = await loadAdminCourseUploads();
+    setMessage(
+      courseSubmissionsMessage,
+      refreshed
+        ? `${submission.title} and its uploaded file were permanently deleted.`
+        : `${submission.title} was deleted, but the uploads list could not be refreshed.`,
+      !refreshed,
+    );
+  } catch (error) {
+    setMessage(courseSubmissionsMessage, error.message, true);
+    button.disabled = false;
+  }
 }
 
 function renderCourseSubmissions() {
@@ -2312,15 +2399,10 @@ function renderEnrollmentRequests(requests) {
       ),
     );
     const actions = makeTag("div", "admin-user-controls");
-    if (request.paymentProofUrl) {
-      const paymentRecord = { ...request, enrollmentId: request.id };
-      const payment = {
-        id: request.paymentId,
-        proofUrl: request.paymentProofUrl,
-        originalFilename: request.paymentFilename,
-        status: request.paymentStatus,
-      };
-      addPaymentEvidenceLink(details, paymentRecord, payment, actions);
+    if (request.paymentId) {
+      appendReceiptViewButton(details, request.paymentId);
+    } else {
+      details.append(makeTag("p", "admin-location-subtitle", "No receipt submitted."));
     }
     const paymentStatus = makeTag(
       "span",
@@ -2820,6 +2902,76 @@ function addPaymentEvidenceLink(parent, record, payment, actions) {
   parent.append(evidence);
 }
 
+function appendReceiptViewButton(parent, receiptId) {
+  const control = makeTag("div", "enrollment-history-receipt");
+  const icon = makeTag("span", "receipt-viewer-icon", "FILE");
+  icon.setAttribute("aria-hidden", "true");
+  const button = makeTag("button", "small-action", "View receipt");
+  button.type = "button";
+  button.addEventListener("click", () => void openReceiptViewer(receiptId));
+  control.append(icon, button);
+  parent.append(control);
+}
+
+async function openReceiptViewer(receiptId) {
+  activeReceiptId = receiptId;
+  receiptImageZoom = 1;
+  receiptImageRotation = 0;
+  receiptViewerTitle.textContent = "Payment receipt";
+  if (!receiptViewerDialog.open) receiptViewerDialog.showModal();
+  receiptViewerClose.focus();
+  await loadReceiptIntoViewer();
+}
+
+async function loadReceiptIntoViewer() {
+  const requestId = ++receiptViewerRequest;
+  const url = `/api/private-files/${encodeURIComponent(activeReceiptId)}`;
+  receiptViewerContent.replaceChildren();
+  receiptViewerUnavailable.hidden = true;
+  receiptViewerNewTab.hidden = true;
+  receiptImageTools.hidden = true;
+  receiptViewerNewTab.removeAttribute("href");
+  try {
+    const response = await fetch(url, { credentials: "same-origin", cache: "no-store" });
+    if (!response.ok) throw new Error("Receipt unavailable.");
+    const file = await response.blob();
+    if (requestId !== receiptViewerRequest || !receiptViewerDialog.open) return;
+    if (activeReceiptObjectUrl) URL.revokeObjectURL(activeReceiptObjectUrl);
+    activeReceiptObjectUrl = URL.createObjectURL(file);
+    receiptViewerNewTab.href = url;
+    receiptViewerNewTab.hidden = false;
+    const contentType = (response.headers.get("content-type") || file.type)
+      .split(";")[0]
+      .toLowerCase();
+    if (contentType.startsWith("image/")) {
+      const image = document.createElement("img");
+      image.alt = "Payment receipt";
+      image.src = activeReceiptObjectUrl;
+      image.style.setProperty("--receipt-zoom", String(receiptImageZoom));
+      image.style.setProperty("--receipt-rotation", `${receiptImageRotation}deg`);
+      receiptViewerContent.append(image);
+      receiptImageTools.hidden = false;
+    } else if (contentType === "application/pdf") {
+      const pdf = document.createElement("iframe");
+      pdf.title = "Payment receipt";
+      pdf.src = activeReceiptObjectUrl;
+      receiptViewerContent.append(pdf);
+    } else if (contentType.startsWith("video/")) {
+      const video = document.createElement("video");
+      video.controls = true;
+      video.playsInline = true;
+      video.src = activeReceiptObjectUrl;
+      video.setAttribute("aria-label", "Payment receipt video");
+      receiptViewerContent.append(video);
+    } else {
+      receiptViewerContent.append(makeTag("p", "admin-intro", "Open this receipt in a new tab to view it."));
+    }
+  } catch {
+    if (requestId !== receiptViewerRequest || !receiptViewerDialog.open) return;
+    receiptViewerUnavailable.hidden = false;
+  }
+}
+
 function paymentStatusLabel(status) {
   if (status === "pending") return "Awaiting review";
   if (status === "rejected") return "Declined";
@@ -2878,11 +3030,25 @@ async function loadEnrollmentHistory(request, panel) {
         dateStyle: "medium",
         timeStyle: "short",
       }).format(new Date(event.occurredAt));
-      panel.append(makeTag(
+      const entry = makeTag("article", "enrollment-history-entry");
+      entry.append(makeTag(
         "p",
         "admin-location-subtitle",
-        `${event.eventType}: ${event.status} · ${occurredAt} · ${event.actorName}${event.reason ? ` · ${event.reason}` : ""}`,
+        `${event.eventType}: ${event.status} · ${occurredAt} · ${event.actorName}`,
       ));
+      if (event.reason) {
+        entry.append(makeTag("p", "admin-location-subtitle", `Reason: ${event.reason}`));
+      }
+      if (event.receiptId) {
+        const receiptStatus = event.receiptStatus
+          ? `Receipt status: ${event.receiptStatus}`
+          : "Receipt submitted";
+        entry.append(makeTag("p", "admin-location-subtitle", receiptStatus));
+        appendReceiptViewButton(entry, event.receiptId);
+      } else {
+        entry.append(makeTag("p", "admin-location-subtitle", "No receipt submitted."));
+      }
+      panel.append(entry);
     }
   } catch (error) {
     panel.replaceChildren(makeTag("p", "admin-message is-error", error.message));
@@ -4137,12 +4303,39 @@ document.querySelector("#refresh-students").addEventListener("click", () => void
 document.querySelector("#refresh-pending-accounts").addEventListener("click", () => void loadPendingAccounts());
 document.querySelector("#refresh-enrollments").addEventListener("click", () => void loadEnrollments());
 document.querySelector("#refresh-materials").addEventListener("click", () => void loadLearningMaterials());
-document.querySelector("#refresh-course-submissions").addEventListener("click", () => void loadCourseSubmissions());
+document.querySelector("#refresh-course-submissions").addEventListener("click", () => void loadAdminCourseUploads());
 document.querySelector("#refresh-payments").addEventListener("click", () => void loadPayments());
 document.querySelector("#refresh-timetables").addEventListener("click", () => void loadAdminTimetables());
 document.querySelector("#refresh-teacher-profiles").addEventListener("click", () => void loadAdminTeacherProfiles());
 document.querySelector("#refresh-attendance").addEventListener("click", () => void loadAdminActivity());
 document.querySelector("#refresh-trash").addEventListener("click", () => void loadAdminTrash());
+receiptViewerClose.addEventListener("click", () => receiptViewerDialog.close());
+receiptViewerRefresh.addEventListener("click", () => void loadReceiptIntoViewer());
+receiptViewerDialog.addEventListener("close", () => {
+  receiptViewerRequest += 1;
+  if (activeReceiptObjectUrl) URL.revokeObjectURL(activeReceiptObjectUrl);
+  activeReceiptObjectUrl = "";
+  activeReceiptId = "";
+  receiptViewerContent.replaceChildren();
+  receiptViewerUnavailable.hidden = true;
+  receiptViewerNewTab.hidden = true;
+  receiptImageTools.hidden = true;
+});
+receiptZoomOut.addEventListener("click", () => {
+  receiptImageZoom = Math.max(0.5, receiptImageZoom - 0.25);
+  const image = receiptViewerContent.querySelector("img");
+  if (image) image.style.setProperty("--receipt-zoom", String(receiptImageZoom));
+});
+receiptZoomIn.addEventListener("click", () => {
+  receiptImageZoom = Math.min(3, receiptImageZoom + 0.25);
+  const image = receiptViewerContent.querySelector("img");
+  if (image) image.style.setProperty("--receipt-zoom", String(receiptImageZoom));
+});
+receiptRotate.addEventListener("click", () => {
+  receiptImageRotation = (receiptImageRotation + 90) % 360;
+  const image = receiptViewerContent.querySelector("img");
+  if (image) image.style.setProperty("--receipt-rotation", `${receiptImageRotation}deg`);
+});
 emptyTrashButton.addEventListener("click", async () => {
   if (!(await window.tgfDialogs.confirm(
     "Permanently delete every item currently in Trash, including courses, timetables, class recordings, and their related data? This cannot be undone.",

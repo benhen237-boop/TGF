@@ -220,7 +220,11 @@ async function requestJson(url, options = {}) {
   } catch {
     throw new Error("The server returned an unreadable response. Please try again.");
   }
-  if (!response.ok) throw new Error(value.error || "The request could not be completed.");
+  if (!response.ok) {
+    const error = new Error(value.error || "The request could not be completed.");
+    if (typeof value.referenceCode === "string") error.referenceCode = value.referenceCode;
+    throw error;
+  }
   return value;
 }
 
@@ -416,6 +420,33 @@ function showMessage(element, message, error = false) {
   element.classList.toggle("is-error", error);
 }
 
+function clearPaymentProofError() {
+  showMessage(studentPaymentProofMessage, "");
+}
+
+function showPaymentProofFailure(error) {
+  const referenceCode = error && typeof error === "object" && "referenceCode"
+    ? String(error.referenceCode || "")
+    : "";
+  showMessage(
+    studentPaymentProofMessage,
+    "We couldn't save your payment proof. Please try again, or upload a smaller image.",
+    true,
+  );
+  if (referenceCode) {
+    studentPaymentProofMessage.append(document.createTextNode(` Reference: ${referenceCode}`));
+  }
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "small-action";
+  retry.textContent = "Retry";
+  retry.addEventListener("click", () => {
+    clearPaymentProofError();
+    if (studentPaymentProof.dataset.programmeId) studentPaymentProof.click();
+  });
+  studentPaymentProofMessage.append(retry);
+}
+
 function createButton(text, callback, className = "button button-dark") {
   const button = node("button", className, text);
   button.type = "button";
@@ -458,6 +489,7 @@ function unlockDashboardActions(dashboard) {
 function showClassroomLogin(message = "", error = false) {
   const messageCenter = document.querySelector('[data-message-center="user"]');
   if (messageCenter) messageCenter.hidden = true;
+  clearPaymentProofError();
   window.dispatchEvent(new Event("tgf-account-signed-out"));
   paths.loginPanel.hidden = false;
   paths.dashboard.hidden = true;
@@ -485,6 +517,7 @@ function showClassroomLogin(message = "", error = false) {
 
 async function loadStudentCourses(programmesSnapshot) {
   const shouldReturnToDashboard = studentDashboard.hidden;
+  clearPaymentProofError();
   studentDashboard.hidden = true;
   studentPendingPanel.hidden = true;
   studentEnrollmentPanel.hidden = false;
@@ -1404,7 +1437,23 @@ async function submitStudentInstallmentPayment(
   try {
     await requestJson("/api/student/payments", { method: "POST", body: form });
   } catch (error) {
-    showMessage(message, error.message, true);
+    showMessage(
+      message,
+      "We couldn't save your payment proof. Please try again, or upload a smaller image.",
+      true,
+    );
+    if (error && typeof error === "object" && "referenceCode") {
+      message.append(document.createTextNode(` Reference: ${error.referenceCode || ""}`));
+    }
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "small-action";
+    retry.textContent = "Retry";
+    retry.addEventListener("click", () => {
+      showMessage(message, "");
+      evidenceInput.click();
+    });
+    message.append(retry);
     submitButton.disabled = false;
     installmentSelect.disabled = false;
     evidenceInput.disabled = false;
@@ -1453,7 +1502,7 @@ async function submitStudentPaymentProof() {
     await loadStudentCourses();
     showMessage(studentPaymentProofMessage, "Payment evidence submitted. The administrator will review it.");
   } catch (error) {
-    showMessage(studentPaymentProofMessage, `Payment evidence could not be submitted: ${error.message}`, true);
+    showPaymentProofFailure(error);
   }
 }
 
@@ -3846,6 +3895,7 @@ classroomSignOut.addEventListener("click", async () => {
   classroomSignOut.disabled = true;
   stopBoardRefresh();
   stopStudentPresence();
+  clearPaymentProofError();
   try {
     await requestJson("/api/auth/logout", { method: "POST", body: JSON.stringify({}) });
     showClassroomLogin();

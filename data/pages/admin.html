@@ -451,16 +451,16 @@
 
         <section class="admin-panel site-settings-panel" id="admin-learning" data-admin-view-panel="learning" aria-labelledby="course-heading" hidden>
           <div class="admin-panel-heading"><div><p class="micro-label">Learning platform</p><h2 id="course-heading">Courses and module releases</h2></div></div>
-          <p class="admin-intro">To assign a course, choose an active teacher in that course's “Assigned teacher” field and click “Save assignment.” The teacher can then upload course content for Admin review. If no teacher is listed, create or activate a teacher account under Teacher profiles first.</p>
+          <p class="admin-intro">To assign a course, choose an active teacher in that course's “Assigned teacher” field and click “Save assignment.” If no teacher is listed, create or activate a teacher account under Teacher profiles first.</p>
           <p class="admin-intro">Manage programs, their ordered modules, learner access and module-by-module progression. A locked module remains unavailable until an administrator releases it and its prerequisites are completed.</p>
           <p class="admin-message" id="course-message" role="status" aria-live="polite"></p>
           <div class="course-admin-list" id="course-admin-list"></div>
-          <section class="course-submission-review" aria-labelledby="course-submission-review-title">
+          <section class="course-submission-review" aria-labelledby="course-submission-management-title">
             <div class="admin-panel-heading">
-              <div><p class="micro-label">Teacher uploads</p><h3 id="course-submission-review-title">Course curriculum review</h3></div>
-              <button class="small-action" id="refresh-course-submissions" type="button">Refresh submissions</button>
+              <div><p class="micro-label">Teacher uploads</p><h3 id="course-submission-management-title">Submitted course files</h3></div>
+              <button class="small-action" id="refresh-course-submissions" type="button">Refresh uploads</button>
             </div>
-            <p class="admin-intro">Choose the course duration, generate a student-ready curriculum from the uploaded content with four weeks per module and five days per week, then review and edit the draft before approving it to release the first module. AI drafting requires server-side configuration.</p>
+            <p class="admin-intro">Open an upload or permanently delete it from the platform. Deleting a file cannot be undone.</p>
             <p class="admin-message" id="course-submissions-message" role="status" aria-live="polite"></p>
             <div class="admin-user-list" id="course-submission-list" aria-live="polite"></div>
           </section>
@@ -780,7 +780,7 @@
             <option value="">Choose a reason or enter a custom one</option>
             <option>Payment receipt is unclear.</option>
             <option>Incorrect payment amount.</option>
-            <option>Payment could not be verified.</option>
+            <option>Additional payment verification required.</option>
             <option>Receipt does not match the selected programme.</option>
             <option>Duplicate payment submission.</option>
             <option>Invalid payment evidence.</option>
@@ -862,6 +862,30 @@
             <button class="button button-orange" id="save-account-password" type="submit">Save password</button>
           </div>
         </form>
+      </dialog>
+      <dialog class="admin-dialog receipt-viewer-dialog" id="receipt-viewer-dialog" aria-labelledby="receipt-viewer-title">
+        <div class="receipt-viewer-shell">
+          <header class="receipt-viewer-header">
+            <div>
+              <p class="eyebrow"><span></span> Enrollment receipt</p>
+              <h2 id="receipt-viewer-title">Payment receipt</h2>
+            </div>
+            <div class="receipt-viewer-actions">
+              <a class="small-action" id="receipt-viewer-new-tab" target="_blank" rel="noopener noreferrer" hidden>Open in new tab</a>
+              <button class="small-action" id="receipt-viewer-close" type="button">Close</button>
+            </div>
+          </header>
+          <div class="receipt-viewer-tools" id="receipt-image-tools" hidden>
+            <button class="small-action" id="receipt-zoom-out" type="button" aria-label="Zoom out">−</button>
+            <button class="small-action" id="receipt-zoom-in" type="button" aria-label="Zoom in">+</button>
+            <button class="small-action" id="receipt-rotate" type="button">Rotate</button>
+          </div>
+          <p class="admin-message is-error receipt-viewer-unavailable" id="receipt-viewer-unavailable" role="status" aria-live="polite" hidden>
+            This receipt is no longer available.
+            <button class="small-action" id="receipt-viewer-refresh" type="button">Refresh</button>
+          </p>
+          <div class="receipt-viewer-content" id="receipt-viewer-content"></div>
+        </div>
       </dialog>
     </main>
 

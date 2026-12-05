@@ -340,6 +340,27 @@ function safeLogFailure(operation: string, error: unknown, referenceCode?: strin
   console.error(`${operation} failed (error code: ${code}).`);
 }
 
+const PAYMENT_PROOF_UPLOAD_ERROR =
+  "We couldn't save your payment proof. Please try again, or upload a smaller image.";
+
+function getErrorReferenceCode(error: unknown): string | null {
+  if (!error || typeof error !== "object" || !("referenceCode" in error)) return null;
+  const referenceCode = (error as { referenceCode?: unknown }).referenceCode;
+  return typeof referenceCode === "string" ? referenceCode : null;
+}
+
+function privateUploadFailure(operation: string, error: unknown): Error & {
+  status: number;
+  referenceCode: string;
+} {
+  const referenceCode = randomUUID().replace(/-/g, "").slice(0, 8).toUpperCase();
+  safeLogFailure(operation, error, referenceCode);
+  return Object.assign(new Error("We couldn't save your file. Please try again."), {
+    status: 503,
+    referenceCode,
+  });
+}
+
 async function ensureSchema(): Promise<void> {
   if (!schemaReady) {
     schemaReady = import("node:fs/promises")
@@ -3150,7 +3171,7 @@ async function fetchPrivateCloudinaryAsset(
   const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
   const apiKey = process.env.CLOUDINARY_API_KEY;
   if (!cloudName || !apiKey || !process.env.CLOUDINARY_API_SECRET) {
-    throw Object.assign(new Error("Private document storage is not configured."), { status: 503 });
+    throw Object.assign(new Error("The document is temporarily unavailable."), { status: 503 });
   }
   const timestamp = String(Math.floor(Date.now() / 1000));
   const parameters = {
@@ -3241,7 +3262,10 @@ async function uploadPrivateCloudinaryFile(
   const apiKey = process.env.CLOUDINARY_API_KEY;
   const apiSecret = process.env.CLOUDINARY_API_SECRET;
   if (!cloudName || !apiKey || !apiSecret) {
-    throw Object.assign(new Error("Private document storage is not configured."), { status: 503 });
+    throw privateUploadFailure(
+      "Private file upload configuration",
+      Object.assign(new Error("Required upload configuration is unavailable."), { code: "configuration_missing" }),
+    );
   }
 
   const timestamp = String(Math.floor(Date.now() / 1000));
@@ -3266,8 +3290,7 @@ async function uploadPrivateCloudinaryFile(
       },
     );
   } catch (error) {
-    safeLogFailure("Private Cloudinary upload", error);
-    throw Object.assign(new Error("Secure file storage is temporarily unavailable."), { status: 503 });
+    throw privateUploadFailure("Private file upload", error);
   }
 
   let result: {
@@ -3280,30 +3303,27 @@ async function uploadPrivateCloudinaryFile(
   };
   try {
     result = await response.json();
-  } catch {
-    throw Object.assign(new Error("Secure file storage returned an unreadable response."), { status: 503 });
+  } catch (error) {
+    throw privateUploadFailure("Private file upload response", error);
   }
   if (!response.ok) {
     const errorCode = `http_${response.status}`;
-    safeLogFailure("Private file upload", Object.assign(new Error("The storage service rejected the upload"), { code: errorCode }));
-    throw Object.assign(new Error(
-      "The storage service could not store this file. Check the server configuration and try again.",
-    ), { status: 503 });
+    throw privateUploadFailure(
+      "Private file upload",
+      Object.assign(new Error("The upload request was rejected."), { code: errorCode }),
+    );
   }
   const uploadedPublicId = typeof result.public_id === "string" ? result.public_id : "";
   const metadataErrors = getPrivateCloudinaryUploadMismatches(result, publicId, file.size);
   if (metadataErrors.length) {
-    safeLogFailure(
-      "Private Cloudinary upload validation",
-      Object.assign(new Error("Unexpected asset metadata"), { code: metadataErrors.join("_") }),
-    );
     if (!metadataErrors.includes("public_id") &&
         result.type === "authenticated" && result.resource_type === "raw") {
       await destroyPrivateCloudinaryAsset(uploadedPublicId);
     }
-    throw Object.assign(new Error(
-      `The uploaded file could not be verified (${metadataErrors.join(", ")}). Please try again.`,
-    ), { status: 503 });
+    throw privateUploadFailure(
+      "Private Cloudinary upload validation",
+      Object.assign(new Error("Unexpected asset metadata"), { code: metadataErrors.join("_") }),
+    );
   }
   return { publicId: uploadedPublicId, format };
 }
@@ -3848,6 +3868,7 @@ async function downloadAdminPublicSubmissionCv(request: Request, id: string): Pr
 
 async function enrollStudent(request: Request, userId: string): Promise<Response> {
   let uploaded: { publicId: string; format: string } | null = null;
+  let paymentProofUploadStarted = false;
   try {
     const contentLength = Number(request.headers.get("content-length") || 0);
     if (contentLength > MAX_PRIVATE_UPLOAD_BYTES + 128 * 1024) {
@@ -3896,6 +3917,7 @@ async function enrollStudent(request: Request, userId: string): Promise<Response
     const registrationFee = existingAtStart.enrollment_id
       ? Number(existingAtStart.enrollment_registration_fee)
       : Number(existingAtStart.current_plan_registration_fee ?? existingAtStart.registration_fee);
+    if (registrationFee > 0 && file) paymentProofUploadStarted = true;
     const validFile = registrationFee > 0 && file ? await validatePaymentProofUpload(file) : null;
     if (registrationFee > 0 && file) {
       const registrationPayment = await pool.query<{ window_start_date: string | null }>(
@@ -3913,6 +3935,7 @@ async function enrollStudent(request: Request, userId: string): Promise<Response
       }
     }
     if (registrationFee > 0 && file) {
+      paymentProofUploadStarted = true;
       uploaded = await uploadPrivateCloudinaryFile(file, userId, "payment-proofs", validFile || undefined);
     }
     const client = await pool.connect();
@@ -4022,9 +4045,9 @@ async function enrollStudent(request: Request, userId: string): Promise<Response
         );
       }
       await client.query(
-        `INSERT INTO tgf_enrollment_status_history (enrollment_id, status)
-         VALUES ($1, 'pending')`,
-        [enrollmentId],
+        `INSERT INTO tgf_enrollment_status_history (enrollment_id, status, actor_user_id)
+         VALUES ($1, 'pending', $2)`,
+        [enrollmentId, userId],
       );
       await client.query("COMMIT");
       response = jsonResponse(201, {
@@ -4041,6 +4064,14 @@ async function enrollStudent(request: Request, userId: string): Promise<Response
     return response;
   } catch (error) {
     if (uploaded) await destroyPrivateCloudinaryAsset(uploaded.publicId);
+    if (paymentProofUploadStarted) {
+      const referenceCode = getErrorReferenceCode(error) ||
+        randomUUID().replace(/-/g, "").slice(0, 8).toUpperCase();
+      if (!getErrorReferenceCode(error)) {
+        safeLogFailure("Student payment proof save", error, referenceCode);
+      }
+      return jsonResponse(503, { error: PAYMENT_PROOF_UPLOAD_ERROR, referenceCode });
+    }
     if (error && typeof error === "object" && "status" in error) {
       const status = Number((error as { status: unknown }).status);
       if (status) return jsonResponse(status, {
@@ -4054,6 +4085,7 @@ async function enrollStudent(request: Request, userId: string): Promise<Response
 
 async function submitStudentPayment(request: Request, userId: string): Promise<Response> {
   let uploaded: { publicId: string; format: string } | null = null;
+  let paymentProofUploadStarted = false;
   try {
     const contentLength = Number(request.headers.get("content-length") || 0);
     if (contentLength > MAX_PAYMENT_PROOF_REQUEST_BYTES) {
@@ -4079,6 +4111,7 @@ async function submitStudentPayment(request: Request, userId: string): Promise<R
       return jsonResponse(400, { error: "Choose a valid installment." });
     }
     if (!file) return jsonResponse(400, { error: "Upload payment evidence to submit your payment." });
+    paymentProofUploadStarted = true;
     const validFile = await validatePaymentProofUpload(file);
     await ensureSchema();
     uploaded = await uploadPrivateCloudinaryFile(file, userId, "payment-proofs", validFile);
@@ -4218,6 +4251,14 @@ async function submitStudentPayment(request: Request, userId: string): Promise<R
     }
   } catch (error) {
     if (uploaded) await destroyPrivateCloudinaryAsset(uploaded.publicId);
+    if (paymentProofUploadStarted) {
+      const referenceCode = getErrorReferenceCode(error) ||
+        randomUUID().replace(/-/g, "").slice(0, 8).toUpperCase();
+      if (!getErrorReferenceCode(error)) {
+        safeLogFailure("Student payment proof save", error, referenceCode);
+      }
+      return jsonResponse(503, { error: PAYMENT_PROOF_UPLOAD_ERROR, referenceCode });
+    }
     if (error && typeof error === "object" && "status" in error) {
       const status = Number((error as { status: unknown }).status);
       if (status) return jsonResponse(status, {
@@ -4834,21 +4875,35 @@ async function getEnrollmentHistory(enrollmentId: string): Promise<Response> {
       reason: string;
       occurred_at: Date;
       actor_name: string;
+      receipt_id: string | null;
+      receipt_content_type: string | null;
+      receipt_status: string | null;
     }>(
       `SELECT 'Enrollment' AS event_type, history.status, history.reason,
-              history.changed_at AS occurred_at, COALESCE(actor.full_name, 'System') AS actor_name
+              history.changed_at AS occurred_at,
+              COALESCE(actor.full_name,
+                CASE WHEN history.status = 'pending' THEN student.full_name END,
+                'Administrator') AS actor_name,
+              NULL::uuid AS receipt_id, NULL::text AS receipt_content_type,
+              NULL::text AS receipt_status
        FROM tgf_enrollment_status_history history
+       JOIN tgf_enrollments enrollment ON enrollment.id = history.enrollment_id
+       JOIN tgf_users student ON student.id = enrollment.user_id
        LEFT JOIN tgf_users actor ON actor.id = history.actor_user_id
        WHERE history.enrollment_id = $1
        UNION ALL
        SELECT 'Payment review', history.status, history.reason,
-              history.changed_at, COALESCE(actor.full_name, 'System')
+              history.changed_at,
+              COALESCE(actor.full_name, reviewer.full_name, 'Administrator'),
+              payment.id, payment.content_type, payment.status
        FROM tgf_payment_review_history history
        JOIN tgf_payment_submissions payment ON payment.id = history.payment_submission_id
        LEFT JOIN tgf_users actor ON actor.id = history.actor_user_id
+       LEFT JOIN tgf_users reviewer ON reviewer.id = payment.reviewed_by
        WHERE payment.enrollment_id = $1
        UNION ALL
-       SELECT 'Payment evidence', 'submitted', '', payment.submitted_at, student.full_name
+       SELECT 'Payment evidence', 'submitted', '', payment.submitted_at, student.full_name,
+              payment.id, payment.content_type, payment.status
        FROM tgf_payment_submissions payment
        JOIN tgf_users student ON student.id = payment.student_user_id
        WHERE payment.enrollment_id = $1
@@ -4861,6 +4916,9 @@ async function getEnrollmentHistory(enrollmentId: string): Promise<Response> {
       reason: row.reason,
       occurredAt: row.occurred_at,
       actorName: row.actor_name,
+      receiptId: row.receipt_id,
+      receiptContentType: row.receipt_content_type,
+      receiptStatus: row.receipt_status,
     })));
   } catch (error) {
     safeLogFailure("Enrollment history lookup", error);
@@ -6397,6 +6455,62 @@ async function deleteTeacherCourseSubmission(
     }
     safeLogFailure("Teacher course video deletion", error);
     return jsonResponse(503, { error: "The uploaded video could not be deleted." });
+  } finally {
+    client?.release();
+  }
+}
+
+async function deleteAdminCourseSubmission(id: string): Promise<Response> {
+  let client: PoolClient | undefined;
+  try {
+    await ensureSchema();
+    client = await pool.connect();
+    await client.query("BEGIN");
+    const submission = await client.query<{
+      cloudinary_public_id: string;
+      review_status: string;
+    }>(
+      `SELECT cloudinary_public_id, review_status
+       FROM tgf_course_submissions WHERE id = $1 FOR UPDATE`,
+      [id],
+    );
+    const row = submission.rows[0];
+    if (!row) {
+      await client.query("ROLLBACK");
+      return jsonResponse(404, { error: "This uploaded course file was not found." });
+    }
+    if (row.review_status === "generating") {
+      await client.query("ROLLBACK");
+      return jsonResponse(409, {
+        error: "This file cannot be deleted while its curriculum draft is processing. Try again when it finishes.",
+      });
+    }
+    if (!(await destroyPrivateCloudinaryAsset(row.cloudinary_public_id))) {
+      await client.query("ROLLBACK");
+      return jsonResponse(503, {
+        error: "The uploaded file could not be removed from secure storage. Nothing was deleted; please try again.",
+      });
+    }
+    const deleted = await client.query(
+      "DELETE FROM tgf_course_submissions WHERE id = $1 RETURNING id",
+      [id],
+    );
+    if (!deleted.rowCount) {
+      await client.query("ROLLBACK");
+      return jsonResponse(404, { error: "This uploaded course file was not found." });
+    }
+    await client.query("COMMIT");
+    return jsonResponse(200, { deleted: true });
+  } catch (error) {
+    if (client) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        safeLogFailure("Admin course upload deletion rollback", rollbackError);
+      }
+    }
+    safeLogFailure("Admin course upload deletion", error);
+    return jsonResponse(503, { error: "The uploaded course file could not be deleted. Please try again." });
   } finally {
     client?.release();
   }
@@ -10477,6 +10591,24 @@ async function handleRequest(request: Request): Promise<Response> {
       return jsonResponse(503, { error: "Admin access could not be verified." });
     }
     return listAdminCourseSubmissions();
+  }
+
+  if (segments.length === 4 &&
+      segments.slice(0, 3).join("/") === "api/admin/course-submissions") {
+    let administrator: UserSessionRow | null;
+    try {
+      administrator = await requireAdministrator(request);
+    } catch (error) {
+      safeLogFailure("Course upload administrator access check", error);
+      return jsonResponse(503, { error: "Admin access could not be verified." });
+    }
+    if (!administrator) return jsonResponse(403, { error: "An administrator account is required to continue." });
+    if (!isUuid(segments[3])) return jsonResponse(404, { error: "This course file was not found." });
+    if (request.method !== "DELETE") return jsonResponse(405, { error: "Method not allowed." });
+    if (!hasSameOrigin(request)) {
+      return jsonResponse(403, { error: "This request must come from the TGFVP website." });
+    }
+    return deleteAdminCourseSubmission(segments[3]);
   }
 
   if (segments.length === 5 &&
