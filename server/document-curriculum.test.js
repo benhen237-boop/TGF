@@ -5,6 +5,7 @@ import {
   buildDocumentCurriculumFromSections,
   splitDocumentSectionsByModule,
 } from "./document-curriculum.js";
+import { validateGeneratedCurriculum } from "./course-curriculum.js";
 
 function sourceSections(count) {
   return Array.from({ length: count }, (_, index) => ({
@@ -70,6 +71,11 @@ test("distributes source pages into four weeks and five ordered days per week", 
   );
   assert.equal(curriculum.modules[1].weeks[3].days[4].sourcePageEnd, 40);
   assert.match(curriculum.modules[0].weeks[0].description, /Source pages 1-5/);
+  const firstDay = curriculum.modules[0].weeks[0].days[0];
+  assert.notEqual(firstDay.title, "Day 1");
+  assert.match(firstDay.learningObjectives, /practical vocational task/);
+  assert.match(firstDay.contentOutline, /Activity:/);
+  assert.equal(validateGeneratedCurriculum(curriculum, 2, true).error, undefined);
 });
 
 test("extracts a PDF locally and includes its source text in the draft", async () => {

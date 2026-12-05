@@ -237,7 +237,8 @@ async function requestJson(url, options = {}) {
 function node(tag, className = "", text = "") {
   const element = document.createElement(tag);
   if (className) element.className = className;
-  if (text) element.textContent = text;
+  const safeText = window.tgfSafeText ? window.tgfSafeText(text) : String(text || "");
+  if (safeText) element.textContent = safeText;
   return element;
 }
 
@@ -1693,6 +1694,7 @@ function assignedPageHref(fileUrl, markdownUrl, pageNumber) {
 }
 
 function appendLessonContent(container, content, fileUrl = "") {
+  content = window.tgfSafeText ? window.tgfSafeText(content) : String(content || "");
   const markdownLink = /\[([^\]]+)\]\(([^)]+)\)/g;
   let textStart = 0;
   let match;
@@ -1817,15 +1819,18 @@ function renderWeekLessonContent(lessonContent, week, moduleId = "") {
     openButton.type = "button";
     openButton.dataset.openModuleDay = "true";
     openButton.setAttribute("aria-haspopup", "dialog");
+    const dayTitle = window.tgfSafeText
+      ? window.tgfSafeText(marker[2], `Day ${marker[1]}`)
+      : marker[2] || `Day ${marker[1]}`;
+    const dayLabel = /^Day [1-5]$/i.test(dayTitle.trim())
+      ? dayTitle
+      : `Day ${marker[1]}: ${dayTitle}`;
     openButton.append(
-      node("span", "module-day-open-title", `Day ${marker[1]}`),
+      node("span", "module-day-open-title", dayLabel),
       node("span", "module-day-open-hint", "Open lesson"),
     );
     title.append(openButton);
-    dayHeading.append(
-      title,
-      node("span", "module-week-day-subtitle", marker[2]),
-    );
+    dayHeading.append(title);
     if (isStudentPage) {
       dayHeading.append(node(
         "span",
@@ -1854,7 +1859,7 @@ function renderWeekLessonContent(lessonContent, week, moduleId = "") {
     dialog.setAttribute("aria-label", `Day ${marker[1]} lesson`);
     const dialogPanel = node("div", "module-day-dialog-panel");
     const dialogHeader = node("div", "module-day-dialog-header");
-    const dialogTitle = node("h3", "", `Day ${marker[1]}`);
+    const dialogTitle = node("h3", "", dayLabel);
     const closeIcon = node("button", "module-day-dialog-x", "X");
     closeIcon.type = "button";
     closeIcon.dataset.closeModuleDay = "true";
@@ -1864,7 +1869,6 @@ function renderWeekLessonContent(lessonContent, week, moduleId = "") {
     appendLessonContent(lessonText, dayContent, material?.fileUrl);
     dialogPanel.append(
       dialogHeader,
-      node("p", "module-week-day-subtitle", marker[2]),
       lessonText,
     );
     if (material?.fileUrl) {

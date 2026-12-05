@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import {
   buildWeekLessonContent,
   recommendVideoModuleCount,
+  mergeWeekLessonRepair,
   validateGeneratedCurriculum,
+  validateWeekLessonRepair,
 } from "./course-curriculum.js";
 
 function validModule() {
@@ -169,7 +171,80 @@ test("requires complete daily lesson details when generating a course submission
   delete module.weeks[0].days[2].contentOutline;
   assert.match(
     validateGeneratedCurriculum({ modules: [module] }, 1, true).error,
-    /day 3 has invalid lesson details/,
+    /Day 3 has no content outline/,
   );
+});
+
+test("reports the exact missing daily field before draft approval", () => {
+  const module = validModuleWithDailyLessons(0);
+  delete module.weeks[1].days[2].learningObjectives;
+
+  assert.equal(
+    validateGeneratedCurriculum({ modules: [module] }, 1, true).error,
+    "Module 1, Week 2, Day 3 has no objectives.",
+  );
+});
+
+test("omits missing objectives and uses the available lesson outline", () => {
+  const week = {
+    days: Array.from({ length: 5 }, (_, index) => ({
+      dayNumber: index + 1,
+      title: `Lesson ${index + 1}`,
+      learningObjectives: index === 0 ? "undefined" : "Explain and apply the key ideas.",
+      lessonContent: `Study the source material and complete the practical activity for lesson ${index + 1}.`,
+    })),
+  };
+  const lesson = buildWeekLessonContent(week);
+
+  assert.doesNotMatch(lesson, /undefined|null|NaN|\[object Object\]/i);
+  assert.doesNotMatch(lesson, /Day 1 \| Day 1/);
+  assert.doesNotMatch(lesson, /Learning objectives:\s*\n/);
+  assert.match(lesson, /Study the source material/);
+});
+
+test("validates a five-day repair before it can be reviewed", () => {
+  const repair = {
+    days: Array.from({ length: 5 }, (_, index) => ({
+      dayNumber: index + 1,
+      title: `Inspection practice ${index + 1}`,
+      learningObjectives: "Identify the relevant steps and apply them to the task.",
+      contentOutline: `Review the source procedure, practise step ${index + 1}, and record the result for instructor feedback.`,
+    })),
+  };
+
+  assert.equal(validateWeekLessonRepair(repair).error, undefined);
+  delete repair.days[3].contentOutline;
+  assert.equal(
+    validateWeekLessonRepair(repair).error,
+    "Day 4 has no valid content outline.",
+  );
+});
+
+test("keeps complete published daily fields and fills only incomplete ones", () => {
+  const generated = {
+    days: Array.from({ length: 5 }, (_, index) => ({
+      dayNumber: index + 1,
+      title: `Generated title ${index + 1}`,
+      learningObjectives: "Generated objectives explain the lesson task.",
+      contentOutline: `Generated outline ${index + 1} describes the source concepts and applied practice activity.`,
+    })),
+  };
+  const existing = [
+    "Day 1 | Equipment safety checks",
+    "Learning objectives: Inspect equipment and identify the required safety checks.",
+    "Review the inspection sequence, practise identifying damaged parts, and record a safe response.",
+    ...Array.from({ length: 4 }, (_, index) => [
+      `Day ${index + 2} | Source pages ${index + 2}-${index + 3}`,
+      "Learning objectives: undefined",
+      "undefined",
+    ].join("\n")),
+  ].join("\n");
+  const merged = mergeWeekLessonRepair(existing, generated);
+
+  assert.equal(merged.days[0].title, "Equipment safety checks");
+  assert.equal(merged.days[0].learningObjectives,
+    "Inspect equipment and identify the required safety checks.");
+  assert.match(merged.days[0].contentOutline, /inspection sequence/);
+  assert.equal(merged.days[1].title, "Generated title 2");
 });
 

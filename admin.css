@@ -1669,6 +1669,90 @@
   color: var(--admin-ink);
 }
 
+.lesson-repair-review {
+  margin-top: 30px;
+  border-top: 1px solid var(--admin-border);
+  padding-top: 24px;
+}
+
+.lesson-repair-card {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  padding: 18px;
+}
+
+.lesson-repair-card .admin-user-details {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.lesson-repair-editor {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+
+.lesson-repair-editor > label,
+.lesson-repair-editor .is-wide {
+  grid-column: 1 / -1;
+}
+
+.lesson-repair-editor label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  font-size: 0.82rem;
+  font-weight: 650;
+}
+
+.lesson-repair-editor textarea {
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.lesson-repair-days {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+.lesson-repair-day {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.lesson-repair-day h5 {
+  margin: 0;
+}
+
+.lesson-repair-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lesson-repair-actions button {
+  min-height: 44px;
+}
+
+.module-week-day.is-incomplete {
+  border-left-color: var(--admin-danger, #a12622);
+}
+
+.course-draft-incomplete {
+  margin: 0 0 10px;
+  color: var(--admin-danger, #a12622);
+  font-size: 0.8rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
 .material-review-header {
   display: flex;
   align-items: flex-start;
@@ -5998,6 +6082,21 @@
   border-color: var(--admin-border);
   background: linear-gradient(135deg, var(--admin-surface), var(--admin-surface-alt));
   color: var(--admin-ink);
+}
+
+@media (max-width: 700px) {
+  .lesson-repair-editor,
+  .lesson-repair-days {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .lesson-repair-card {
+    padding: 14px;
+  }
+
+  .lesson-repair-actions > button {
+    flex: 1 1 100%;
+  }
 }
 
 .admin-page.is-dark .module-day-dialog-panel {

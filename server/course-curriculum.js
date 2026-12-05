@@ -1,13 +1,124 @@
 export const MAX_WEEK_CONTENT_CHARACTERS = 30000;
 export const MAX_PUBLISHED_WEEK_CONTENT_CHARACTERS = 12000;
 
+function usableText(value) {
+  return typeof value === "string" &&
+    value.trim() &&
+    !/\b(?:undefined|null|NaN)\b|\[object Object\]/i.test(value)
+    ? value.trim()
+    : "";
+}
+
+function completeText(value, minimumLength) {
+  return typeof value === "string" &&
+    value.trim().length >= minimumLength &&
+    !/\b(?:undefined|null|NaN)\b|\[object Object\]/i.test(value)
+    ? value.trim()
+    : "";
+}
+
 export function buildWeekLessonContent(week) {
-  if (!Array.isArray(week?.days) || week.days.length !== 5) return week?.lessonContent || "";
-  return week.days.map((day) => [
-    `Day ${day.dayNumber} | ${day.title}`,
-    `Learning objectives: ${day.learningObjectives}`,
-    day.contentOutline,
-  ].join("\n")).join("\n\n");
+  if (!Array.isArray(week?.days) || week.days.length !== 5) {
+    return usableText(week?.lessonContent);
+  }
+  return week.days.map((day, index) => {
+    const dayNumber = Number.isInteger(day?.dayNumber) ? day.dayNumber : index + 1;
+    const title = usableText(day?.title) || `Day ${dayNumber}`;
+    const objectives = usableText(day?.learningObjectives);
+    const outline = usableText(day?.contentOutline) || usableText(day?.lessonContent);
+    const pageStart = Number.isInteger(day?.sourcePageStart) ? day.sourcePageStart : null;
+    const pageEnd = Number.isInteger(day?.sourcePageEnd) ? day.sourcePageEnd : null;
+    const pageLabel = pageStart && pageEnd
+      ? pageStart === pageEnd
+        ? `Source page ${pageStart}`
+        : `Source pages ${pageStart}-${pageEnd}`
+      : "";
+    const markerTitle = [title, pageLabel].filter(Boolean).join(" · ");
+    return [
+      `Day ${dayNumber} | ${markerTitle}`,
+      ...(objectives ? [`Learning objectives: ${objectives}`] : []),
+      ...(outline ? [outline] : []),
+    ].join("\n");
+  }).join("\n\n");
+}
+
+export function validateWeekLessonRepair(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      !Array.isArray(value.days) || value.days.length !== 5) {
+    return { error: "The weekly lesson repair must contain five daily lessons." };
+  }
+  const days = [];
+  for (const [index, day] of value.days.entries()) {
+    if (!day || typeof day !== "object" || Array.isArray(day) ||
+        day.dayNumber !== index + 1) {
+      return { error: `Day ${index + 1} has invalid lesson details.` };
+    }
+    if (!completeText(day.title, 2) ||
+        day.title.trim().length > 120) {
+      return { error: `Day ${index + 1} has no valid title.` };
+    }
+    if (!completeText(day.learningObjectives, 5) ||
+        day.learningObjectives.trim().length < 5 ||
+        day.learningObjectives.trim().length > 2000) {
+      return { error: `Day ${index + 1} has no valid learning objectives.` };
+    }
+    if (!completeText(day.contentOutline, 20) ||
+        day.contentOutline.trim().length < 20 ||
+        day.contentOutline.trim().length > MAX_WEEK_CONTENT_CHARACTERS) {
+      return { error: `Day ${index + 1} has no valid content outline.` };
+    }
+    days.push({
+      dayNumber: index + 1,
+      title: day.title.trim(),
+      learningObjectives: day.learningObjectives.trim(),
+      contentOutline: day.contentOutline.trim(),
+    });
+  }
+  const repair = { days };
+  if (buildWeekLessonContent(repair).length > MAX_PUBLISHED_WEEK_CONTENT_CHARACTERS) {
+    return { error: "This weekly lesson is too long to publish. Shorten the daily outlines." };
+  }
+  return { repair };
+}
+
+export function mergeWeekLessonRepair(existingLessonContent, generatedRepair) {
+  const existingText = String(existingLessonContent || "");
+  const markers = [...existingText.matchAll(/^Day ([1-5]) \| ([^\r\n]+)\r?\n/gm)];
+  if (markers.length !== 5 ||
+      markers.some((marker, index) => Number(marker[1]) !== index + 1) ||
+      markers[0].index !== 0 ||
+      !Array.isArray(generatedRepair?.days) ||
+      generatedRepair.days.length !== 5) {
+    return generatedRepair;
+  }
+
+  const days = generatedRepair.days.map((day, index) => {
+    const marker = markers[index];
+    const nextMarker = markers[index + 1];
+    const bodyStart = marker.index + marker[0].length;
+    const bodyEnd = nextMarker ? nextMarker.index : existingText.length;
+    const existingBody = existingText.slice(bodyStart, bodyEnd);
+    const existingTitle = marker[2]
+      .replace(/\s*[·-]\s*Source pages?\s+\d.*$/i, "")
+      .trim();
+    const title = /^Day [1-5]$/i.test(existingTitle) ||
+      /^Source pages?\s+\d/i.test(existingTitle)
+      ? ""
+      : completeText(existingTitle, 2);
+    const objectivesMatch = existingBody.match(/^\s*Learning objectives:\s*([^\r\n]+)/im);
+    const objectives = completeText(objectivesMatch?.[1], 5);
+    const outline = completeText(
+      existingBody.replace(/^\s*Learning objectives:\s*[^\r\n]*\r?\n?/im, "").trim(),
+      20,
+    );
+    return {
+      ...day,
+      title: title || day.title,
+      learningObjectives: objectives || day.learningObjectives,
+      contentOutline: outline || day.contentOutline,
+    };
+  });
+  return { days };
 }
 
 export function recommendVideoModuleCount(durationSeconds) {
@@ -81,6 +192,17 @@ export function validateGeneratedCurriculum(value, expectedModuleCount, requireD
         for (const [dayIndex, day] of week.days.entries()) {
           const dayPageStart = day?.sourcePageStart ?? null;
           const dayPageEnd = day?.sourcePageEnd ?? null;
+          if (requireDailyLessons) {
+            if (!completeText(day?.title, 2)) {
+              return { error: `Module ${moduleIndex + 1}, Week ${weekIndex + 1}, Day ${dayIndex + 1} has no title.` };
+            }
+            if (!completeText(day?.learningObjectives, 5)) {
+              return { error: `Module ${moduleIndex + 1}, Week ${weekIndex + 1}, Day ${dayIndex + 1} has no objectives.` };
+            }
+            if (!completeText(day?.contentOutline, 20)) {
+              return { error: `Module ${moduleIndex + 1}, Week ${weekIndex + 1}, Day ${dayIndex + 1} has no content outline.` };
+            }
+          }
           if (!day || typeof day !== "object" || Array.isArray(day) ||
               day.dayNumber !== dayIndex + 1 ||
               typeof day.title !== "string" || day.title.trim().length < 2 ||

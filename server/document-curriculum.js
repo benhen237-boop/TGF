@@ -1,6 +1,9 @@
 import mammoth from "mammoth";
 import path from "node:path";
-import { MAX_WEEK_CONTENT_CHARACTERS } from "./course-curriculum.js";
+import {
+  MAX_PUBLISHED_WEEK_CONTENT_CHARACTERS,
+  MAX_WEEK_CONTENT_CHARACTERS,
+} from "./course-curriculum.js";
 
 const MAX_SOURCE_CHARACTERS = 1000000;
 const MAX_PDF_PAGES = 500;
@@ -309,8 +312,8 @@ export function buildDocumentCurriculumFromSections({
   if (sourceCharacters > MAX_SOURCE_CHARACTERS) {
     throw curriculumError("This document contains too much text to arrange in one curriculum. Split it into smaller documents and try again.", 413);
   }
-  const maximumSourceLength = MAX_WEEK_CONTENT_CHARACTERS -
-    DAYS_PER_WEEK * (Math.max(...DAY_ACTIVITIES.map((activity) => activity.length)) + 100);
+  const maximumSourceLength = MAX_PUBLISHED_WEEK_CONTENT_CHARACTERS -
+    DAYS_PER_WEEK * (Math.max(...DAY_ACTIVITIES.map((activity) => activity.length)) + 400);
   if (sourceCharacters > maximumSourceLength * weekCount) {
     throw curriculumError(
       `The document has more text than ${moduleCount} modules can fit. Choose more modules or split the source document.`,
@@ -337,6 +340,11 @@ export function buildDocumentCurriculumFromSections({
       group.some((unit) => unit.extractionUnavailable);
     const scheduleOnly = group.every((unit) => unit.scheduleOnly);
     const activity = DAY_ACTIVITIES[dayIndex % DAYS_PER_WEEK];
+    const topic = topicTitle(
+      group.find((unit) => unit.text && !unit.sectionTitle) ||
+        group.find((unit) => unit.sectionTitle || unit.text) || group[0],
+      pageText ? `Assigned ${pageText}` : `Source segment ${dayIndex + 1}`,
+    ).slice(0, 120);
     const lessonContent = sourceExcerpt
       ? `${sourceExcerpt}\n\nActivity: ${activity}`
       : scheduleOnly
@@ -347,16 +355,14 @@ export function buildDocumentCurriculumFromSections({
 
     return {
       dayNumber: (dayIndex % DAYS_PER_WEEK) + 1,
-      title: `Day ${(dayIndex % DAYS_PER_WEEK) + 1}`,
+      title: topic,
+      learningObjectives: `Identify the main ideas in ${topic}, explain how they connect to the assigned material, and apply one to a practical vocational task.`,
+      contentOutline: lessonContent,
       sourcePageStart: pages.sourcePageStart,
       sourcePageEnd: pages.sourcePageEnd,
       lessonContent,
       pageText,
-      topic: topicTitle(
-        group.find((unit) => unit.text && !unit.sectionTitle) ||
-          group.find((unit) => unit.sectionTitle || unit.text) || group[0],
-        pageText ? `Assigned ${pageText}` : `Source segment ${dayIndex + 1}`,
-      ),
+      topic,
     };
   });
   const weeks = Array.from({ length: weekCount }, (_, weekIndex) => {

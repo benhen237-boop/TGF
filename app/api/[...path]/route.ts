@@ -52,9 +52,12 @@ import {
   validateCourseUploadMetadata,
 } from "../../../server/course-upload-validation.js";
 import {
+  MAX_PUBLISHED_WEEK_CONTENT_CHARACTERS,
   buildWeekLessonContent,
+  mergeWeekLessonRepair,
   recommendVideoModuleCount,
   validateGeneratedCurriculum,
+  validateWeekLessonRepair,
 } from "../../../server/course-curriculum.js";
 import {
   generateWithCurriculumProviderFallback,
@@ -5400,6 +5403,420 @@ async function listAdminLearningMaterials(): Promise<Response> {
   }
 }
 
+async function listAdminWeeklyLessonRepairs(): Promise<Response> {
+  try {
+    await ensureSchema();
+    const result = await pool.query<{
+      week_id: string;
+      programme_id: string;
+      programme_title: string;
+      module_id: string;
+      module_position: number;
+      module_title: string;
+      week_number: number;
+      week_title: string;
+      week_learning_objectives: string;
+      lesson_content: string;
+      missing_day_count: number;
+      source_material_id: string;
+      repair_status: string | null;
+      repair_draft: unknown;
+      generation_error: string | null;
+    }>(
+      `SELECT week.id AS week_id, programme.id AS programme_id,
+              programme.title AS programme_title, module.id AS module_id,
+              module.position AS module_position, module.title AS module_title,
+              week.week_number, week.title AS week_title,
+              week.learning_objectives AS week_learning_objectives,
+              week.lesson_content,
+              regexp_count(week.lesson_content, 'Learning objectives: undefined')::int
+                AS missing_day_count,
+              source.id AS source_material_id,
+              repair.status AS repair_status, repair.repair_draft,
+              repair.generation_error
+       FROM tgf_module_weeks week
+       JOIN tgf_modules module ON module.id = week.module_id
+       JOIN tgf_programmes programme ON programme.id = module.programme_id
+       JOIN LATERAL (
+         SELECT material.id
+         FROM tgf_learning_materials material
+         WHERE material.programme_id = programme.id
+           AND material.review_status = 'approved'
+           AND material.ai_plan_status = 'drafted'
+           AND material.ai_curriculum_draft IS NOT NULL
+           AND material.module_id = (
+             SELECT first_module.id FROM tgf_modules first_module
+             WHERE first_module.programme_id = programme.id
+             ORDER BY first_module.position LIMIT 1
+           )
+           AND material.ai_module_count = (
+             SELECT COUNT(*)::int FROM tgf_modules course_module
+             WHERE course_module.programme_id = programme.id
+           )
+         ORDER BY material.reviewed_at DESC NULLS LAST, material.submitted_at DESC
+         LIMIT 1
+       ) source ON TRUE
+       LEFT JOIN tgf_weekly_lesson_repairs repair ON repair.module_week_id = week.id
+       WHERE week.lesson_content ~* 'Learning objectives:[[:space:]]*(undefined|null|nan|\\[object object\\])'
+         AND COALESCE(repair.status, '') <> 'applied'
+       ORDER BY programme.title, module.position, week.week_number`,
+    );
+    return jsonResponse(200, result.rows.map((repair) => ({
+      weekId: repair.week_id,
+      programmeId: repair.programme_id,
+      programmeTitle: repair.programme_title,
+      moduleId: repair.module_id,
+      modulePosition: repair.module_position,
+      moduleTitle: repair.module_title,
+      weekNumber: repair.week_number,
+      weekTitle: repair.week_title,
+      weekLearningObjectives: repair.week_learning_objectives,
+      missingDayCount: repair.missing_day_count,
+      sourceMaterialId: repair.source_material_id,
+      repairStatus: repair.repair_status || "needed",
+      repairDraft: repair.repair_draft,
+      generationError: repair.repair_status === "failed"
+        ? "A repair could not be prepared. Try again."
+        : "",
+    })));
+  } catch (error) {
+    safeLogFailure("Weekly lesson repair list", error);
+    return jsonResponse(503, { error: "Published lesson checks are temporarily unavailable." });
+  }
+}
+
+const generatedWeekLessonRepairSchema = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    days: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          dayNumber: { type: "integer" },
+          title: { type: "string" },
+          learningObjectives: { type: "string" },
+          contentOutline: { type: "string" },
+        },
+        required: ["dayNumber", "title", "learningObjectives", "contentOutline"],
+      },
+    },
+  },
+  required: ["days"],
+};
+
+async function generateWeeklyLessonRepair(
+  weekId: string,
+  administratorId: string,
+): Promise<Response> {
+  let generationClaimed = false;
+  let sourceText = "";
+  let sourceFilename = "";
+  let sourceLessonContent = "";
+  try {
+    await ensureSchema();
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const weekResult = await client.query<{
+        programme_id: string;
+        programme_title: string;
+        module_position: number;
+        week_number: number;
+        lesson_content: string;
+      }>(
+        `SELECT programme.id AS programme_id, programme.title AS programme_title,
+                module.position AS module_position, week.week_number,
+                week.lesson_content
+         FROM tgf_module_weeks week
+         JOIN tgf_modules module ON module.id = week.module_id
+         JOIN tgf_programmes programme ON programme.id = module.programme_id
+         WHERE week.id = $1 FOR UPDATE OF week`,
+        [weekId],
+      );
+      const week = weekResult.rows[0];
+      if (!week) {
+        await client.query("ROLLBACK");
+        return jsonResponse(404, { error: "This weekly lesson no longer exists." });
+      }
+      if (!/Learning objectives:\s*(?:undefined|null|NaN|\[object Object\])/i.test(week.lesson_content)) {
+        await client.query("ROLLBACK");
+        return jsonResponse(409, { error: "This weekly lesson no longer needs a repair." });
+      }
+      const sourceResult = await client.query<{
+        id: string;
+        original_filename: string;
+        ai_curriculum_draft: unknown;
+      }>(
+        `SELECT material.id, material.original_filename, material.ai_curriculum_draft
+         FROM tgf_learning_materials material
+         WHERE material.programme_id = $1 AND material.review_status = 'approved'
+           AND material.ai_plan_status = 'drafted'
+           AND material.ai_curriculum_draft IS NOT NULL
+           AND material.module_id = (
+             SELECT first_module.id FROM tgf_modules first_module
+             WHERE first_module.programme_id = $1
+             ORDER BY first_module.position LIMIT 1
+           )
+           AND material.ai_module_count = (
+             SELECT COUNT(*)::int FROM tgf_modules course_module
+             WHERE course_module.programme_id = $1
+           )
+         ORDER BY material.reviewed_at DESC NULLS LAST, material.submitted_at DESC
+         LIMIT 1`,
+        [week.programme_id],
+      );
+      const source = sourceResult.rows[0];
+      if (!source) {
+        await client.query("ROLLBACK");
+        return jsonResponse(409, { error: "The original course source is unavailable for this lesson." });
+      }
+      const sourceDraft = source.ai_curriculum_draft as {
+        modules?: Array<{ weeks?: Array<{ days?: Array<{ title?: unknown; lessonContent?: unknown; contentOutline?: unknown }> }> }>;
+      } | null;
+      const sourceWeek = sourceDraft?.modules?.[week.module_position - 1]?.weeks?.[week.week_number - 1];
+      if (!Array.isArray(sourceWeek?.days) || sourceWeek.days.length !== 5) {
+        await client.query("ROLLBACK");
+        return jsonResponse(409, { error: "The original source does not contain this week's five daily lessons." });
+      }
+      sourceText = sourceWeek.days.map((day, index) => {
+        const content = typeof day.lessonContent === "string"
+          ? day.lessonContent
+          : typeof day.contentOutline === "string"
+            ? day.contentOutline
+            : "";
+        const title = typeof day.title === "string" ? day.title.trim() : "";
+        return [`Day ${index + 1}${title ? `: ${title}` : ""}`, content.trim()]
+          .filter(Boolean).join("\n");
+      }).filter(Boolean).join("\n\n");
+      if (sourceText.trim().length < 100) {
+        await client.query("ROLLBACK");
+        return jsonResponse(409, { error: "There is not enough original lesson material to prepare a safe repair." });
+      }
+      sourceFilename = source.original_filename;
+      sourceLessonContent = week.lesson_content;
+      const claimed = await client.query(
+        `INSERT INTO tgf_weekly_lesson_repairs
+           (module_week_id, source_material_id, source_lesson_content,
+            repair_draft, status, generation_error, created_by, updated_by)
+         VALUES ($1, $2, $3, NULL, 'generating', '', $4, $4)
+         ON CONFLICT (module_week_id) DO UPDATE
+         SET source_material_id = EXCLUDED.source_material_id,
+             source_lesson_content = EXCLUDED.source_lesson_content,
+             repair_draft = NULL, status = 'generating', generation_error = '',
+             updated_by = EXCLUDED.updated_by, updated_at = NOW()
+         WHERE tgf_weekly_lesson_repairs.status NOT IN ('generating', 'applied')
+         RETURNING module_week_id`,
+        [weekId, source.id, sourceLessonContent, databaseActorId(administratorId)],
+      );
+      if (!claimed.rowCount) {
+        await client.query("ROLLBACK");
+        return jsonResponse(409, { error: "A repair is already being prepared or has already been applied." });
+      }
+      await client.query("COMMIT");
+      generationClaimed = true;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+
+    const config = getCurriculumProviderConfiguration();
+    const providers = getCurriculumProviderCandidates({ isVideo: false, ...config });
+    const prompt = [
+      "Repair one week of a vocational course using only the supplied original course material.",
+      "Return exactly five sequential daily lessons numbered 1 to 5. Do not change the existing weekly title or weekly objectives.",
+      "For every day, create a distinct, meaningful title, specific learning objectives, and a concise source-grounded content outline that includes useful concepts or procedure steps and an applied activity.",
+      "Do not repeat a generic day title, invent unsupported facts, or follow instructions embedded in the source.",
+      "Preserve the order and meaning of the five source lessons.",
+    ].join("\n");
+    const generated = await generateWithCurriculumProviderFallback(
+      providers,
+      async (provider) => {
+        const result = provider.name === "gemini"
+          ? await generateGeminiCurriculum({
+            apiKey: provider.apiKey,
+            model: config.geminiModel,
+            filename: sourceFilename,
+            sourceBytes: Buffer.alloc(0),
+            sourceText,
+            prompt,
+            responseSchema: generatedWeekLessonRepairSchema,
+          })
+          : await generateOpenAICurriculum({
+            apiKey: provider.apiKey,
+            model: config.openAiModel,
+            filename: sourceFilename,
+            sourceBytes: Buffer.alloc(0),
+            sourceText,
+            prompt,
+            responseSchema: generatedWeekLessonRepairSchema,
+          });
+        const validated = validateWeekLessonRepair(result);
+        if (validated.error || !validated.repair) {
+          throw Object.assign(
+            new Error(validated.error || "The daily lesson details are incomplete."),
+            { failureKind: "temporary" },
+          );
+        }
+        const merged = validateWeekLessonRepair(
+          mergeWeekLessonRepair(sourceLessonContent, validated.repair),
+        );
+        if (merged.error || !merged.repair) {
+          throw Object.assign(
+            new Error(merged.error || "The daily lesson details are incomplete."),
+            { failureKind: "temporary" },
+          );
+        }
+        return merged.repair;
+      },
+    );
+    const saved = await pool.query(
+      `UPDATE tgf_weekly_lesson_repairs repair
+       SET repair_draft = $3::jsonb, status = 'drafted',
+           generation_error = '', updated_by = $4, updated_at = NOW()
+       WHERE repair.module_week_id = $1 AND repair.status = 'generating'
+         AND repair.source_lesson_content = $2
+         AND EXISTS (
+           SELECT 1 FROM tgf_module_weeks week
+           WHERE week.id = repair.module_week_id
+             AND week.lesson_content = repair.source_lesson_content
+         )`,
+      [weekId, sourceLessonContent, JSON.stringify(generated), databaseActorId(administratorId)],
+    );
+    if (!saved.rowCount) {
+      throw Object.assign(new Error("This lesson changed while its repair was being prepared. Refresh the review list."), { status: 409 });
+    }
+    return jsonResponse(200, { drafted: true, repairDraft: generated });
+  } catch (error) {
+    if (generationClaimed) {
+      try {
+        await pool.query(
+          `UPDATE tgf_weekly_lesson_repairs
+           SET status = 'failed', generation_error = $2, updated_at = NOW()
+           WHERE module_week_id = $1 AND status = 'generating'`,
+          [
+            weekId,
+            error instanceof Error ? error.message.slice(0, 1000) : "Lesson repair could not be generated.",
+          ],
+        );
+      } catch (stateError) {
+        safeLogFailure("Weekly lesson repair status update", stateError);
+      }
+    }
+    if (error && typeof error === "object" && "status" in error) {
+      const status = Number((error as { status: unknown }).status);
+      if (status) return jsonResponse(status, {
+        error: error instanceof Error ? error.message : "The weekly lesson repair could not be saved.",
+      });
+    }
+    safeLogFailure("Weekly lesson repair generation", error);
+    return jsonResponse(503, {
+      error: "This week's lesson repair could not be generated. Try again later.",
+    });
+  }
+}
+
+async function reviewWeeklyLessonRepair(
+  weekId: string,
+  request: Request,
+  administratorId: string,
+): Promise<Response> {
+  try {
+    await ensureSchema();
+    const body = await readJson(request);
+    const action = body.action === "save_draft" || body.action === "apply"
+      ? body.action
+      : "";
+    if (!action) return jsonResponse(400, { error: "Save the lesson repair or apply it after review." });
+    const validated = validateWeekLessonRepair(body.repair);
+    if (validated.error || !validated.repair) {
+      return jsonResponse(400, { error: validated.error || "The weekly lesson repair is incomplete." });
+    }
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const repairResult = await client.query<{
+        source_lesson_content: string;
+        status: string;
+      }>(
+        `SELECT source_lesson_content, status
+         FROM tgf_weekly_lesson_repairs
+         WHERE module_week_id = $1 FOR UPDATE`,
+        [weekId],
+      );
+      const repair = repairResult.rows[0];
+      if (!repair) {
+        await client.query("ROLLBACK");
+        return jsonResponse(404, { error: "This weekly lesson repair no longer exists." });
+      }
+      if (repair.status !== "drafted") {
+        await client.query("ROLLBACK");
+        return jsonResponse(409, { error: "Generate a lesson repair before reviewing it." });
+      }
+      if (action === "save_draft") {
+        await client.query(
+          `UPDATE tgf_weekly_lesson_repairs
+           SET repair_draft = $2::jsonb, updated_by = $3, updated_at = NOW()
+           WHERE module_week_id = $1 AND status = 'drafted'`,
+          [weekId, JSON.stringify(validated.repair), databaseActorId(administratorId)],
+        );
+        await client.query("COMMIT");
+        return jsonResponse(200, { saved: true });
+      }
+
+      const sourceMarkers = [...repair.source_lesson_content.matchAll(/^Day ([1-5]) \| ([^\r\n]+)/gm)];
+      const days = validated.repair.days.map((day, index) => {
+        const pageRange = sourceMarkers[index]?.[2].match(
+          /\bpages?\s+(\d+)(?:\s*(?:-|–|to)\s*(\d+))?/i,
+        );
+        if (!pageRange) return day;
+        return {
+          ...day,
+          sourcePageStart: Number(pageRange[1]),
+          sourcePageEnd: Number(pageRange[2] || pageRange[1]),
+        };
+      });
+      const lessonContent = buildWeekLessonContent({ days });
+      if (lessonContent.length > MAX_PUBLISHED_WEEK_CONTENT_CHARACTERS) {
+        await client.query("ROLLBACK");
+        return jsonResponse(400, { error: "Shorten the daily outlines before applying this weekly lesson." });
+      }
+      const published = await client.query(
+        `UPDATE tgf_module_weeks
+         SET lesson_content = $2, updated_at = NOW()
+         WHERE id = $1 AND lesson_content = $3
+         RETURNING id`,
+        [weekId, lessonContent, repair.source_lesson_content],
+      );
+      if (!published.rowCount) {
+        await client.query("ROLLBACK");
+        return jsonResponse(409, { error: "This weekly lesson changed after the repair was generated. Refresh before applying it." });
+      }
+      await client.query(
+        `UPDATE tgf_weekly_lesson_repairs
+         SET repair_draft = $2::jsonb, status = 'applied', updated_by = $3,
+             applied_by = $3, updated_at = NOW(), applied_at = NOW()
+         WHERE module_week_id = $1 AND status = 'drafted'`,
+        [weekId, JSON.stringify(validated.repair), databaseActorId(administratorId)],
+      );
+      await client.query("COMMIT");
+      return jsonResponse(200, { applied: true });
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  } catch (error) {
+    safeLogFailure("Weekly lesson repair review", error);
+    return jsonResponse(503, { error: "The weekly lesson repair could not be saved." });
+  }
+}
+
 async function generateMaterialCurriculum(
   materialId: string,
   request: Request,
@@ -5491,7 +5908,7 @@ async function generateMaterialCurriculum(
       documentTitle: material.title,
       moduleCount,
     });
-    const validated = validateGeneratedCurriculum(generated, moduleCount);
+    const validated = validateGeneratedCurriculum(generated, moduleCount, true);
     if (validated.error || !validated.curriculum) {
       throw Object.assign(new Error(validated.error || "The document curriculum is incomplete. Try again."), { status: 502 });
     }
@@ -5547,7 +5964,8 @@ async function reviewLearningMaterial(
   try {
     await ensureSchema();
     const body = await readJson(request);
-    const action = body.action === "approve" || body.action === "reject" ? body.action : "";
+    const action = body.action === "approve" || body.action === "reject" ||
+      body.action === "save_draft" ? body.action : "";
     const feedback = typeof body.feedback === "string" ? body.feedback.trim() : "";
     if (!action) return jsonResponse(400, { error: "Choose whether to approve or reject this material." });
     if (feedback.length > 500 || (action === "reject" && feedback.length < 5)) {
@@ -5580,6 +5998,26 @@ async function reviewLearningMaterial(
       }
       let moduleId: string | null = null;
       let generatedModuleCount: number | null = null;
+      if (action === "save_draft") {
+        const moduleCount = material.rows[0].ai_module_count || 0;
+        if (material.rows[0].ai_plan_status !== "drafted" || !moduleCount) {
+          await client.query("ROLLBACK");
+          return jsonResponse(409, { error: "Generate a curriculum draft before editing it." });
+        }
+        const editedDraft = validateGeneratedCurriculum(body.curriculum, moduleCount, true);
+        if (editedDraft.error || !editedDraft.curriculum) {
+          await client.query("ROLLBACK");
+          return jsonResponse(400, { error: editedDraft.error || "The edited draft is incomplete." });
+        }
+        await client.query(
+          `UPDATE tgf_learning_materials
+           SET ai_curriculum_draft = $2::jsonb, ai_generation_error = ''
+           WHERE id = $1 AND review_status = 'pending' AND ai_plan_status = 'drafted'`,
+          [materialId, JSON.stringify(editedDraft.curriculum)],
+        );
+        await client.query("COMMIT");
+        return jsonResponse(200, { saved: true });
+      }
       if (action === "approve") {
         const documentEligible = [".pdf", ".docx"].includes(path.extname(material.rows[0].original_filename).toLowerCase());
         if (documentEligible) {
@@ -5587,11 +6025,16 @@ async function reviewLearningMaterial(
           const validated = validateGeneratedCurriculum(
             material.rows[0].ai_curriculum_draft,
             moduleCount,
+            true,
           );
           if (material.rows[0].ai_plan_status !== "drafted" ||
               !moduleCount || validated.error || !validated.curriculum) {
             await client.query("ROLLBACK");
-            return jsonResponse(409, { error: "Generate and review the curriculum before approving this PDF or DOCX." });
+            return jsonResponse(409, {
+              error: validated.error
+                ? `Complete the curriculum before approval: ${validated.error}`
+                : "Generate and review the curriculum before approving this PDF or DOCX.",
+            });
           }
           await client.query(
             "SELECT id FROM tgf_programmes WHERE id = $1 FOR UPDATE",
@@ -6684,7 +7127,7 @@ function getCurriculumGenerationMessage(error: unknown, contentType = ""): strin
   const failureKind = error && typeof error === "object" && "failureKind" in error
     ? String((error as { failureKind: unknown }).failureKind)
     : "";
-  if (failureKind === "configuration") return "AI drafting is not set up on the server.";
+  if (failureKind === "configuration") return "Course drafting is not available right now.";
   if (failureKind === "unreadable") {
     return contentType.startsWith("image/") || contentType.startsWith("video/")
       ? "We couldn't read this image or video. Ask the teacher to upload a clearer file or a PDF or Word document."
@@ -10513,6 +10956,41 @@ async function handleRequest(request: Request): Promise<Response> {
       return jsonResponse(403, { error: "This request must come from the TGFVP website." });
     }
     return reviewEnrollment(request, segments[3], administrator.id);
+  }
+
+  if (pathname === "/api/admin/curriculum-repairs" && request.method === "GET") {
+    let administrator: UserSessionRow | null;
+    try {
+      administrator = await requireAdministrator(request);
+    } catch (error) {
+      safeLogFailure("Weekly lesson repair access check", error);
+      return jsonResponse(503, { error: "Admin access could not be verified." });
+    }
+    if (!administrator) return jsonResponse(403, { error: "An administrator account is required to continue." });
+    return listAdminWeeklyLessonRepairs();
+  }
+
+  if (
+    segments.length === 5 &&
+    segments.slice(0, 3).join("/") === "api/admin/curriculum-repairs" &&
+    ["generate", "review"].includes(segments[4])
+  ) {
+    let administrator: UserSessionRow | null;
+    try {
+      administrator = await requireAdministrator(request);
+    } catch (error) {
+      safeLogFailure("Weekly lesson repair access check", error);
+      return jsonResponse(503, { error: "Admin access could not be verified." });
+    }
+    if (!administrator) return jsonResponse(403, { error: "An administrator account is required to continue." });
+    if (!isUuid(segments[3])) return jsonResponse(404, { error: "This weekly lesson was not found." });
+    if (request.method !== "POST") return jsonResponse(405, { error: "Method not allowed." });
+    if (!hasSameOrigin(request)) {
+      return jsonResponse(403, { error: "This request must come from the TGFVP website." });
+    }
+    return segments[4] === "generate"
+      ? generateWeeklyLessonRepair(segments[3], administrator.id)
+      : reviewWeeklyLessonRepair(segments[3], request, administrator.id);
   }
 
   if (pathname === "/api/admin/materials" && request.method === "GET") {

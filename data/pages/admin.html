@@ -130,7 +130,7 @@
                   <div><p class="micro-label">Classroom recording</p><h3 id="overview-recording-heading">Browser recording</h3></div>
                   <span class="admin-integration-status" id="overview-recording-status" role="status" aria-live="polite">Checking…</span>
                 </div>
-                <p class="admin-intro" id="overview-recording-details">Checking recording storage configuration.</p>
+                <p class="admin-intro" id="overview-recording-details">Checking recording availability.</p>
                 <button class="small-action" type="button" data-admin-view="general-classes">Open General Classes</button>
               </section>
               <div class="admin-overview-sections">
@@ -239,6 +239,15 @@
               <p class="admin-intro">Review private course resources. Choose a generated module and one of its four weekly blocks before approving each resource.</p>
               <p class="admin-message" id="materials-message" role="status" aria-live="polite"></p>
               <div class="admin-user-list" id="admin-material-list" aria-live="polite"></div>
+              <section class="course-submission-review lesson-repair-review" aria-labelledby="lesson-repair-heading">
+                <div class="admin-panel-heading">
+                  <div><p class="micro-label">Course quality</p><h3 id="lesson-repair-heading">Existing lesson details</h3></div>
+                  <button class="small-action" id="refresh-lesson-repairs" type="button">Refresh lessons</button>
+                </div>
+                <p class="admin-intro">Review source-based lesson repairs one weekly block at a time. Current student lessons stay unchanged until you approve a repair.</p>
+                <p class="admin-message" id="lesson-repair-message" role="status" aria-live="polite"></p>
+                <div class="admin-user-list" id="admin-lesson-repair-list" aria-live="polite"></div>
+              </section>
             </section>
 
             <section class="admin-panel enrollment-panel" id="admin-timetables" data-admin-view-panel="timetables" aria-labelledby="timetables-heading" hidden>

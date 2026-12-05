@@ -104,6 +104,9 @@ const rejectionReasonMessage = document.querySelector("#rejection-reason-message
 const materialsList = document.querySelector("#admin-material-list");
 const materialsMessage = document.querySelector("#materials-message");
 const materialsCount = document.querySelector("#materials-count");
+const lessonRepairList = document.querySelector("#admin-lesson-repair-list");
+const lessonRepairMessage = document.querySelector("#lesson-repair-message");
+const refreshLessonRepairsButton = document.querySelector("#refresh-lesson-repairs");
 const timetableList = document.querySelector("#admin-timetable-list");
 const timetableMessage = document.querySelector("#timetable-message");
 const timetableStatusFilter = document.querySelector("#timetable-status-filter");
@@ -171,6 +174,7 @@ const courseGenerationJobIds = new Set();
 let hierarchyGroups = [];
 let pendingAccounts = [];
 let learningMaterials = [];
+let weeklyLessonRepairs = [];
 let adminTimetables = [];
 let adminTeacherProfiles = [];
 let paymentRecords = [];
@@ -603,7 +607,8 @@ async function loadAdminTrash() {
 function makeTag(tagName, className, text) {
   const element = document.createElement(tagName);
   if (className) element.className = className;
-  if (text) element.textContent = text;
+  const safeText = window.tgfSafeText ? window.tgfSafeText(text) : String(text || "");
+  if (safeText) element.textContent = safeText;
   return element;
 }
 
@@ -1493,7 +1498,7 @@ function renderCurriculumDraft(curriculum, editable = false) {
   const addDraftField = (parent, labelText, value, path) => {
     const label = makeTag("label", "course-draft-editor-field", labelText);
     const input = document.createElement("textarea");
-    input.value = value || "";
+    input.value = window.tgfSafeText ? window.tgfSafeText(value) : typeof value === "string" ? value : "";
     input.rows = Math.min(8, Math.max(2, Math.ceil(input.value.length / 90)));
     input.dataset.draftPath = path.join(".");
     input.setAttribute("aria-label", labelText);
@@ -1516,7 +1521,10 @@ function renderCurriculumDraft(curriculum, editable = false) {
   }
   for (const [moduleIndex, module] of (curriculum?.modules || []).entries()) {
     const moduleDetails = makeTag("details", "course-draft-module");
-    moduleDetails.append(makeTag("summary", "", `Module ${moduleIndex + 1}: ${module.title}`));
+    const moduleTitle = window.tgfSafeText ? window.tgfSafeText(module.title) : typeof module.title === "string" ? module.title.trim() : "";
+    moduleDetails.append(makeTag("summary", "", moduleTitle
+      ? `Module ${moduleIndex + 1}: ${moduleTitle}`
+      : `Module ${moduleIndex + 1}`));
     if (editable) {
       addDraftField(moduleDetails, "Module title", module.title, ["modules", moduleIndex, "title"]);
       addDraftField(moduleDetails, "Module description", module.description, ["modules", moduleIndex, "description"]);
@@ -1525,7 +1533,10 @@ function renderCurriculumDraft(curriculum, editable = false) {
     }
     for (const [weekIndex, week] of (module.weeks || []).entries()) {
       const weekDetails = makeTag("details", "course-draft-week");
-      weekDetails.append(makeTag("summary", "", `Week ${weekIndex + 1}: ${week.title}`));
+      const weekTitle = window.tgfSafeText ? window.tgfSafeText(week.title) : typeof week.title === "string" ? week.title.trim() : "";
+      weekDetails.append(makeTag("summary", "", weekTitle
+        ? `Week ${weekIndex + 1}: ${weekTitle}`
+        : `Week ${weekIndex + 1}`));
       if (editable) {
         addDraftField(weekDetails, "Week title", week.title,
           ["modules", moduleIndex, "weeks", weekIndex, "title"]);
@@ -1534,32 +1545,53 @@ function renderCurriculumDraft(curriculum, editable = false) {
         addDraftField(weekDetails, "Week learning objectives", week.learningObjectives,
           ["modules", moduleIndex, "weeks", weekIndex, "learningObjectives"]);
       } else {
+        const weekObjectives = window.tgfSafeText
+          ? window.tgfSafeText(week.learningObjectives)
+          : typeof week.learningObjectives === "string" ? week.learningObjectives.trim() : "";
         weekDetails.append(
           makeTag("p", "", week.description),
-          makeTag("p", "admin-location-subtitle", `Objectives: ${week.learningObjectives}`),
+          ...(weekObjectives
+            ? [makeTag("p", "admin-location-subtitle", `Objectives: ${weekObjectives}`)]
+            : []),
         );
       }
       if (Array.isArray(week.days) && week.days.length === 5) {
         const days = makeTag("div", "module-week-days");
-        for (const day of week.days) {
+        for (const [dayIndex, day] of week.days.entries()) {
+          const dayNumber = Number.isInteger(day.dayNumber) ? day.dayNumber : dayIndex + 1;
+          const title = window.tgfSafeText ? window.tgfSafeText(day.title) : typeof day.title === "string" ? day.title.trim() : "";
+          const objectives = window.tgfSafeText ? window.tgfSafeText(day.learningObjectives) : typeof day.learningObjectives === "string" ? day.learningObjectives.trim() : "";
+          const outline = window.tgfSafeText ? window.tgfSafeText(day.contentOutline || day.lessonContent) : typeof (day.contentOutline || day.lessonContent) === "string" ? (day.contentOutline || day.lessonContent).trim() : "";
+          const missing = [
+            !title || /^Day [1-5]$/i.test(title) ? "a descriptive title" : "",
+            !objectives ? "learning objectives" : "",
+            !outline ? "a content outline" : "",
+          ].filter(Boolean);
           const pageLabel = day.sourcePageStart
             ? day.sourcePageStart === day.sourcePageEnd
               ? `Page ${day.sourcePageStart}`
               : `Pages ${day.sourcePageStart}-${day.sourcePageEnd}`
             : "Source pages to verify";
-          const dayCard = makeTag("section", "module-week-day");
+          const dayCard = makeTag("section", `module-week-day${missing.length ? " is-incomplete" : ""}`);
+          if (missing.length) {
+            dayCard.append(makeTag(
+              "p",
+              "course-draft-incomplete",
+              `Needs attention: ${missing.join(", ")}.`,
+            ));
+          }
           if (editable) {
-            addDraftField(dayCard, `Day ${day.dayNumber} title`, day.title,
-              ["modules", moduleIndex, "weeks", weekIndex, "days", day.dayNumber - 1, "title"]);
+            addDraftField(dayCard, `Day ${dayNumber} title`, day.title,
+              ["modules", moduleIndex, "weeks", weekIndex, "days", dayIndex, "title"]);
             addDraftField(dayCard, "Learning objectives", day.learningObjectives,
-              ["modules", moduleIndex, "weeks", weekIndex, "days", day.dayNumber - 1, "learningObjectives"]);
+              ["modules", moduleIndex, "weeks", weekIndex, "days", dayIndex, "learningObjectives"]);
             addDraftField(dayCard, "Content outline", day.contentOutline,
-              ["modules", moduleIndex, "weeks", weekIndex, "days", day.dayNumber - 1, "contentOutline"]);
+              ["modules", moduleIndex, "weeks", weekIndex, "days", dayIndex, "contentOutline"]);
           } else {
             dayCard.append(
-              makeTag("h5", "", `${day.title} · ${pageLabel}`),
-              makeTag("p", "admin-location-subtitle", `Learning objectives: ${day.learningObjectives}`),
-              makeTag("div", "module-week-day-content", day.contentOutline || day.lessonContent),
+              makeTag("h5", "", `${title || `Day ${dayNumber}`} · ${pageLabel}`),
+              ...(objectives ? [makeTag("p", "admin-location-subtitle", `Learning objectives: ${objectives}`)] : []),
+              ...(outline ? [makeTag("div", "module-week-day-content", outline)] : []),
             );
           }
           days.append(dayCard);
@@ -1677,7 +1709,11 @@ function renderCourseSubmissions() {
     fileLink.textContent = `Open ${submission.originalFilename}`;
     details.append(fileLink);
     if (submission.adminFeedback) details.append(makeTag("p", "admin-location-subtitle", submission.adminFeedback));
-    if (submission.generationError) details.append(makeTag("p", "admin-message is-error", submission.generationError));
+    if (submission.generationError) details.append(makeTag(
+      "p",
+      "admin-message is-error",
+      "The course draft could not be prepared. Review the source file or try again.",
+    ));
     card.append(details);
     if (submission.contentType?.startsWith("video/")) {
       const video = makeTag("video", "course-source-video");
@@ -1707,10 +1743,10 @@ function renderCourseSubmissions() {
       duration.required = true;
       durationLabel.append(duration);
       const generate = makeTag("button", "small-action", submission.reviewStatus === "drafted"
-        ? "Regenerate AI draft"
+        ? "Regenerate course draft"
         : submission.generationError
-          ? "Retry AI draft"
-          : "Generate AI draft");
+          ? "Retry course draft"
+          : "Generate course draft");
       generate.type = "button";
       generate.addEventListener("click", () =>
         void generateCourseDraft(submission, duration, generate));
@@ -3220,11 +3256,11 @@ function renderLearningMaterials() {
         const hasDraft = material.aiPlanStatus === "drafted" &&
           material.aiCurriculumDraft?.modules?.length === material.aiModuleCount;
         if (hasDraft) {
-          form.append(renderCurriculumDraft(material.aiCurriculumDraft));
+          form.append(renderCurriculumDraft(material.aiCurriculumDraft, true));
         } else if (material.aiPlanStatus === "generating") {
           form.append(makeTag("p", "material-ai-message is-wide", "The platform is arranging the source into modules and four-week plans. This document will stay private until approval."));
         } else if (material.aiPlanStatus === "failed" && material.aiGenerationError) {
-          form.append(makeTag("p", "material-ai-message is-wide is-error", material.aiGenerationError));
+          form.append(makeTag("p", "material-ai-message is-wide is-error", "The course draft could not be prepared. Review the source file or try again."));
         }
 
         const actions = makeTag("div", "admin-user-controls material-review-actions");
@@ -3237,6 +3273,11 @@ function renderLearningMaterials() {
           void generateLearningMaterialCurriculum(material, moduleCount, generate));
         actions.append(generate);
         if (hasDraft) {
+          const saveDraft = makeTag("button", "small-action", "Save draft edits");
+          saveDraft.type = "button";
+          saveDraft.addEventListener("click", () =>
+            void saveLearningMaterialDraft(material, form, saveDraft));
+          actions.append(saveDraft);
           const approve = makeTag("button", "button button-orange", `Approve and publish ${material.aiModuleCount} modules`);
           approve.type = "button";
           approve.addEventListener("click", () =>
@@ -3329,6 +3370,152 @@ function renderLearningMaterials() {
   }
 }
 
+function renderWeeklyLessonRepairs() {
+  lessonRepairList.replaceChildren();
+  if (!weeklyLessonRepairs.length) {
+    lessonRepairList.append(makeTag(
+      "p",
+      "admin-empty",
+      "No published daily lesson details need repair.",
+    ));
+    return;
+  }
+  for (const item of weeklyLessonRepairs) {
+    const card = makeTag("article", "admin-user lesson-repair-card");
+    const details = makeTag("div", "admin-user-details");
+    details.append(
+      makeTag("h4", "", item.programmeTitle),
+      makeTag("p", "admin-location-subtitle",
+        `Module ${item.modulePosition}: ${item.moduleTitle} · Week ${item.weekNumber}`),
+      makeTag("p", "admin-location-subtitle",
+        `${item.missingDayCount} daily ${item.missingDayCount === 1 ? "entry needs" : "entries need"} attention`),
+    );
+    if (item.repairStatus === "generating") {
+      details.append(makeTag("p", "admin-message", "Preparing a source-based review draft…"));
+    } else if (item.repairStatus === "failed") {
+      details.append(makeTag("p", "admin-message is-error", "A repair could not be prepared. You can try again."));
+    } else if (item.repairStatus === "drafted") {
+      details.append(makeTag("p", "admin-message", "Review and edit the daily lessons before applying them."));
+    } else {
+      details.append(makeTag("p", "admin-message", "Original course material is available for a source-based repair."));
+    }
+    card.append(details);
+
+    let editor;
+    if (item.repairStatus === "drafted" && item.repairDraft) {
+      editor = makeTag("form", "lesson-repair-editor admin-form");
+      const addField = (parent, labelText, value, path, wide = false) => {
+        const label = makeTag("label", wide ? "is-wide" : "", labelText);
+        const input = document.createElement("textarea");
+        input.value = window.tgfSafeText ? window.tgfSafeText(value) : typeof value === "string" ? value : "";
+        input.rows = Math.min(7, Math.max(2, Math.ceil(input.value.length / 90)));
+        input.dataset.repairPath = path;
+        label.append(input);
+        parent.append(label);
+      };
+      const days = makeTag("div", "lesson-repair-days");
+      for (const [index, day] of item.repairDraft.days.entries()) {
+        const dayCard = makeTag("section", "module-week-day lesson-repair-day");
+        dayCard.append(makeTag("h5", "", `Day ${index + 1}`));
+        addField(dayCard, "Lesson title", day.title, `days.${index}.title`);
+        addField(dayCard, "Learning objectives", day.learningObjectives, `days.${index}.learningObjectives`);
+        addField(dayCard, "Content outline", day.contentOutline, `days.${index}.contentOutline`, true);
+        days.append(dayCard);
+      }
+      editor.append(days);
+      card.append(editor);
+    }
+
+    const actions = makeTag("div", "admin-user-controls lesson-repair-actions");
+    if (item.repairStatus !== "drafted" && item.repairStatus !== "generating") {
+      const generate = makeTag("button", "button button-quiet", "Prepare repair for review");
+      generate.type = "button";
+      generate.addEventListener("click", () =>
+        void generateWeeklyLessonRepair(item, generate));
+      actions.append(generate);
+    }
+    if (item.repairStatus === "drafted" && editor) {
+      const save = makeTag("button", "small-action", "Save edits");
+      save.type = "button";
+      save.addEventListener("click", () =>
+        void saveWeeklyLessonRepair(item, editor, "save_draft", save));
+      const apply = makeTag("button", "button button-orange", "Approve and update this week");
+      apply.type = "button";
+      apply.addEventListener("click", () =>
+        void saveWeeklyLessonRepair(item, editor, "apply", apply));
+      actions.append(save, apply);
+    }
+    card.append(actions);
+    lessonRepairList.append(card);
+  }
+}
+
+async function loadWeeklyLessonRepairs() {
+  if (!lessonRepairList) return;
+  setMessage(lessonRepairMessage, "Checking published daily lessons…");
+  try {
+    weeklyLessonRepairs = await requestJson("/api/admin/curriculum-repairs");
+    renderWeeklyLessonRepairs();
+    const affectedDays = weeklyLessonRepairs.reduce((total, item) =>
+      total + Number(item.missingDayCount || 0), 0);
+    setMessage(lessonRepairMessage, affectedDays
+      ? `${affectedDays} daily lesson entries across ${weeklyLessonRepairs.length} weekly blocks need review.`
+      : "");
+  } catch (error) {
+    setMessage(lessonRepairMessage, error.message, true);
+    lessonRepairList.replaceChildren(makeTag(
+      "p",
+      "admin-empty",
+      "Published lesson checks are unavailable.",
+    ));
+  }
+}
+
+async function generateWeeklyLessonRepair(item, button) {
+  button.disabled = true;
+  button.textContent = "Preparing review draft…";
+  setMessage(lessonRepairMessage,
+    `Preparing a repair for Module ${item.modulePosition}, Week ${item.weekNumber} of ${item.programmeTitle}…`);
+  try {
+    await requestJson(`/api/admin/curriculum-repairs/${encodeURIComponent(item.weekId)}/generate`, {
+      method: "POST",
+    });
+    await loadWeeklyLessonRepairs();
+    setMessage(lessonRepairMessage, "Repair draft prepared. Review and edit the five daily lessons before applying it.");
+  } catch (error) {
+    setMessage(lessonRepairMessage, error.message, true);
+    button.disabled = false;
+    button.textContent = "Try repair again";
+  }
+}
+
+async function saveWeeklyLessonRepair(item, editor, action, button) {
+  const repair = JSON.parse(JSON.stringify(item.repairDraft));
+  for (const field of editor.querySelectorAll("[data-repair-path]")) {
+    const path = field.dataset.repairPath.split(".");
+    let target = repair;
+    for (const part of path.slice(0, -1)) target = target[part];
+    target[path[path.length - 1]] = field.value;
+  }
+  if (action === "apply" && !(await window.tgfDialogs.confirm(
+    `Apply the reviewed daily lesson details to Module ${item.modulePosition}, Week ${item.weekNumber} of ${item.programmeTitle}? Only this weekly block will change.`,
+  ))) return;
+  button.disabled = true;
+  try {
+    await requestJson(`/api/admin/curriculum-repairs/${encodeURIComponent(item.weekId)}/review`, {
+      method: "POST",
+      body: JSON.stringify({ action, repair }),
+    });
+    await loadWeeklyLessonRepairs();
+    setMessage(lessonRepairMessage, action === "apply"
+      ? "Lesson repair approved. This weekly block is now updated for learners."
+      : "Lesson repair edits saved. Review them before applying.");
+  } catch (error) {
+    setMessage(lessonRepairMessage, error.message, true);
+    button.disabled = false;
+  }
+}
+
 async function loadLearningMaterials() {
   setMessage(materialsMessage, "Loading teaching material submissions…");
   try {
@@ -3344,6 +3531,7 @@ async function loadLearningMaterials() {
     }));
     renderLearningMaterials();
     setMessage(materialsMessage, "");
+    await loadWeeklyLessonRepairs();
   } catch (error) {
     setMessage(materialsMessage, error.message, true);
     materialsList.replaceChildren(makeTag("p", "admin-empty", "Learning material submissions are unavailable."));
@@ -3368,6 +3556,28 @@ async function generateLearningMaterialCurriculum(material, moduleCountSelect, b
     setMessage(materialsMessage, "Curriculum arranged into modules, four weeks per module, and five study days per week. Review it before approving.");
   } catch (error) {
     await loadLearningMaterials();
+    setMessage(materialsMessage, error.message, true);
+    button.disabled = false;
+  }
+}
+
+async function saveLearningMaterialDraft(material, editor, button) {
+  const curriculum = JSON.parse(JSON.stringify(material.aiCurriculumDraft));
+  for (const field of editor.querySelectorAll("[data-draft-path]")) {
+    const path = field.dataset.draftPath.split(".");
+    let target = curriculum;
+    for (const part of path.slice(0, -1)) target = target[part];
+    target[path[path.length - 1]] = field.value;
+  }
+  button.disabled = true;
+  try {
+    await requestJson(`/api/admin/materials/${encodeURIComponent(material.id)}/review`, {
+      method: "POST",
+      body: JSON.stringify({ action: "save_draft", curriculum }),
+    });
+    await loadLearningMaterials();
+    setMessage(materialsMessage, "Draft edits saved. Complete all daily titles, objectives and outlines before approval.");
+  } catch (error) {
     setMessage(materialsMessage, error.message, true);
     button.disabled = false;
   }
@@ -4404,6 +4614,7 @@ document.querySelector("#refresh-students").addEventListener("click", () => void
 document.querySelector("#refresh-pending-accounts").addEventListener("click", () => void loadPendingAccounts());
 document.querySelector("#refresh-enrollments").addEventListener("click", () => void loadEnrollments());
 document.querySelector("#refresh-materials").addEventListener("click", () => void loadLearningMaterials());
+refreshLessonRepairsButton.addEventListener("click", () => void loadWeeklyLessonRepairs());
 document.querySelector("#refresh-course-submissions").addEventListener("click", () => void loadAdminCourseUploads());
 document.querySelector("#refresh-payments").addEventListener("click", () => void loadPayments());
 document.querySelector("#refresh-timetables").addEventListener("click", () => void loadAdminTimetables());
