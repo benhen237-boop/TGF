@@ -170,6 +170,7 @@ interface ProgrammeRow {
   description: string;
   sort_order: number;
   is_active: boolean;
+  allow_early_payment?: boolean;
   registration_fee?: string;
   total_fee?: string;
   payment_instructions?: string;
@@ -2008,6 +2009,7 @@ function serializeProgramme(programme: ProgrammeRow) {
     description: programme.description,
     sortOrder: programme.sort_order,
     isActive: programme.is_active,
+    allowEarlyPayment: programme.allow_early_payment !== false,
     ...(programme.registration_fee !== undefined
       ? { registrationFee: Number(programme.registration_fee) }
       : {}),
@@ -2366,7 +2368,8 @@ async function listProgrammes(admin = false): Promise<Response> {
   try {
     await ensureSchema();
     const result = await pool.query<ProgrammeRow>(
-      `SELECT p.id, p.title, p.description, p.sort_order, p.is_active, p.registration_fee::text
+      `SELECT p.id, p.title, p.description, p.sort_order, p.is_active, p.registration_fee::text,
+              p.allow_early_payment
               ${admin ? `,
                 version.total_fee::text, version.payment_instructions,
                 version.id AS current_payment_plan_version_id,
@@ -2428,10 +2431,12 @@ async function saveProgramme(request: Request, id?: string): Promise<Response> {
         }
         const updated = await client.query<ProgrammeRow>(
           `UPDATE tgf_programmes SET title = $2, description = $3, sort_order = $4,
-             is_active = $5, registration_fee = $6, updated_at = NOW()
+             is_active = $5, registration_fee = $6,
+             allow_early_payment = COALESCE($7, allow_early_payment), updated_at = NOW()
            WHERE id = $1
-           RETURNING id, title, description, sort_order, is_active, registration_fee::text`,
-          [id, programme.title, programme.description, programme.sortOrder, programme.isActive, programme.registrationFee],
+           RETURNING id, title, description, sort_order, is_active, registration_fee::text, allow_early_payment`,
+          [id, programme.title, programme.description, programme.sortOrder, programme.isActive, programme.registrationFee,
+            typeof body.allowEarlyPayment === "boolean" ? body.allowEarlyPayment : null],
         );
         await client.query("COMMIT");
         return jsonResponse(200, serializeProgramme(updated.rows[0]));
@@ -4156,11 +4161,14 @@ async function submitStudentPayment(request: Request, userId: string): Promise<R
         total_fee: string;
         plan_version_id: string;
         enrolled_at: Date;
+        allow_early_payment: boolean;
       }>(
-        `SELECT version.total_fee::text, version.id AS plan_version_id, e.enrolled_at
+        `SELECT version.total_fee::text, version.id AS plan_version_id, e.enrolled_at,
+                programme.allow_early_payment
          FROM tgf_enrollments e
          JOIN tgf_programme_payment_plan_versions version
            ON version.id = e.payment_plan_version_id
+         JOIN tgf_programmes programme ON programme.id = version.programme_id
          WHERE e.id = $1 AND e.user_id = $2 AND e.approval_status = 'approved'
          FOR UPDATE OF e`,
         [enrollmentId, userId],
@@ -4201,23 +4209,6 @@ async function submitStudentPayment(request: Request, userId: string): Promise<R
          ORDER BY sequence_number`,
         [enrollment.rows[0].plan_version_id],
       );
-      const nextInstallment = getNextInstallmentPayment(
-        schedule.rows.map((installment) => ({
-          sequenceNumber: installment.sequence_number,
-          amount: Number(installment.amount),
-        })),
-        Number(totals.rows[0].approved),
-        Number(enrollment.rows[0].total_fee),
-      );
-      if (!nextInstallment || sequenceNumber !== nextInstallment.sequenceNumber ||
-          amount !== nextInstallment.amount) {
-        await client.query("ROLLBACK");
-        await destroyPrivateCloudinaryAsset(uploaded.publicId);
-        uploaded = null;
-        return jsonResponse(409, {
-          error: "Choose the next unpaid scheduled payment and submit its exact amount. Refresh the page and try again.",
-        });
-      }
       const selectedPayment = schedule.rows.find(
         (installment) => installment.sequence_number === sequenceNumber,
       );
@@ -4227,25 +4218,44 @@ async function submitStudentPayment(request: Request, userId: string): Promise<R
         uploaded = null;
         return jsonResponse(409, { error: "The selected payment is no longer available. Refresh and try again." });
       }
-      const paymentOpensDate = selectedPayment.due_days_after_enrollment === null
-        ? selectedPayment.window_start_date
-        : getEnrollmentDueDate(
-            enrollment.rows[0].enrolled_at,
-            selectedPayment.due_days_after_enrollment,
-          );
-      if (!paymentOpensDate) {
-        await client.query("ROLLBACK");
-        await destroyPrivateCloudinaryAsset(uploaded.publicId);
-        uploaded = null;
-        return jsonResponse(503, { error: "The scheduled payment due date could not be calculated." });
-      }
-      if (paymentOpensDate && getCurrentDateInDouala() < paymentOpensDate) {
+      if (amount !== Number(selectedPayment.amount)) {
         await client.query("ROLLBACK");
         await destroyPrivateCloudinaryAsset(uploaded.publicId);
         uploaded = null;
         return jsonResponse(409, {
-          error: `This scheduled payment is not available until ${paymentOpensDate}.`,
+          error: "Choose the exact amount shown for this scheduled payment.",
         });
+      }
+      const selectedStatus = await client.query<{ approved: string; pending: string }>(
+        `SELECT
+           COALESCE(SUM(amount) FILTER (WHERE status = 'approved'), 0)::text AS approved,
+           COALESCE(SUM(amount) FILTER (WHERE status = 'pending'), 0)::text AS pending
+         FROM tgf_payment_submissions
+         WHERE enrollment_id = $1 AND installment_sequence_number = $2`,
+        [enrollmentId, sequenceNumber],
+      );
+      if (Number(selectedStatus.rows[0].pending) > 0) {
+        await client.query("ROLLBACK");
+        await destroyPrivateCloudinaryAsset(uploaded.publicId);
+        uploaded = null;
+        return jsonResponse(409, { error: "This installment is awaiting verification. Wait for a decision before submitting again." });
+      }
+      if (Number(selectedStatus.rows[0].approved) > 0) {
+        await client.query("ROLLBACK");
+        await destroyPrivateCloudinaryAsset(uploaded.publicId);
+        uploaded = null;
+        return jsonResponse(409, { error: "This installment has already been paid." });
+      }
+      if (!enrollment.rows[0].allow_early_payment) {
+        const dueDate = selectedPayment.due_days_after_enrollment === null
+          ? selectedPayment.window_start_date
+          : getEnrollmentDueDate(enrollment.rows[0].enrolled_at, selectedPayment.due_days_after_enrollment);
+        if (dueDate && getCurrentDateInDouala() < dueDate) {
+          await client.query("ROLLBACK");
+          await destroyPrivateCloudinaryAsset(uploaded.publicId);
+          uploaded = null;
+          return jsonResponse(409, { error: `Early payment is not allowed for this course. The payment is due ${dueDate}.` });
+        }
       }
       const remaining = Number(enrollment.rows[0].total_fee) -
         Number(totals.rows[0].approved) - Number(totals.rows[0].pending);
@@ -7720,7 +7730,7 @@ async function listTeacherCapstones(
          SELECT id, original_filename FROM tgf_capstone_attachments
          WHERE submission_id = submission.id ORDER BY uploaded_at LIMIT 1
        ) attachment ON TRUE
-       WHERE submission.review_status IN ('submitted', 'changes_requested', 'approved')
+       WHERE submission.review_status IN ('submitted', 'changes_requested', 'approved', 'superseded')
          AND ($2::uuid IS NULL OR programme.id = $2)
        ORDER BY CASE submission.review_status WHEN 'submitted' THEN 0 ELSE 1 END,
                 submission.submitted_at DESC LIMIT 100`,
@@ -7734,6 +7744,10 @@ async function listTeacherCapstones(
       programmeId: row.programme_id,
       programmeTitle: row.programme_title,
       learnerName: row.learner_name,
+      learnerId: row.learner_id,
+      learnerPhotoUrl: row.learner_photo,
+      learnerDeleted: Boolean(row.learner_deleted),
+      lessonContent: row.lesson_content || "",
       submissionNumber: row.submission_number,
       responseText: row.response_text,
       reviewStatus: row.review_status,
@@ -7761,29 +7775,33 @@ async function listTeacherDailyAnswers(
       return jsonResponse(403, { error: "You can only view reviews for an assigned course." });
     }
     const result = await pool.query(
-      `WITH latest AS (
-         SELECT DISTINCT ON (module_id, user_id, week_number, day_number)
-                id, module_id, user_id, week_number, day_number, submission_number,
-                response_text, review_status, teacher_feedback, submitted_at
-         FROM tgf_daily_answer_submissions
-         ORDER BY module_id, user_id, week_number, day_number, submission_number DESC
-       )
-       SELECT submission.id, submission.module_id, module.title AS module_title,
+      `SELECT submission.id, submission.module_id, module.title AS module_title,
               programme.id AS programme_id,
               module.position, programme.title AS programme_title,
-              learner.full_name AS learner_name, submission.week_number, submission.day_number,
+              submission.user_id AS learner_id,
+              CASE WHEN learner.deleted_at IS NULL THEN learner.full_name ELSE 'Former student' END AS learner_name,
+              CASE WHEN learner.deleted_at IS NULL THEN COALESCE(learner.profile_photo_url, '') ELSE '' END AS learner_photo,
+              (learner.deleted_at IS NOT NULL) AS learner_deleted,
+              submission.week_number, submission.day_number,
               submission.submission_number, submission.response_text, submission.review_status,
-              submission.teacher_feedback, submission.submitted_at
-       FROM latest submission
+              submission.teacher_feedback, submission.submitted_at,
+              week.lesson_content
+       FROM tgf_daily_answer_submissions submission
        JOIN tgf_modules module ON module.id = submission.module_id
        JOIN tgf_programmes programme ON programme.id = module.programme_id
        JOIN tgf_programme_teachers assigned
          ON assigned.programme_id = programme.id AND assigned.teacher_id = $1
        JOIN tgf_users learner ON learner.id = submission.user_id
+       JOIN tgf_enrollments enrollment
+         ON enrollment.programme_id = programme.id
+        AND enrollment.user_id = submission.user_id
+        AND enrollment.approval_status = 'approved'
+       LEFT JOIN tgf_module_weeks week
+         ON week.module_id = submission.module_id
+        AND week.week_number = submission.week_number
        WHERE submission.review_status IN ('submitted', 'changes_requested', 'approved')
          AND ($2::uuid IS NULL OR programme.id = $2)
-       ORDER BY CASE submission.review_status WHEN 'submitted' THEN 0 ELSE 1 END,
-                submission.submitted_at DESC LIMIT 200`,
+       ORDER BY submission.submitted_at DESC LIMIT 600`,
       [teacherId, programmeId],
     );
     return jsonResponse(200, result.rows.map((row) => ({

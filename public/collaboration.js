@@ -1899,6 +1899,23 @@
   }
 
   function initialize() {
+    window.addEventListener("tgf-open-learner-conversation", (event) => {
+      if (state.account?.role !== "teacher") return;
+      const detail = event.detail || {};
+      const learnerId = String(detail.learnerId || "");
+      const programmeId = String(detail.programmeId || "");
+      if (!learnerId || !programmeId) return;
+      const root = document.querySelector('[data-collaboration-role="teacher"][data-collaboration-root]');
+      if (!root) return;
+      void openConversation({
+        kind: "tutor",
+        userId: learnerId,
+        programmeId,
+        label: "Open conversation",
+        name: "",
+      }, root);
+      window.location.hash = "#teacher-peer-messages";
+    });
     window.addEventListener("tgf:teacher-course-change", (event) => {
       if (state.account?.role !== "teacher") return;
       state.teacherCourseRevision += 1;

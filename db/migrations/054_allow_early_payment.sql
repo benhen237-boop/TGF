@@ -1,0 +1,2 @@
+ALTER TABLE tgf_programmes
+  ADD COLUMN IF NOT EXISTS allow_early_payment BOOLEAN NOT NULL DEFAULT TRUE;

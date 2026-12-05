@@ -845,6 +845,12 @@ function createProgrammePaymentPlanEditor(programme) {
   );
   const balanceSummary = makeTag("p", "programme-payment-balance", "");
   balanceSummary.setAttribute("aria-live", "polite");
+  const earlyPaymentLabel = makeTag("label", "", "Allow early payment");
+  const allowEarlyPayment = document.createElement("input");
+  allowEarlyPayment.type = "checkbox";
+  allowEarlyPayment.checked = programme.allowEarlyPayment !== false;
+  earlyPaymentLabel.append(allowEarlyPayment);
+  earlyPaymentLabel.append(makeTag("span", "admin-location-subtitle", "Students may submit evidence for unpaid installments before the due date."));
 
   const paymentChoiceLabel = makeTag("label", "", "How learners can pay the course balance");
   const paymentChoice = document.createElement("select");
@@ -1241,6 +1247,7 @@ function createProgrammePaymentPlanEditor(programme) {
         body: JSON.stringify({
           totalFee: Number(totalFee.value),
           registrationFee: Number(registrationFee.value),
+          allowEarlyPayment: allowEarlyPayment.checked,
           paymentInstructions: instructions.value,
           installments: installments.map((item, index) => ({
             label: item.label,
@@ -1267,6 +1274,7 @@ function createProgrammePaymentPlanEditor(programme) {
     registrationLabel,
     pricingNote,
     balanceSummary,
+    earlyPaymentLabel,
     paymentChoiceLabel,
     scheduleHint,
     windowsEditor,

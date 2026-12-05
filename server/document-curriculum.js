@@ -464,6 +464,9 @@ async function extractPdfSections(sourceBytes) {
       data: new Uint8Array(sourceBytes),
       isEvalSupported: false,
       useSystemFonts: true,
+      cMapUrl: path.join(process.cwd(), "public", "pdfjs", "cmaps") + path.sep,
+      cMapPacked: true,
+      standardFontDataUrl: path.join(process.cwd(), "public", "pdfjs", "standard_fonts") + path.sep,
     });
     const pdf = await loadingTask.promise;
     pageCount = pdf.numPages;

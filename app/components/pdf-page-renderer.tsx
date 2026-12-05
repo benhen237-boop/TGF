@@ -22,7 +22,12 @@ async function loadPdf(fileUrl: string): Promise<PDFDocumentProxy> {
       .then(async (response) => {
         if (!response.ok) throw new Error("The assigned PDF could not be loaded.");
         const data = new Uint8Array(await response.arrayBuffer());
-        return getDocument({ data }).promise;
+        return getDocument({
+          data,
+          cMapUrl: "/pdfjs/cmaps/",
+          cMapPacked: true,
+          standardFontDataUrl: "/pdfjs/standard_fonts/",
+        }).promise;
       })
       .catch((error: unknown) => {
         documents.delete(fileUrl);
@@ -77,10 +82,7 @@ async function renderPdfPage(
 
 export default function PdfPageRenderer() {
   useEffect(() => {
-    GlobalWorkerOptions.workerSrc = new URL(
-      "pdfjs-dist/build/pdf.worker.mjs",
-      import.meta.url,
-    ).toString();
+    GlobalWorkerOptions.workerSrc = "/pdfjs/pdf.worker.mjs";
     const target = window as PdfPageRendererWindow;
     target.tgfRenderPdfPage = renderPdfPage;
     document.dispatchEvent(new Event("tgf-pdf-renderer-ready"));
