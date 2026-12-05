@@ -16,17 +16,9 @@
   const state = {
     account: null,
     teacherCourseRevision: 0,
-    stream: null,
     selectedConversationId: "",
     selectedPeriod: "this-week",
     recording: null,
-    refreshTimer: 0,
-    scheduleRefreshTimer: 0,
-    attendanceRetryAt: 0,
-    attendanceRetryDelay: 15000,
-    attendanceRetryAttempts: 0,
-    attendancePollingStopped: false,
-    attendanceResumeTimer: 0,
     attendanceRequestInFlight: false,
     attendanceWeeks: null,
     attendanceLoadFailed: false,
@@ -338,9 +330,8 @@
     try {
       const result = await request("/api/collaboration/preferences");
       applyDashboardTheme(result.theme);
-      setStatus(document.querySelector("[data-user-theme-status]"), "Theme preference loaded.");
-    } catch (error) {
-      setStatus(document.querySelector("[data-user-theme-status]"), error.message, true);
+    } catch {
+      // The local preference remains active until the user saves a change.
     } finally {
       toggle.hidden = false;
     }
@@ -365,14 +356,13 @@
       const status = document.querySelector("[data-user-theme-status]");
       toggle.disabled = true;
       applyDashboardTheme(nextTheme);
-      setStatus(status, "Saving theme preference.");
       try {
         const result = await request("/api/collaboration/preferences", {
           method: "PUT",
           body: JSON.stringify({ theme: nextTheme }),
         });
         applyDashboardTheme(result.theme);
-        setStatus(status, "Theme preference saved.");
+        setStatus(status, "");
       } catch (error) {
         applyDashboardTheme(currentTheme);
         setStatus(status, error.message, true);
@@ -1248,8 +1238,7 @@
       ]);
       if (state.account?.role === "teacher" &&
           courseRevision !== state.teacherCourseRevision) return;
-      if ((summary || weeklyAttendanceLists.length) &&
-          !state.attendanceRequestInFlight && Date.now() >= state.attendanceRetryAt) {
+      if ((summary || weeklyAttendanceLists.length) && !state.attendanceRequestInFlight) {
         state.attendanceRequestInFlight = true;
         try {
           const attendanceResult = await request(withSelectedTeacherProgramme("/api/collaboration/attendance"));
@@ -1257,23 +1246,11 @@
               courseRevision === state.teacherCourseRevision) {
             state.attendanceWeeks = attendanceResult.weeks;
             state.attendanceLoadFailed = false;
-            state.attendanceRetryDelay = 15000;
-            state.attendanceRetryAttempts = 0;
-            state.attendancePollingStopped = false;
-            state.attendanceRetryAt = 0;
           }
         } catch {
           if (state.account?.role !== "teacher" ||
               courseRevision === state.teacherCourseRevision) {
             state.attendanceLoadFailed = true;
-            state.attendanceRetryAttempts += 1;
-            if (state.attendanceRetryAttempts >= 5) {
-              state.attendancePollingStopped = true;
-              state.attendanceRetryAt = Number.POSITIVE_INFINITY;
-            } else {
-              state.attendanceRetryAt = Date.now() + state.attendanceRetryDelay;
-              state.attendanceRetryDelay = Math.min(state.attendanceRetryDelay * 2, 5 * 60 * 1000);
-            }
             if (state.attendanceWeeks === null) state.attendanceWeeks = [];
           }
         } finally {
@@ -1324,19 +1301,6 @@
       if (attendance) setEmpty(attendance, error.message);
       weeklyAttendanceLists.forEach((list) => setEmpty(list, error.message));
     }
-  }
-
-  function resumeAttendancePolling() {
-    if (!state.attendancePollingStopped || !state.account || document.visibilityState === "hidden") return;
-    state.attendancePollingStopped = false;
-    state.attendanceRetryAttempts = 0;
-    state.attendanceRetryDelay = 15000;
-    state.attendanceRetryAt = 0;
-    window.clearTimeout(state.attendanceResumeTimer);
-    state.attendanceResumeTimer = window.setTimeout(() => {
-      state.attendanceResumeTimer = 0;
-      if (state.account && document.visibilityState !== "hidden") void loadSchedule();
-    }, 0);
   }
 
   function renderWeeklyAttendance(list, weeks, includeStudent, temporarilyUnavailable = false) {
@@ -1903,57 +1867,20 @@
     document.querySelectorAll("[data-collaboration-root]").forEach((root) => void loadChatContacts(root));
   }
 
-  function connectEvents() {
-    state.stream?.close();
-    let reconnecting = false;
-    state.stream = new EventSource("/api/collaboration/events", { withCredentials: true });
-    state.stream.onopen = () => {
-      if (reconnecting) refreshAll();
-      reconnecting = false;
-      const status = document.querySelector("[data-collab-live-status]");
-      if (status) status.textContent = "";
-    };
-    state.stream.onmessage = (message) => {
-      let event;
-      try {
-        event = JSON.parse(message.data);
-      } catch {
-        return;
-      }
-      if (event.type === "chat-message" || event.type === "support-message") {
-        document.querySelectorAll("[data-collaboration-root]").forEach((root) => {
-          void loadChatContacts(root);
-          if (state.selectedConversationId) void loadConversation(state.selectedConversationId, root);
-        });
-        if (event.type === "support-message") {
-          window.dispatchEvent(new Event("tgf-support-message"));
-          if (state.account?.role === "administrator") {
-            window.dispatchEvent(new Event("tgf-admin-messages-open"));
-          }
-        }
-      }
-      if (event.type?.startsWith("timetable-") || event.type === "timetable-updated") {
-        void loadTimetables();
-        void loadSchedule();
-      }
-      if (event.type?.startsWith("live-session-")) {
-        void loadSchedule();
-        void loadLiveSessions();
-      }
-      if (event.type?.startsWith("recording-")) void loadRecordings();
-      if (event.type === "notification") {
-        void loadNotifications();
-        void loadTimetables();
-        void loadSchedule();
-        void loadLiveSessions();
-      }
-      if (event.type === "recording-ready") void loadNotifications();
-    };
-    state.stream.onerror = () => {
-      reconnecting = true;
-      const status = document.querySelector("[data-collab-live-status]");
-      if (status) status.textContent = "";
-    };
+  const idleRefreshThreshold = 5 * 60 * 1000;
+  let hiddenSince = 0;
+
+  function refreshAfterLongAbsence() {
+    if (document.visibilityState === "hidden") {
+      if (!hiddenSince) hiddenSince = Date.now();
+      return;
+    }
+    if (!hiddenSince) return;
+    const awayDuration = Date.now() - hiddenSince;
+    hiddenSince = 0;
+    if (awayDuration < idleRefreshThreshold) return;
+    window.dispatchEvent(new Event("tgf:refresh-after-idle"));
+    if (state.account) refreshAll();
   }
 
   async function activate(account) {
@@ -1968,15 +1895,7 @@
       initializeGoLiveForm();
       void loadGoLiveCourses();
     }
-    connectEvents();
     refreshAll();
-    window.clearInterval(state.refreshTimer);
-    state.refreshTimer = window.setInterval(refreshAll, 60000);
-    window.clearInterval(state.scheduleRefreshTimer);
-    state.scheduleRefreshTimer = window.setInterval(() => {
-      void loadSchedule();
-      void loadLiveSessions();
-    }, 15000);
   }
 
   function initialize() {
@@ -1985,8 +1904,6 @@
       state.teacherCourseRevision += 1;
       state.attendanceWeeks = null;
       state.attendanceLoadFailed = false;
-      state.attendanceRetryAt = 0;
-      state.attendanceRetryAttempts = 0;
       const programmeId = event.detail?.programmeId || "";
       clearTeacherCoursePanels();
       document.querySelectorAll(
@@ -2003,8 +1920,6 @@
       state.teacherCourseRevision += 1;
       state.attendanceWeeks = null;
       state.attendanceLoadFailed = false;
-      state.attendanceRetryAt = 0;
-      state.attendanceRetryAttempts = 0;
       clearTeacherCoursePanels();
       const timetableRoots = document.querySelectorAll("[data-collab-tutor-timetable]");
       void Promise.all([
@@ -2050,7 +1965,7 @@
     document.querySelectorAll("[data-collab-refresh]").forEach((button) => {
       button.addEventListener("click", () => {
         const type = button.dataset.collabRefresh;
-        if (type === "timetable") {
+        if (type === "timetable" || type === "schedule") {
           void loadTimetables();
           void loadSchedule();
         } else if (type === "recordings") {
@@ -2092,22 +2007,14 @@
       state.account = null;
       state.attendanceWeeks = null;
       state.attendanceLoadFailed = false;
-      state.attendanceRetryAt = 0;
-      state.attendanceRetryDelay = 15000;
-      state.attendanceRetryAttempts = 0;
-      state.attendancePollingStopped = false;
-      window.clearTimeout(state.attendanceResumeTimer);
-      state.attendanceResumeTimer = 0;
-      state.stream?.close();
+      hiddenSince = 0;
       setStatus(document.querySelector("[data-user-theme-status]"), "");
-      window.clearInterval(state.refreshTimer);
-      window.clearInterval(state.scheduleRefreshTimer);
       window.clearInterval(state.countdownTimer);
       state.countdownTimer = 0;
       state.serverNow = 0;
     });
-    window.addEventListener("focus", resumeAttendancePolling);
-    document.addEventListener("visibilitychange", resumeAttendancePolling);
+    window.addEventListener("focus", refreshAfterLongAbsence);
+    document.addEventListener("visibilitychange", refreshAfterLongAbsence);
     if (document.querySelector("#dashboard-panel") && !document.querySelector("#dashboard-panel").hidden) {
       void request("/api/admin/session").then((result) => {
         if (result.authenticated) return activate({ role: "administrator" });

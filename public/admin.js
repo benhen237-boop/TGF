@@ -167,9 +167,9 @@ let modulesByProgramme = new Map();
 let activeCourseTeachers = [];
 let programmeTeacherAssignments = [];
 let courseSubmissions = [];
-let courseSubmissionPollTimer = 0;
 let courseSubmissionLoadInFlight = false;
 let courseGenerationInProgress = false;
+let courseReviewListActive = false;
 const courseGenerationJobIds = new Set();
 let hierarchyGroups = [];
 let pendingAccounts = [];
@@ -321,6 +321,55 @@ function setDashboardView(viewName) {
   if (viewName === "pending-accounts") void loadPendingAccounts();
 }
 
+function refreshVisibleAdminView() {
+  if (dashboardPanel.hidden) return;
+  const activePanel = dashboardPanel.querySelector("[data-admin-view-panel]:not([hidden])");
+  switch (activePanel?.dataset.adminViewPanel) {
+    case "overview":
+      void loadAdminOverview();
+      break;
+    case "enrollments":
+      void loadEnrollments();
+      break;
+    case "payments":
+      void loadPayments();
+      break;
+    case "materials":
+      void loadLearningMaterials();
+      break;
+    case "learning":
+      if (courseReviewListActive) void loadCourseSubmissions();
+      else void loadProgrammes();
+      break;
+    case "timetables":
+      void loadAdminTimetables();
+      break;
+    case "teacher-profiles":
+      void loadAdminTeacherProfiles();
+      break;
+    case "attendance":
+      void loadAdminActivity();
+      break;
+    case "trash":
+      void loadAdminTrash();
+      break;
+    case "website":
+      void loadFlyerHistory();
+      break;
+    case "students":
+      void loadAdminStudents();
+      break;
+    case "pending-accounts":
+      void loadPendingAccounts();
+      break;
+    case "messages":
+      window.dispatchEvent(new Event("tgf-admin-messages-open"));
+      break;
+  }
+}
+
+window.addEventListener("tgf:refresh-after-idle", refreshVisibleAdminView);
+
 function renderAdminOverview(overview) {
   for (const [key, element] of Object.entries(overviewStats)) {
     element.textContent = String(overview.stats[key]);
@@ -422,7 +471,9 @@ async function loadAdminOverview() {
   const requestId = ++adminOverviewRequest;
   const statsContainer = document.querySelector(".admin-overview-stats");
   statsContainer.setAttribute("aria-busy", "true");
-  setMessage(overviewMessage, "Loading dashboard overview…");
+  document.querySelector("#overview-tasks").setAttribute("aria-busy", "true");
+  document.querySelector("#overview-activity").setAttribute("aria-busy", "true");
+  setMessage(overviewMessage, "");
   try {
     const overview = await requestJson("/api/admin/overview");
     if (requestId !== adminOverviewRequest) return;
@@ -442,6 +493,8 @@ async function loadAdminOverview() {
   } finally {
     if (requestId === adminOverviewRequest) {
       statsContainer.setAttribute("aria-busy", "false");
+      document.querySelector("#overview-tasks").setAttribute("aria-busy", "false");
+      document.querySelector("#overview-activity").setAttribute("aria-busy", "false");
     }
   }
 }
@@ -473,7 +526,7 @@ function renderAdminActivity(items) {
 }
 
 async function loadAdminActivity() {
-  setMessage(attendanceMessage, "Loading platform activity…");
+  setMessage(attendanceMessage, "");
   try {
     const params = new URLSearchParams({
       category: attendanceCategoryFilter.value,
@@ -491,7 +544,7 @@ async function loadAdminActivity() {
 }
 
 async function loadAdminTrash() {
-  setMessage(trashMessage, "Loading trash…");
+  setMessage(trashMessage, "");
   try {
     const result = await requestJson("/api/admin/trash");
     trashList.replaceChildren();
@@ -533,6 +586,14 @@ async function loadAdminTrash() {
         ));
       } else {
         details.append(makeTag("p", "admin-location-subtitle", "This record can be restored from trash."));
+        if (item.entityType === "programme" &&
+            (Number(item.learnerCount || 0) > 0 || Number(item.paymentCount || 0) > 0)) {
+          details.append(makeTag(
+            "p",
+            "admin-location-subtitle",
+            `Permanent deletion is blocked while ${item.learnerCount} learner record(s) and ${item.paymentCount} payment record(s) are retained.`,
+          ));
+        }
       }
       const controls = makeTag("div", "admin-user-controls");
       if (item.canRestore !== false) {
@@ -567,7 +628,10 @@ async function loadAdminTrash() {
       const purge = makeTag("button", "small-action small-action-danger", "Delete permanently");
       purge.type = "button";
       purge.addEventListener("click", async () => {
-        if (!(await window.tgfDialogs.confirm(`Permanently delete "${item.title}" from trash? This cannot be undone.`))) return;
+        const impact = item.entityType === "programme"
+          ? ` This course has ${item.learnerCount || 0} learner record(s) and ${item.paymentCount || 0} payment record(s) that must be preserved.`
+          : "";
+        if (!(await window.tgfDialogs.confirm(`Permanently delete "${item.title}" from trash? This cannot be undone.${impact}`))) return;
         try {
           const deleteUrl = item.entityType === "class-recording"
             ? `/api/admin/trash/recordings/${encodeURIComponent(item.id)}`
@@ -1394,7 +1458,7 @@ function renderUsers() {
 }
 
 async function loadLocations() {
-  setMessage(dashboardMessage, "Loading locations…");
+  setMessage(dashboardMessage, "");
   try {
     const result = await requestJson("/api/admin/locations");
     locations = result;
@@ -1649,7 +1713,8 @@ function renderAdminCourseUploads() {
 }
 
 async function loadAdminCourseUploads() {
-  setMessage(courseSubmissionsMessage, "Loading uploads...");
+  courseReviewListActive = false;
+  setMessage(courseSubmissionsMessage, "");
   try {
     courseSubmissions = await requestJson("/api/admin/course-submissions");
     renderAdminCourseUploads();
@@ -1773,29 +1838,21 @@ function renderCourseSubmissions() {
       card.append(makeTag(
         "p",
         "admin-message",
-        `Generating your draft... ${submission.generationProgress || 0} of ${submission.moduleCount} modules complete.`,
+        "Your draft is being prepared. Refresh its status to check for updates.",
       ));
+      const refreshStatus = makeTag("button", "small-action dashboard-refresh-action", "Refresh status");
+      refreshStatus.type = "button";
+      refreshStatus.addEventListener("click", () => void loadCourseSubmissions());
+      card.append(refreshStatus);
     }
     courseSubmissionList.append(card);
   }
 }
 
-function startCourseSubmissionPolling() {
-  if (!courseSubmissionPollTimer) {
-    courseSubmissionPollTimer = window.setInterval(
-      () => void loadCourseSubmissions(true),
-      3000,
-    );
-  }
-}
-
-async function loadCourseSubmissions(background = false) {
-  if (courseSubmissionLoadInFlight) {
-    if (!background) window.setTimeout(() => void loadCourseSubmissions(true), 500);
-    return;
-  }
+async function loadCourseSubmissions() {
+  if (courseSubmissionLoadInFlight) return;
+  courseReviewListActive = true;
   courseSubmissionLoadInFlight = true;
-  if (!background) setMessage(courseSubmissionsMessage, "Loading course submissions…");
   try {
     courseSubmissions = await requestJson("/api/admin/course-submissions");
     renderCourseSubmissions();
@@ -1803,22 +1860,19 @@ async function loadCourseSubmissions(background = false) {
     if (activeJobs.length) {
       courseGenerationInProgress = true;
       activeJobs.forEach((submission) => courseGenerationJobIds.add(submission.id));
-      startCourseSubmissionPolling();
       const current = activeJobs[0];
       setMessage(
         courseSubmissionsMessage,
         `Generating your draft... ${current.generationProgress || 0} of ${current.moduleCount} modules complete.`,
       );
     } else {
-      window.clearInterval(courseSubmissionPollTimer);
-      courseSubmissionPollTimer = 0;
       if (courseGenerationInProgress) {
         const failed = courseSubmissions.find((submission) =>
           courseGenerationJobIds.has(submission.id) && submission.generationError);
         setMessage(courseSubmissionsMessage, failed
           ? failed.generationError
           : "Draft generated. Review the daily lessons and capstones before approving.");
-      } else if (!background) {
+      } else {
         setMessage(courseSubmissionsMessage, "");
       }
       courseGenerationInProgress = false;
@@ -1848,7 +1902,6 @@ async function generateCourseDraft(submission, duration, button) {
     });
     courseGenerationInProgress = true;
     courseGenerationJobIds.add(submission.id);
-    startCourseSubmissionPolling();
     await loadCourseSubmissions();
   } catch (error) {
     setMessage(courseSubmissionsMessage, error.message, true);
@@ -1959,9 +2012,11 @@ async function toggleProgramme(programme) {
 }
 
 async function trashProgramme(programme) {
+  const learnerCount = Number(programme.enrollmentCount || 0);
   if (!(await window.tgfDialogs.confirm(
     `Move "${programme.title}" and its generated course content to recoverable trash? ` +
-    "Learners will lose access until the course is restored.",
+    `Learner history and payment records will be preserved${learnerCount > 0 ? ` for ${learnerCount} learner(s)` : ""}. ` +
+    "Learners will lose course access until the course is restored.",
   ))) return;
   try {
     await requestJson(`/api/admin/programmes/${encodeURIComponent(programme.id)}`, {
@@ -2272,7 +2327,7 @@ async function openStudentModuleControls(student) {
   studentModuleControls.dataset.studentId = student.id;
   document.querySelector("#student-module-heading").textContent = `Module access · ${student.fullName}`;
   studentModuleList.replaceChildren();
-  setMessage(studentModuleMessage, "Loading this student's approved modules…");
+  setMessage(studentModuleMessage, "");
   try {
     const programmes = await requestJson(`/api/admin/students/${encodeURIComponent(student.id)}/modules`);
     const modules = programmes.flatMap((programme) => programme.modules.map((module) => ({
@@ -2408,7 +2463,7 @@ async function loadSettings() {
 }
 
 async function loadFlyerHistory() {
-  setMessage(flyerHistoryMessage, "Loading previous flyer versions…");
+  setMessage(flyerHistoryMessage, "");
   flyerHistoryList.replaceChildren();
   try {
     const history = await requestJson("/api/admin/flyer-history");
@@ -3088,7 +3143,7 @@ function appendPaymentReviewButtons(parent, record, payment) {
 }
 
 async function loadPayments() {
-  setMessage(paymentsMessage, "Loading payment records…");
+  setMessage(paymentsMessage, "");
   paymentsList.replaceChildren();
   try {
     const result = await requestJson("/api/admin/payments");
@@ -3109,7 +3164,7 @@ async function loadPayments() {
 }
 
 async function loadEnrollmentHistory(request, panel) {
-  panel.replaceChildren(makeTag("p", "admin-empty", "Loading enrollment history…"));
+  panel.replaceChildren();
   try {
     const history = await requestJson(`/api/admin/enrollments/${encodeURIComponent(request.id)}/history`);
     panel.replaceChildren();
@@ -3517,7 +3572,7 @@ async function saveWeeklyLessonRepair(item, editor, action, button) {
 }
 
 async function loadLearningMaterials() {
-  setMessage(materialsMessage, "Loading teaching material submissions…");
+  setMessage(materialsMessage, "");
   try {
     learningMaterials = await requestJson("/api/admin/materials");
     const pendingProgrammeIds = [...new Set(learningMaterials
@@ -3714,7 +3769,7 @@ function renderAdminTimetables() {
 }
 
 async function loadAdminTimetables() {
-  setMessage(timetableMessage, "Loading timetable entries…");
+  setMessage(timetableMessage, "");
   try {
     adminTimetables = await requestJson("/api/admin/timetables");
     renderAdminTimetables();
@@ -3870,7 +3925,7 @@ function renderAdminTeacherProfiles() {
 }
 
 async function loadAdminTeacherProfiles() {
-  setMessage(teacherProfilesMessage, "Loading teacher profiles…");
+  setMessage(teacherProfilesMessage, "");
   try {
     adminTeacherProfiles = await requestJson("/api/admin/teacher-profiles");
     renderAdminTeacherProfiles();
@@ -4615,7 +4670,10 @@ document.querySelector("#refresh-pending-accounts").addEventListener("click", ()
 document.querySelector("#refresh-enrollments").addEventListener("click", () => void loadEnrollments());
 document.querySelector("#refresh-materials").addEventListener("click", () => void loadLearningMaterials());
 refreshLessonRepairsButton.addEventListener("click", () => void loadWeeklyLessonRepairs());
-document.querySelector("#refresh-course-submissions").addEventListener("click", () => void loadAdminCourseUploads());
+document.querySelector("#refresh-course-submissions").addEventListener("click", () => {
+  if (courseReviewListActive) void loadCourseSubmissions();
+  else void loadAdminCourseUploads();
+});
 document.querySelector("#refresh-payments").addEventListener("click", () => void loadPayments());
 document.querySelector("#refresh-timetables").addEventListener("click", () => void loadAdminTimetables());
 document.querySelector("#refresh-teacher-profiles").addEventListener("click", () => void loadAdminTeacherProfiles());
@@ -4731,14 +4789,6 @@ rejectAccountForm.addEventListener("submit", async (event) => {
     accountBeingRejected = null;
   }
 });
-
-window.setInterval(() => {
-  if (dashboardPanel.hidden) return;
-  if (!document.querySelector("[data-admin-view-panel=overview]").hidden) void loadAdminOverview();
-  if (!document.querySelector("[data-admin-view-panel=enrollments]").hidden) void loadEnrollments();
-  if (!document.querySelector("[data-admin-view-panel=students]").hidden) void loadAdminStudents();
-  if (!document.querySelector("[data-admin-view-panel=payments]").hidden) void loadPayments();
-}, 30000);
 
 loginForm.addEventListener("submit", async (event) => {
   event.preventDefault();

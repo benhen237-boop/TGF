@@ -94,6 +94,9 @@ import {
   restoreRecordingFromTrash,
 } from "../../../server/recording-trash.js";
 import { recordingStorage } from "../../../server/recording-storage.js";
+import {
+  assertCourseCanBePurged,
+} from "../../../server/course-trash.js";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -839,34 +842,43 @@ async function listAdminTrash(): Promise<Response> {
       teacher_name: string | null;
       entity_type: string;
       purge_started_at: Date | null;
+      learner_count: number;
+      payment_count: number;
     }>(
       `SELECT id, title, deleted_at, approval_status, teacher_name, entity_type,
-              purge_started_at
+              purge_started_at, learner_count, payment_count
        FROM (
          SELECT l.id, l.title, l.deleted_at, l.approval_status::text AS approval_status,
                 u.full_name AS teacher_name, 'live-class'::text AS entity_type,
-                NULL::timestamptz AS purge_started_at
+                NULL::timestamptz AS purge_started_at, 0::int AS learner_count, 0::int AS payment_count
          FROM tgf_live_classes l
          LEFT JOIN tgf_users u ON u.id = l.teacher_id
          WHERE l.deleted_at IS NOT NULL
          UNION ALL
          SELECT timetable.id, programme.title || ' weekly timetable', timetable.deleted_at,
                 timetable.status::text, teacher.full_name, 'weekly-timetable'::text,
-                NULL::timestamptz
+                NULL::timestamptz, 0::int, 0::int
          FROM tgf_course_timetables timetable
          JOIN tgf_programmes programme ON programme.id = timetable.programme_id
          JOIN tgf_users teacher ON teacher.id = timetable.teacher_id
          WHERE timetable.deleted_at IS NOT NULL
          UNION ALL
          SELECT programme.id, programme.title, programme.deleted_at,
-                ''::text, NULL::text, 'programme'::text, NULL::timestamptz
+                ''::text, NULL::text, 'programme'::text, NULL::timestamptz,
+                (SELECT COUNT(*)::int FROM tgf_enrollments enrollment
+                 WHERE enrollment.programme_id = programme.id),
+                (SELECT COUNT(*)::int
+                 FROM tgf_payment_submissions submission
+                 JOIN tgf_enrollments enrollment ON enrollment.id = submission.enrollment_id
+                 WHERE enrollment.programme_id = programme.id)
          FROM tgf_programmes programme
          WHERE programme.deleted_at IS NOT NULL
          UNION ALL
          SELECT session.id,
                 programme.title || ' · ' || to_char(session.class_date, 'Mon DD, YYYY'),
                 session.recording_deleted_at, 'ready'::text, teacher.full_name,
-                'class-recording'::text, session.recording_purge_started_at
+                'class-recording'::text, session.recording_purge_started_at,
+                0::int, 0::int
          FROM tgf_live_sessions session
          JOIN tgf_programmes programme ON programme.id = session.programme_id
          JOIN tgf_users teacher ON teacher.id = session.teacher_id
@@ -890,6 +902,8 @@ async function listAdminTrash(): Promise<Response> {
         deletedAt: row.deleted_at,
         permanentDeleteAt: new Date(new Date(row.deleted_at).getTime() + 30 * 24 * 60 * 60 * 1000).toISOString(),
         canRestore: row.entity_type !== "class-recording" || !row.purge_started_at,
+        learnerCount: Number(row.learner_count || 0),
+        paymentCount: Number(row.payment_count || 0),
       })),
       cleanupFailed: cleanup.failed > 0,
     });
@@ -1062,6 +1076,7 @@ async function deleteAdminTrashItem(
       );
       title = current.rows[0]?.title || null;
       if (title) {
+        await assertCourseCanBePurged(pool, itemId);
         await purgeRelatedRecordings("programme", itemId, administratorId);
         await client.query("DELETE FROM tgf_programmes WHERE id = $1", [itemId]);
       }

@@ -88,7 +88,15 @@
         <h1 id="student-enrollment-title">Choose a learning<br><em>pathway.</em></h1>
         <p class="admin-intro">Choose a programme to request enrollment. Your dashboard opens after the administrator approves your request.</p>
         <p class="admin-message" id="student-enrollment-message" role="status" aria-live="polite"></p>
-        <div id="student-enrollment-list" class="course-list" aria-live="polite"></div>
+        <div id="student-enrollment-list" class="course-list" aria-live="polite" aria-busy="true">
+          <article class="course-card dashboard-skeleton-card" aria-hidden="true">
+            <div class="dashboard-skeleton-stack"><span class="dashboard-skeleton dashboard-skeleton-line is-short"></span><span class="dashboard-skeleton dashboard-skeleton-line"></span><span class="dashboard-skeleton dashboard-skeleton-line is-medium"></span></div>
+          </article>
+          <article class="course-card dashboard-skeleton-card" aria-hidden="true">
+            <div class="dashboard-skeleton-stack"><span class="dashboard-skeleton dashboard-skeleton-line is-short"></span><span class="dashboard-skeleton dashboard-skeleton-line"></span><span class="dashboard-skeleton dashboard-skeleton-line is-medium"></span></div>
+          </article>
+        </div>
+        <button class="button button-quiet dashboard-refresh-action" id="student-retry-enrollments" type="button" hidden>Try again</button>
       </section>
 
       <section id="student-pending-panel" class="student-state-panel" hidden aria-labelledby="student-pending-title">
@@ -193,7 +201,10 @@
             <section id="student-fees" class="student-dashboard-section student-dashboard-view" aria-labelledby="student-fees-title" hidden>
               <div class="student-dashboard-section-heading">
                 <div><p class="micro-label">Manage payments</p><h2 id="student-fees-title">Fees &amp; payment plans</h2></div>
-                <span class="student-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3 10h18m-13 5h4" /></svg></span>
+                <div class="admin-panel-actions">
+                  <button class="small-action dashboard-refresh-action" id="student-refresh-payments" type="button">Refresh status</button>
+                  <span class="student-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3 10h18m-13 5h4" /></svg></span>
+                </div>
               </div>
               <p class="admin-intro">See your programme fees, payment schedule and receipt review status in one place.</p>
               <p class="admin-message" id="student-course-message" role="status" aria-live="polite"></p>
@@ -210,9 +221,13 @@
             <section id="student-my-course" class="student-dashboard-section student-dashboard-view" aria-labelledby="student-my-course-title" hidden>
               <div class="student-dashboard-section-heading">
                 <div><p class="micro-label">Your lessons</p><h2 id="student-my-course-title">My course</h2></div>
-                <span class="student-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v17H6.5A2.5 2.5 0 0 0 4 22z" /><path d="M4 5.5v16.5m5-15h7m-7 4h7m-7 4h5" /></svg></span>
+                <div class="admin-panel-actions">
+                  <button class="small-action dashboard-refresh-action" id="student-refresh-course" type="button">Refresh course</button>
+                  <span class="student-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v17H6.5A2.5 2.5 0 0 0 4 22z" /><path d="M4 5.5v16.5m5-15h7m-7 4h7m-7 4h5" /></svg></span>
+                </div>
               </div>
               <p class="admin-intro">Choose an enrolled course to see its modules. Each module has four weekly blocks, with a capstone in Week 4. Your next module opens after your teacher approves the capstone.</p>
+              <p class="admin-message" id="student-course-refresh-message" role="status" aria-live="polite"></p>
               <div id="student-course-list" class="course-list" aria-live="polite"></div>
             </section>
             <section id="student-upcoming-classes" class="student-dashboard-section student-dashboard-view" aria-labelledby="student-classes-title" hidden>
@@ -245,7 +260,7 @@
                   <h3>Course performance rate</h3>
                   <p>Each week is scored out of 100% from teacher-approved daily answers.</p>
                 </div>
-                <p class="admin-empty">Loading your approved course progress…</p>
+                <div class="dashboard-skeleton-stack" aria-hidden="true"><span class="dashboard-skeleton dashboard-skeleton-line"></span><span class="dashboard-skeleton dashboard-skeleton-line is-short"></span><span class="dashboard-skeleton dashboard-skeleton-line is-medium"></span></div>
               </div>
               <div class="student-roster-toolbar collaboration-period-filter" role="group" aria-label="Attendance period">
                 <button class="small-action is-selected" type="button" data-attendance-period="this-week">This Week</button>

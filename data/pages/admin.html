@@ -116,21 +116,21 @@
                 <div><p class="micro-label">At a glance</p><h2 id="overview-heading">Overview</h2></div>
                 <button class="small-action" id="refresh-overview" type="button">Refresh overview</button>
               </div>
-              <p class="admin-message" id="overview-message" role="status" aria-live="polite">Loading dashboard overview…</p>
+              <p class="admin-message" id="overview-message" role="status" aria-live="polite"></p>
               <div class="admin-overview-stats" aria-label="Platform statistics" aria-busy="true">
-                <article class="admin-stat"><span>Registered students</span><strong id="overview-student-count">—</strong><small>Learner accounts</small></article>
-                <article class="admin-stat"><span>Pending account approvals</span><strong id="overview-pending-account-count">—</strong><small>Awaiting review</small></article>
-                <article class="admin-stat"><span>Courses &amp; programmes</span><strong id="overview-programme-count">—</strong><small>All learning pathways</small></article>
-                <article class="admin-stat"><span>Instructors &amp; team</span><strong id="overview-team-count">—</strong><small>Active team accounts</small></article>
-                <article class="admin-stat"><span>Pending enrollments</span><strong id="overview-enrollment-count">—</strong><small>Waiting for review</small></article>
-                <article class="admin-stat"><span>Active locations</span><strong id="overview-location-count">—</strong><small>Training centres</small></article>
+                <article class="admin-stat"><span>Registered students</span><strong id="overview-student-count"><span class="dashboard-skeleton dashboard-skeleton-value" aria-hidden="true"></span></strong><small>Learner accounts</small></article>
+                <article class="admin-stat"><span>Pending account approvals</span><strong id="overview-pending-account-count"><span class="dashboard-skeleton dashboard-skeleton-value" aria-hidden="true"></span></strong><small>Awaiting review</small></article>
+                <article class="admin-stat"><span>Courses &amp; programmes</span><strong id="overview-programme-count"><span class="dashboard-skeleton dashboard-skeleton-value" aria-hidden="true"></span></strong><small>All learning pathways</small></article>
+                <article class="admin-stat"><span>Instructors &amp; team</span><strong id="overview-team-count"><span class="dashboard-skeleton dashboard-skeleton-value" aria-hidden="true"></span></strong><small>Active team accounts</small></article>
+                <article class="admin-stat"><span>Pending enrollments</span><strong id="overview-enrollment-count"><span class="dashboard-skeleton dashboard-skeleton-value" aria-hidden="true"></span></strong><small>Waiting for review</small></article>
+                <article class="admin-stat"><span>Active locations</span><strong id="overview-location-count"><span class="dashboard-skeleton dashboard-skeleton-value" aria-hidden="true"></span></strong><small>Training centres</small></article>
               </div>
               <section class="admin-overview-section admin-integration-card" aria-labelledby="overview-recording-heading">
                 <div class="admin-overview-section-heading">
                   <div><p class="micro-label">Classroom recording</p><h3 id="overview-recording-heading">Browser recording</h3></div>
-                  <span class="admin-integration-status" id="overview-recording-status" role="status" aria-live="polite">Checking…</span>
+                  <span class="admin-integration-status" id="overview-recording-status" role="status" aria-live="polite"><span class="dashboard-skeleton dashboard-skeleton-line" aria-hidden="true"></span></span>
                 </div>
-                <p class="admin-intro" id="overview-recording-details">Checking recording availability.</p>
+                <p class="admin-intro" id="overview-recording-details"><span class="dashboard-skeleton dashboard-skeleton-line" aria-hidden="true"></span></p>
                 <button class="small-action" type="button" data-admin-view="general-classes">Open General Classes</button>
               </section>
               <div class="admin-overview-sections">
@@ -138,16 +138,16 @@
                   <div class="admin-overview-section-heading">
                     <div><p class="micro-label">Needs attention</p><h3 id="overview-tasks-heading">Pending tasks</h3></div>
                   </div>
-                  <div class="admin-task-list" id="overview-tasks" aria-live="polite">
-                    <p class="admin-empty">Checking for pending tasks…</p>
+                  <div class="admin-task-list" id="overview-tasks" aria-live="polite" aria-busy="true">
+                    <div class="dashboard-skeleton-stack" aria-hidden="true"><span class="dashboard-skeleton dashboard-skeleton-line"></span><span class="dashboard-skeleton dashboard-skeleton-line is-short"></span><span class="dashboard-skeleton dashboard-skeleton-line"></span></div>
                   </div>
                 </section>
                 <section class="admin-overview-section" aria-labelledby="overview-activity-heading">
                   <div class="admin-overview-section-heading">
                     <div><p class="micro-label">Latest updates</p><h3 id="overview-activity-heading">Recent activity</h3></div>
                   </div>
-                  <div class="admin-activity-list" id="overview-activity" aria-live="polite">
-                    <p class="admin-empty">Loading recent activity…</p>
+                  <div class="admin-activity-list" id="overview-activity" aria-live="polite" aria-busy="true">
+                    <div class="dashboard-skeleton-stack" aria-hidden="true"><span class="dashboard-skeleton dashboard-skeleton-line"></span><span class="dashboard-skeleton dashboard-skeleton-line is-short"></span><span class="dashboard-skeleton dashboard-skeleton-line"></span></div>
                   </div>
                 </section>
               </div>
@@ -467,7 +467,7 @@
           <section class="course-submission-review" aria-labelledby="course-submission-management-title">
             <div class="admin-panel-heading">
               <div><p class="micro-label">Teacher uploads</p><h3 id="course-submission-management-title">Submitted course files</h3></div>
-              <button class="small-action" id="refresh-course-submissions" type="button">Refresh uploads</button>
+              <button class="small-action" id="refresh-course-submissions" type="button">Refresh submissions</button>
             </div>
             <p class="admin-intro">Open an upload or permanently delete it from the platform. Deleting a file cannot be undone.</p>
             <p class="admin-message" id="course-submissions-message" role="status" aria-live="polite"></p>

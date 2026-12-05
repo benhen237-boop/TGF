@@ -9,6 +9,47 @@
   --admin-ink-soft: #5f5954;
 }
 
+.dashboard-skeleton {
+  display: block;
+  border-radius: 999px;
+  background: var(--admin-border);
+}
+
+.dashboard-skeleton-line {
+  width: 100%;
+  height: 0.75rem;
+}
+
+.dashboard-skeleton-line.is-short {
+  width: 44%;
+}
+
+.dashboard-skeleton-line.is-medium {
+  width: 72%;
+}
+
+.dashboard-skeleton-value {
+  display: inline-block;
+  width: 2.4em;
+  height: 1em;
+  vertical-align: middle;
+}
+
+.dashboard-skeleton-stack {
+  display: grid;
+  gap: 12px;
+  width: 100%;
+}
+
+.dashboard-skeleton-card {
+  display: block;
+  cursor: default;
+}
+
+.dashboard-refresh-action {
+  min-height: 44px;
+}
+
 .corporate-content-shortcuts {
   display: flex;
   flex-wrap: wrap;
@@ -2421,7 +2462,7 @@
   top: 0;
   z-index: 20;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(180px, 360px);
+  grid-template-columns: minmax(0, 1fr) minmax(180px, 360px) auto;
   align-items: center;
   gap: 12px 20px;
   margin: 0 0 22px;
@@ -2452,6 +2493,10 @@
   padding: 8px 12px;
   background: var(--admin-surface);
   color: var(--admin-ink);
+}
+
+#teacher-course-refresh-message {
+  grid-column: 1 / -1;
 }
 
 .teacher-assignment-notice,

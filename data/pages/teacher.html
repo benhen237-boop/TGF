@@ -129,10 +129,12 @@
             <section class="teacher-course-context" id="teacher-course-context" aria-label="Course selection">
               <div class="teacher-course-context-copy">
                 <span class="micro-label">Working course</span>
-                <strong id="teacher-current-course-name">Loading assigned courses…</strong>
+                <strong id="teacher-current-course-name"><span class="dashboard-skeleton dashboard-skeleton-line" aria-hidden="true"></span><span class="sr-only">Loading assigned courses</span></strong>
               </div>
               <label class="sr-only" for="teacher-course-switcher">Choose a course</label>
               <select id="teacher-course-switcher" aria-label="Choose a course"></select>
+              <button class="small-action dashboard-refresh-action" id="teacher-refresh-course-data" type="button">Refresh course data</button>
+              <p class="admin-message" id="teacher-course-refresh-message" role="status" aria-live="polite"></p>
               <p class="teacher-assignment-notice" id="teacher-assignment-notice" role="status" aria-live="polite" hidden></p>
             </section>
             <header class="classroom-heading student-welcome teacher-welcome" id="teacher-overview" data-teacher-dashboard-view="teacher-overview">
@@ -152,7 +154,11 @@
               <div class="student-dashboard-section-heading">
                 <div><p class="micro-label">Your teaching assignments</p><h2 id="teacher-assigned-courses-title">Assigned courses</h2></div>
               </div>
-              <div class="teacher-course-card-list" id="teacher-course-cards"></div>
+              <div class="teacher-course-card-list" id="teacher-course-cards" aria-busy="true">
+                <article class="teacher-course-card dashboard-skeleton-card" aria-hidden="true">
+                  <div class="dashboard-skeleton-stack"><span class="dashboard-skeleton dashboard-skeleton-line is-short"></span><span class="dashboard-skeleton dashboard-skeleton-line"></span><span class="dashboard-skeleton dashboard-skeleton-line is-medium"></span></div>
+                </article>
+              </div>
               <p class="admin-empty" id="teacher-no-assigned-course" hidden>No course has been assigned to you yet. The administrator will assign one soon.</p>
             </section>
 
@@ -184,7 +190,7 @@
               <div class="teacher-next-class-overview">
                 <h3>Next scheduled class</h3>
                 <div class="collaboration-schedule-list" id="teacher-next-class" aria-live="polite">
-                  <p class="admin-empty">Loading your next class…</p>
+                  <div class="dashboard-skeleton-stack" aria-hidden="true"><span class="dashboard-skeleton dashboard-skeleton-line"></span><span class="dashboard-skeleton dashboard-skeleton-line is-short"></span></div>
                 </div>
               </div>
               <div class="teacher-live-sessions">
@@ -371,7 +377,10 @@
             <section class="student-dashboard-section" id="teacher-daily-answers" data-teacher-dashboard-view="teacher-daily-answers" aria-labelledby="teacher-daily-answers-title">
               <div class="student-dashboard-section-heading">
                 <div><p class="micro-label">Learner progress</p><h2 id="teacher-daily-answers-title">Daily answer reviews</h2></div>
-                <span class="student-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4h14v16H5zM8 8h8M8 12h8M8 16h5" /></svg></span>
+                <div class="admin-panel-actions">
+                  <button class="small-action dashboard-refresh-action" id="teacher-refresh-daily-answers" type="button">Refresh</button>
+                  <span class="student-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4h14v16H5zM8 8h8M8 12h8M8 16h5" /></svg></span>
+                </div>
               </div>
               <p class="admin-intro">Review learner responses to each day's questions and activities. Request changes with feedback or approve an answer; daily approval does not unlock the next module.</p>
               <p class="admin-message" id="teacher-daily-answer-message" role="status" aria-live="polite"></p>

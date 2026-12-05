@@ -8,6 +8,8 @@ const studentFeeList = document.querySelector("#student-fees-list");
 const studentEnrollmentPanel = document.querySelector("#student-enrollment-panel");
 const studentEnrollmentList = document.querySelector("#student-enrollment-list");
 const studentEnrollmentMessage = document.querySelector("#student-enrollment-message");
+const studentRetryEnrollments = document.querySelector("#student-retry-enrollments");
+const studentCourseRefreshMessage = document.querySelector("#student-course-refresh-message");
 const studentPaymentProof = document.querySelector("#student-payment-proof");
 const studentPaymentProofMessage = document.querySelector("#student-payment-proof-message");
 const studentPendingPanel = document.querySelector("#student-pending-panel");
@@ -17,6 +19,7 @@ const studentLiveClassList = document.querySelector("#student-live-class-list");
 const studentAccountStatusMessage = document.querySelector("#student-account-status-message");
 const teacherLoginPanel = document.querySelector("#teacher-login-panel");
 const teacherDashboard = document.querySelector("#teacher-dashboard");
+const teacherCourseRefreshMessage = document.querySelector("#teacher-course-refresh-message");
 const teacherRoom = document.querySelector("#teacher-room");
 const teacherLiveRoom = document.querySelector("#teacher-live-room");
 const teacherProfileForm = document.querySelector("#teacher-profile-form");
@@ -62,19 +65,6 @@ function applyDirectDashboardTheme(theme) {
   }
 }
 
-async function loadDirectDashboardTheme() {
-  const toggle = document.querySelector("#dashboard-theme-toggle");
-  if (!toggle) return;
-  toggle.hidden = false;
-  try {
-    const saved = await requestJson("/api/collaboration/preferences");
-    applyDirectDashboardTheme(saved.theme || "light");
-  } catch {
-    const saved = window.localStorage.getItem("tgf-dashboard-theme");
-    applyDirectDashboardTheme(saved === "dark" ? "dark" : "light");
-  }
-}
-
 function initializeDirectDashboardTheme() {
   const toggle = document.querySelector("#dashboard-theme-toggle");
   if (!toggle || toggle.dataset.directInitialized === "true") return;
@@ -110,7 +100,6 @@ function initializeDirectDashboardTheme() {
       toggle.disabled = false;
     }
   });
-  void loadDirectDashboardTheme();
 }
 
 initializeDirectDashboardTheme();
@@ -123,7 +112,6 @@ let teacherAccountId = "";
 let assignedTeacherProgrammes = [];
 let selectedTeacherProgrammeId = "";
 let teacherStudioLoadRevision = 0;
-let teacherAssignmentRefreshTimer = 0;
 let teacherAssignmentRefreshInFlight = false;
 let teacherProfilePhotoFile = null;
 let teacherProfilePhotoPreviewUrl = "";
@@ -508,8 +496,6 @@ function showClassroomLogin(message = "", error = false) {
     document.querySelector("#student-register-form").hidden = false;
   }
   if (isTeacherPage) {
-    window.clearInterval(teacherAssignmentRefreshTimer);
-    teacherAssignmentRefreshTimer = 0;
     teacherAccountRole = "";
     teacherAccountId = "";
     assignedTeacherProgrammes = [];
@@ -530,24 +516,37 @@ function showClassroomLogin(message = "", error = false) {
 
 async function loadStudentCourses(programmesSnapshot) {
   const shouldReturnToDashboard = studentDashboard.hidden;
+  const pendingPanelWasVisible = !studentPendingPanel.hidden;
   clearPaymentProofError();
-  studentDashboard.hidden = true;
-  studentPendingPanel.hidden = true;
-  studentEnrollmentPanel.hidden = false;
-  showMessage(studentEnrollmentMessage, "Checking your enrollment status…");
-  studentCourseList.replaceChildren();
-  studentPathwayList.replaceChildren();
-  studentFeeList.replaceChildren();
-  studentEnrollmentList.replaceChildren();
-  studentLiveClassList.replaceChildren();
+  if (shouldReturnToDashboard) {
+    studentDashboard.hidden = true;
+    if (pendingPanelWasVisible) {
+      studentPendingPanel.setAttribute("aria-busy", "true");
+    } else {
+      studentPendingPanel.hidden = true;
+      studentEnrollmentPanel.hidden = false;
+      studentEnrollmentList.setAttribute("aria-busy", "true");
+    }
+  }
+  showMessage(studentEnrollmentMessage, "");
   try {
     const programmes = programmesSnapshot || await requestJson("/api/student/courses");
+    studentRetryEnrollments.hidden = true;
+    studentEnrollmentList.setAttribute("aria-busy", "false");
+    studentPendingPanel.setAttribute("aria-busy", "false");
+    showMessage(studentCourseRefreshMessage, "");
     studentPaymentStatusSnapshot = getStudentPaymentStatusSnapshot(programmes);
     const approvedProgrammes = programmes.filter((programme) => programme.enrollmentStatus === "approved");
     const pendingProgrammes = programmes.filter((programme) => programme.enrollmentStatus === "pending");
     renderStudentLearningProgress(approvedProgrammes);
+    studentCourseList.replaceChildren();
+    studentPathwayList.replaceChildren();
+    studentFeeList.replaceChildren();
+    studentEnrollmentList.replaceChildren();
+    studentLiveClassList.replaceChildren();
 
     if (!approvedProgrammes.length) {
+      studentDashboard.hidden = true;
       if (pendingProgrammes.length) {
         studentEnrollmentPanel.hidden = true;
         studentPendingPanel.hidden = false;
@@ -1193,8 +1192,26 @@ async function loadStudentCourses(programmesSnapshot) {
     }
     showMessage(document.querySelector("#student-course-message"), "");
   } catch (error) {
-    showMessage(studentEnrollmentMessage, error.message, true);
-    showStudentLearningProgressError(error);
+    studentEnrollmentList.setAttribute("aria-busy", "false");
+    studentPendingPanel.setAttribute("aria-busy", "false");
+    if (shouldReturnToDashboard && pendingPanelWasVisible) {
+      showMessage(studentPendingMessage,
+        "Approval status could not be refreshed. Use Check approval status to try again.", true);
+    } else if (shouldReturnToDashboard) {
+      showMessage(studentEnrollmentMessage, error.message, true);
+      studentEnrollmentList.replaceChildren(
+        node("p", "admin-empty", "Course information is temporarily unavailable. Please try again."),
+      );
+      studentRetryEnrollments.hidden = false;
+    } else {
+      showMessage(studentEnrollmentMessage, error.message, true);
+      showStudentLearningProgressError(error);
+      showMessage(
+        studentCourseRefreshMessage,
+        "Your latest course details could not be loaded. Use Refresh course to try again.",
+        true,
+      );
+    }
   }
 }
 
@@ -2048,7 +2065,6 @@ async function openStudentLesson(module) {
       document.querySelector("#student-board-canvas"),
       activeCanvasState?.strokes || [],
     ));
-    startBoardRefresh(module.id, "student-board-canvas");
   } catch (error) {
     showMessage(document.querySelector("#student-course-message"), error.message, true);
   }
@@ -2463,6 +2479,7 @@ function renderTeacherProgrammeControls(programmes) {
   if (noCourse) noCourse.hidden = teacherAccountRole !== "teacher" || programmes.length > 0;
   if (cards) {
     cards.replaceChildren();
+    cards.setAttribute("aria-busy", "false");
     cards.hidden = teacherAccountRole !== "teacher";
     for (const programme of teacherAccountRole === "teacher" ? programmes : []) {
       const card = node("button", "teacher-course-card");
@@ -2575,7 +2592,7 @@ function clearTeacherProgrammeContent() {
   renderTeacherNextClass(null);
 }
 
-async function refreshTeacherAssignments() {
+async function refreshTeacherAssignments(forceStudioRefresh = false) {
   if (teacherAccountRole !== "teacher" || teacherDashboard.hidden ||
       teacherAssignmentRefreshInFlight) return;
   teacherAssignmentRefreshInFlight = true;
@@ -2609,25 +2626,30 @@ async function refreshTeacherAssignments() {
       resetTeacherCourseForms();
       setCourseUploadControls(null);
     }
-    if (selectedBeforeRefresh !== selectedTeacherProgrammeId || selectedStatusChanged) {
-      await loadTeacherStudio();
+    if (selectedBeforeRefresh !== selectedTeacherProgrammeId || selectedStatusChanged ||
+        forceStudioRefresh) {
+      await loadTeacherStudio(programmes);
       await restoreCourseUploadDraft();
     }
+    showMessage(teacherCourseRefreshMessage, "");
   } catch (error) {
     showMessage(document.querySelector("#teacher-class-message"), error.message, true);
+    showMessage(teacherCourseRefreshMessage,
+      "Course data could not be refreshed. Use Refresh course data to try again.", true);
   } finally {
     teacherAssignmentRefreshInFlight = false;
   }
 }
 
-async function loadTeacherStudio() {
+async function loadTeacherStudio(programmesSnapshot) {
   const revision = ++teacherStudioLoadRevision;
-  showMessage(document.querySelector("#teacher-class-message"), "Loading your teaching studio…");
+  showMessage(document.querySelector("#teacher-class-message"), "");
+  showMessage(teacherCourseRefreshMessage, "");
   try {
     const [programmes, profile, courseSubmissions] = await Promise.all([
-      teacherAccountRole === "teacher"
+      programmesSnapshot || (teacherAccountRole === "teacher"
         ? requestJson("/api/teacher/programmes")
-        : requestJson("/api/admin/programmes"),
+        : requestJson("/api/admin/programmes")),
       teacherAccountRole === "teacher" ? requestJson("/api/teacher/profile") : Promise.resolve(null),
       teacherAccountRole === "teacher" ? requestJson("/api/teacher/course-submissions") : Promise.resolve([]),
     ]);
@@ -2739,6 +2761,17 @@ async function loadTeacherStudio() {
     if (teacherAccountRole === "teacher") renderTeacherProgrammeControls(programmes);
   } catch (error) {
     showMessage(document.querySelector("#teacher-class-message"), error.message, true);
+    showMessage(teacherCourseRefreshMessage,
+      "Course data could not be refreshed. Use Refresh course data to try again.", true);
+    const cards = document.querySelector("#teacher-course-cards");
+    if (cards?.querySelector(".dashboard-skeleton-card")) {
+      cards.replaceChildren(node("p", "admin-empty", "Course information is temporarily unavailable."));
+      cards.setAttribute("aria-busy", "false");
+    }
+    const nextClass = document.querySelector("#teacher-next-class");
+    if (nextClass?.querySelector(".dashboard-skeleton-stack")) {
+      nextClass.replaceChildren(node("p", "admin-empty", "Your next class could not be loaded."));
+    }
   }
 }
 
@@ -3901,7 +3934,7 @@ async function openTeacherBoard(module) {
   }
 }
 
-async function showClassroom(account) {
+async function showClassroom(account, isRefresh = false) {
   if (paths) {
     paths.loginPanel.hidden = true;
     paths.dashboard.hidden = isStudentPage;
@@ -3933,7 +3966,10 @@ async function showClassroom(account) {
     return;
   }
   if (isStudentPage) {
-    studentPaymentProof.addEventListener("change", () => void submitStudentPaymentProof());
+    if (studentPaymentProof.dataset.initialized !== "true") {
+      studentPaymentProof.dataset.initialized = "true";
+      studentPaymentProof.addEventListener("change", () => void submitStudentPaymentProof());
+    }
     if (account.role !== "learner") {
       showClassroomLogin("This page is for student accounts. Use your team portal for staff access.", true);
       return;
@@ -3971,7 +4007,7 @@ async function showClassroom(account) {
     document.querySelector("#student-login-form").hidden = false;
     document.querySelector("#student-register-form").hidden = false;
     document.querySelector("#student-display-name").textContent = account.fullName;
-    window.dispatchEvent(new Event("tgf-account-authenticated"));
+    if (!isRefresh) window.dispatchEvent(new Event("tgf-account-authenticated"));
     await loadStudentCourses();
   } else if (isTeacherPage) {
     if (account.role !== "teacher" && account.role !== "administrator") {
@@ -4004,15 +4040,11 @@ async function showClassroom(account) {
     }
     document.querySelector("#teacher-account-approval-banner").hidden = true;
     unlockDashboardActions(teacherDashboard);
-    if (account.role !== "administrator") window.dispatchEvent(new Event("tgf-account-authenticated"));
-    await loadTeacherStudio();
-    if (account.role === "teacher") {
-      await restoreCourseUploadDraft();
-      window.clearInterval(teacherAssignmentRefreshTimer);
-      teacherAssignmentRefreshTimer = window.setInterval(() => {
-        if (document.visibilityState === "visible") void refreshTeacherAssignments();
-      }, 15000);
+    if (account.role !== "administrator" && !isRefresh) {
+      window.dispatchEvent(new Event("tgf-account-authenticated"));
     }
+    await loadTeacherStudio();
+    if (account.role === "teacher") await restoreCourseUploadDraft();
   }
 }
 
@@ -4035,16 +4067,25 @@ async function loadClassroomSession() {
 
 async function refreshAccountStatus() {
   if (!paths) return;
+  if (isStudentPage && !studentLessonPanel.hidden) {
+    void refreshStudentLessonProgress();
+    return;
+  }
   try {
     const account = await requestJson(paths.session);
-    await showClassroom(account);
+    await showClassroom(account, true);
   } catch {
-    // Leave the current view unchanged if a temporary status request fails.
+    const message = isStudentPage ? studentCourseRefreshMessage : teacherCourseRefreshMessage;
+    showMessage(message, "Your dashboard could not be refreshed. Use a refresh button to try again.", true);
   }
 }
 
-window.addEventListener("focus", () => void refreshAccountStatus());
-window.setInterval(() => void refreshAccountStatus(), 30000);
+window.addEventListener("tgf:refresh-after-idle", () => {
+  const dashboardVisible = isStudentPage
+    ? !studentDashboard.hidden || !studentEnrollmentPanel.hidden || !studentPendingPanel.hidden
+    : isTeacherPage && !teacherDashboard.hidden;
+  if (paths && dashboardVisible) void refreshAccountStatus();
+});
 
 if (paths) {
   paths.loginForm.addEventListener("submit", async (event) => {
@@ -4133,14 +4174,6 @@ if (teacherRegisterForm) {
 
 if (isStudentPage) {
   document.querySelector("#complete-module").addEventListener("click", completeStudentModule);
-  window.setInterval(() => void refreshStudentPaymentStatus(), 15000);
-  window.setInterval(() => void refreshStudentLessonProgress(), 15000);
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
-      void refreshStudentPaymentStatus();
-      void refreshStudentLessonProgress();
-    }
-  });
   document.querySelector("#student-module-weeks").addEventListener("submit", (event) => {
     if (event.target.id === "student-capstone-form") void submitStudentCapstone(event);
     if (event.target.matches(".daily-answer-form")) void submitStudentDailyAnswer(event);
@@ -4160,6 +4193,13 @@ if (isStudentPage) {
   document.querySelector("#student-refresh-enrollments").addEventListener("click", () => {
     void loadStudentCourses();
   });
+  studentRetryEnrollments?.addEventListener("click", () => void loadStudentCourses());
+  document.querySelector("#student-refresh-course").addEventListener("click", () => {
+    void loadStudentCourses();
+  });
+  document.querySelector("#student-refresh-payments").addEventListener("click", () => {
+    void refreshStudentPaymentStatus();
+  });
   document.querySelector("[data-student-progress-refresh]")?.addEventListener("click", () => {
     void refreshStudentLearningProgress();
   });
@@ -4170,14 +4210,12 @@ if (isStudentPage) {
 
 const studentLiveRoom = document.querySelector("#live-room");
 if (isTeacherPage) {
-  window.setInterval(() => void refreshTeacherDailyAnswers(), 15000);
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
-      void refreshTeacherDailyAnswers();
-      void refreshTeacherAssignments();
-    }
+  document.querySelector("#teacher-refresh-course-data").addEventListener("click", () => {
+    void refreshTeacherAssignments(true);
   });
-  window.addEventListener("focus", () => void refreshTeacherAssignments());
+  document.querySelector("#teacher-refresh-daily-answers").addEventListener("click", () => {
+    void refreshTeacherDailyAnswers();
+  });
   window.addEventListener("tgf:teacher-course-local-change", (event) => {
     if (teacherAccountRole === "teacher" && event.detail?.programmeId &&
         event.detail.programmeId !== selectedTeacherProgrammeId) {
