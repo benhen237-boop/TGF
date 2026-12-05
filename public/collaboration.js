@@ -15,6 +15,7 @@
   let notificationLoadRevision = 0;
   const state = {
     account: null,
+    teacherCourseRevision: 0,
     stream: null,
     selectedConversationId: "",
     selectedPeriod: "this-week",
@@ -129,6 +130,7 @@
     const editor = form.querySelector("[data-live-group-editor]");
     const summary = form.querySelector("[data-go-live-group-summary]");
     const status = form.querySelector("[data-go-live-status]");
+    const requestedProgrammeId = course?.value || "";
     if (!course || !groupSelect || !name || !members || !save) return false;
     groupSelect.replaceChildren();
     const placeholder = element("option", "", "Choose a group");
@@ -150,7 +152,8 @@
     }
     try {
       groupSelect.disabled = false;
-      const result = await request(`/api/collaboration/live-groups?programmeId=${encodeURIComponent(course.value)}`);
+      const result = await request(`/api/collaboration/live-groups?programmeId=${encodeURIComponent(requestedProgrammeId)}`);
+      if (course.value !== requestedProgrammeId) return false;
       state.liveGroups = result.groups || [];
       const createOption = element("option", "", "Create a new group");
       createOption.value = "new";
@@ -208,6 +211,10 @@
         option.value = programme.id;
         select.append(option);
       }
+      const selectedProgrammeId = window.tgfTeacherCourseId || "";
+      if (programmes.some((programme) => programme.id === selectedProgrammeId)) {
+        select.value = selectedProgrammeId;
+      }
       select.disabled = programmes.length === 0;
       submit.disabled = true;
       setStatus(form.querySelector("[data-go-live-status]"), "");
@@ -228,7 +235,10 @@
     const save = form.querySelector("[data-live-group-save]");
     const members = form.querySelector("[data-live-group-members]");
     const summary = form.querySelector("[data-go-live-group-summary]");
-    course?.addEventListener("change", () => void loadLiveGroupEditor(form));
+    course?.addEventListener("change", () => {
+      publishTeacherProgrammeSelection(course.value);
+      void loadLiveGroupEditor(form);
+    });
     group?.addEventListener("change", () => {
       const selected = state.liveGroups.find((item) => item.id === group.value);
       const groupEditor = form.querySelector("[data-live-group-editor]");
@@ -397,6 +407,41 @@
     }
     if (!response.ok) throw new Error(result.error || "The request could not be completed.");
     return result;
+  }
+
+  function withSelectedTeacherProgramme(url) {
+    if (state.account?.role !== "teacher") return url;
+    const programmeId = document.querySelector("#teacher-course-switcher")?.value || "";
+    if (!programmeId) return url;
+    const separator = url.includes("?") ? "&" : "?";
+    return `${url}${separator}programmeId=${encodeURIComponent(programmeId)}`;
+  }
+
+  function syncTeacherProgrammeSelects(programmeId) {
+    document.querySelectorAll("[data-go-live-course], [data-collab-course]").forEach((select) => {
+      if (select.value === programmeId ||
+          !Array.from(select.options).some((option) => option.value === programmeId)) return;
+      select.value = programmeId;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  }
+
+  function publishTeacherProgrammeSelection(programmeId) {
+    window.dispatchEvent(new CustomEvent("tgf:teacher-course-local-change", {
+      detail: { programmeId },
+    }));
+  }
+
+  function clearTeacherCoursePanels() {
+    document.querySelectorAll([
+      "[data-collab-live-sessions]",
+      "[data-collab-live-overview]",
+      "[data-collab-timetable]",
+      "[data-collab-teacher-classes]",
+      "[data-collab-weekly-attendance]",
+      "[data-collab-live-classes]",
+      "[data-collab-recordings]",
+    ].join(",")).forEach((panel) => panel.replaceChildren());
   }
 
   function formatDate(value, options = { dateStyle: "medium", timeStyle: "short" }) {
@@ -810,7 +855,12 @@
         option.value = programme.id;
         select.append(option);
       }
-      if (!programmes.length) root.querySelector("[data-collab-timetable-form] button[type=submit]").disabled = true;
+      const selectedProgrammeId = window.tgfTeacherCourseId || "";
+      if (programmes.some((programme) => programme.id === selectedProgrammeId)) {
+        select.value = selectedProgrammeId;
+      }
+      root.querySelector("[data-collab-timetable-form] button[type=submit]").disabled =
+        programmes.length === 0;
     } catch (error) {
       setStatus(root.querySelector("[data-collab-timetable-status]"), error.message, true);
     }
@@ -820,8 +870,11 @@
     const teacherList = document.querySelector("[data-collab-tutor-timetable] [data-collab-timetable]");
     const adminList = document.querySelector("[data-collab-admin-timetables]");
     if (!teacherList && !adminList) return;
+    const courseRevision = state.teacherCourseRevision;
     try {
-      const result = await request("/api/collaboration/timetable");
+      const result = await request(withSelectedTeacherProgramme("/api/collaboration/timetable"));
+      if (state.account?.role === "teacher" &&
+          courseRevision !== state.teacherCourseRevision) return;
       if (teacherList) {
         teacherList.replaceChildren();
         const own = result.timetables.filter((entry) => entry.teacherId === state.account?.id);
@@ -872,6 +925,8 @@
       }
     } catch (error) {
       setStatus(document.querySelector("[data-collab-admin-timetable-status]"), error.message, true);
+      if (state.account?.role === "teacher" &&
+          courseRevision !== state.teacherCourseRevision) return;
       if (teacherList) setEmpty(teacherList, error.message);
       if (adminList) setEmpty(adminList, error.message);
     }
@@ -925,6 +980,9 @@
     form.dataset.initialized = "true";
     initializeWeekdayEditor(root);
     void loadTeacherProgrammes(root);
+    form.querySelector("[data-collab-course]")?.addEventListener("change", (event) => {
+      publishTeacherProgrammeSelection(event.currentTarget.value);
+    });
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (!form.reportValidity()) return;
@@ -1138,8 +1196,11 @@
   async function loadLiveSessions() {
     const lists = document.querySelectorAll("[data-collab-live-sessions]");
     if (!lists.length) return;
+    const courseRevision = state.teacherCourseRevision;
     try {
-      const result = await request("/api/collaboration/live-sessions");
+      const result = await request(withSelectedTeacherProgramme("/api/collaboration/live-sessions"));
+      if (state.account?.role === "teacher" &&
+          courseRevision !== state.teacherCourseRevision) return;
       updateStudentLiveClassCount(
         "invitationLiveCount",
         result.sessions?.filter((session) => !session.endedAt).length || 0,
@@ -1151,6 +1212,8 @@
         else list.append(...result.sessions.map((session) => renderLiveSession(session)));
       }
     } catch (error) {
+      if (state.account?.role === "teacher" &&
+          courseRevision !== state.teacherCourseRevision) return;
       lists.forEach((list) => setEmpty(list, error.message));
     }
   }
@@ -1175,39 +1238,52 @@
     const summary = document.querySelector("[data-collab-attendance-summary]");
     const weeklyAttendanceLists = document.querySelectorAll("[data-collab-weekly-attendance]");
     if (!timetable && !attendance && !liveClassLists.length && !weeklyAttendanceLists.length) return;
+    const courseRevision = state.teacherCourseRevision;
     try {
       const [result, timetableResult] = await Promise.all([
-        request("/api/collaboration/schedule"),
+        request(withSelectedTeacherProgramme("/api/collaboration/schedule")),
         timetable
-          ? request("/api/collaboration/timetable")
+          ? request(withSelectedTeacherProgramme("/api/collaboration/timetable"))
           : Promise.resolve({ timetables: [] }),
       ]);
+      if (state.account?.role === "teacher" &&
+          courseRevision !== state.teacherCourseRevision) return;
       if ((summary || weeklyAttendanceLists.length) &&
           !state.attendanceRequestInFlight && Date.now() >= state.attendanceRetryAt) {
         state.attendanceRequestInFlight = true;
         try {
-          const attendanceResult = await request("/api/collaboration/attendance");
-          state.attendanceWeeks = attendanceResult.weeks;
-          state.attendanceLoadFailed = false;
-          state.attendanceRetryDelay = 15000;
-          state.attendanceRetryAttempts = 0;
-          state.attendancePollingStopped = false;
-          state.attendanceRetryAt = 0;
-        } catch {
-          state.attendanceLoadFailed = true;
-          state.attendanceRetryAttempts += 1;
-          if (state.attendanceRetryAttempts >= 5) {
-            state.attendancePollingStopped = true;
-            state.attendanceRetryAt = Number.POSITIVE_INFINITY;
-          } else {
-            state.attendanceRetryAt = Date.now() + state.attendanceRetryDelay;
-            state.attendanceRetryDelay = Math.min(state.attendanceRetryDelay * 2, 5 * 60 * 1000);
+          const attendanceResult = await request(withSelectedTeacherProgramme("/api/collaboration/attendance"));
+          if (state.account?.role !== "teacher" ||
+              courseRevision === state.teacherCourseRevision) {
+            state.attendanceWeeks = attendanceResult.weeks;
+            state.attendanceLoadFailed = false;
+            state.attendanceRetryDelay = 15000;
+            state.attendanceRetryAttempts = 0;
+            state.attendancePollingStopped = false;
+            state.attendanceRetryAt = 0;
           }
-          if (state.attendanceWeeks === null) state.attendanceWeeks = [];
+        } catch {
+          if (state.account?.role !== "teacher" ||
+              courseRevision === state.teacherCourseRevision) {
+            state.attendanceLoadFailed = true;
+            state.attendanceRetryAttempts += 1;
+            if (state.attendanceRetryAttempts >= 5) {
+              state.attendancePollingStopped = true;
+              state.attendanceRetryAt = Number.POSITIVE_INFINITY;
+            } else {
+              state.attendanceRetryAt = Date.now() + state.attendanceRetryDelay;
+              state.attendanceRetryDelay = Math.min(state.attendanceRetryDelay * 2, 5 * 60 * 1000);
+            }
+            if (state.attendanceWeeks === null) state.attendanceWeeks = [];
+          }
         } finally {
           state.attendanceRequestInFlight = false;
+          if (state.account?.role === "teacher" &&
+              courseRevision !== state.teacherCourseRevision) void loadSchedule();
         }
       }
+      if (state.account?.role === "teacher" &&
+          courseRevision !== state.teacherCourseRevision) return;
       syncServerClock(result.serverNow);
       const upcoming = result.occurrences.filter((item) => item.attendanceStatus === "upcoming");
       updateStudentLiveClassCount("timetableLiveCount", upcoming.length);
@@ -1241,6 +1317,8 @@
       weeklyAttendanceLists.forEach((list) =>
         renderWeeklyAttendance(list, state.attendanceWeeks || [], true, state.attendanceLoadFailed));
     } catch (error) {
+      if (state.account?.role === "teacher" &&
+          courseRevision !== state.teacherCourseRevision) return;
       if (timetable) setEmpty(timetable, error.message);
       liveClassLists.forEach((list) => setEmpty(list, error.message));
       if (attendance) setEmpty(attendance, error.message);
@@ -1615,8 +1693,14 @@
       ...document.querySelectorAll("[data-collab-recordings], [data-collab-admin-recordings]"),
     ];
     if (!lists.length) return;
+    const courseRevision = state.teacherCourseRevision;
     try {
-      const result = await request("/api/collaboration/recordings", { cache: "no-store" });
+      const result = await request(
+        withSelectedTeacherProgramme("/api/collaboration/recordings"),
+        { cache: "no-store" },
+      );
+      if (state.account?.role === "teacher" &&
+          courseRevision !== state.teacherCourseRevision) return;
       for (const list of lists) {
         list.replaceChildren();
         let recordings = result.recordings;
@@ -1682,6 +1766,8 @@
         ));
       }
     } catch (error) {
+      if (state.account?.role === "teacher" &&
+          courseRevision !== state.teacherCourseRevision) return;
       lists.forEach((list) => setEmpty(list, error.message));
     }
   }
@@ -1894,6 +1980,43 @@
   }
 
   function initialize() {
+    window.addEventListener("tgf:teacher-course-change", (event) => {
+      if (state.account?.role !== "teacher") return;
+      state.teacherCourseRevision += 1;
+      state.attendanceWeeks = null;
+      state.attendanceLoadFailed = false;
+      state.attendanceRetryAt = 0;
+      state.attendanceRetryAttempts = 0;
+      const programmeId = event.detail?.programmeId || "";
+      clearTeacherCoursePanels();
+      document.querySelectorAll(
+        "[data-collab-tutor-timetable] [data-weekday] input",
+      ).forEach((input) => { input.value = ""; });
+      syncTeacherProgrammeSelects(programmeId);
+      void loadTimetables();
+      void loadSchedule();
+      void loadLiveSessions();
+      void loadRecordings();
+    });
+    window.addEventListener("tgf:teacher-course-assignments-change", () => {
+      if (state.account?.role !== "teacher") return;
+      state.teacherCourseRevision += 1;
+      state.attendanceWeeks = null;
+      state.attendanceLoadFailed = false;
+      state.attendanceRetryAt = 0;
+      state.attendanceRetryAttempts = 0;
+      clearTeacherCoursePanels();
+      const timetableRoots = document.querySelectorAll("[data-collab-tutor-timetable]");
+      void Promise.all([
+        loadGoLiveCourses(),
+        ...Array.from(timetableRoots, (root) => loadTeacherProgrammes(root)),
+      ]).then(() => {
+        void loadTimetables();
+        void loadSchedule();
+        void loadLiveSessions();
+        void loadRecordings();
+      });
+    });
     navigator.serviceWorker?.addEventListener("message", (event) => {
       const message = event.data;
       if (typeof message?.sessionId !== "string" ||

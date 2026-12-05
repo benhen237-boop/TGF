@@ -1001,13 +1001,38 @@ async function sendPeerMessage(
   }
 }
 
+async function validateTeacherProgrammeAccess(
+  account: CollaborationAccount,
+  programmeId: string | null,
+  services: CollaborationServices,
+): Promise<Response | null> {
+  if (account.role !== "teacher" || programmeId === null) return null;
+  if (!isUuid(programmeId)) {
+    return services.jsonResponse(400, { error: "Choose an assigned course." });
+  }
+  const assignment = await services.pool.query(
+    `SELECT 1
+     FROM tgf_programme_teachers assigned
+     JOIN tgf_programmes programme ON programme.id = assigned.programme_id
+     WHERE assigned.teacher_id = $1 AND assigned.programme_id = $2
+       AND programme.is_active = TRUE AND programme.deleted_at IS NULL`,
+    [account.id, programmeId],
+  );
+  return assignment.rowCount
+    ? null
+    : services.jsonResponse(403, { error: "You can only view an assigned course." });
+}
+
 async function listTimetables(
   account: CollaborationAccount,
   services: CollaborationServices,
+  programmeId: string | null,
 ): Promise<Response> {
   if (!["administrator", "teacher", "learner"].includes(account.role)) {
     return services.jsonResponse(403, { error: "Dashboard access is required." });
   }
+  const programmeAccessError = await validateTeacherProgrammeAccess(account, programmeId, services);
+  if (programmeAccessError) return programmeAccessError;
   const userId = isUuid(account.id) ? account.id : null;
   const result = await services.pool.query(
     `SELECT timetable.id, timetable.programme_id, programme.title AS programme_title,
@@ -1029,9 +1054,14 @@ async function listTimetables(
      JOIN tgf_users teacher ON teacher.id = timetable.teacher_id
      LEFT JOIN tgf_course_timetable_slots slot ON slot.timetable_id = timetable.id
      WHERE timetable.deleted_at IS NULL AND timetable.status <> 'superseded'
-       AND programme.deleted_at IS NULL AND (
+       AND programme.deleted_at IS NULL
+       AND ($3::uuid IS NULL OR timetable.programme_id = $3)
+       AND (
        $2 = 'administrator' OR
-       ($2 = 'teacher' AND timetable.teacher_id = $1) OR
+       ($2 = 'teacher' AND timetable.teacher_id = $1 AND EXISTS (
+         SELECT 1 FROM tgf_programme_teachers assigned
+         WHERE assigned.teacher_id = $1 AND assigned.programme_id = timetable.programme_id
+       )) OR
        ($2 = 'learner' AND timetable.status = 'approved' AND programme.is_active = TRUE AND EXISTS (
          SELECT 1 FROM tgf_enrollments enrollment
          WHERE enrollment.user_id = $1 AND enrollment.programme_id = timetable.programme_id
@@ -1041,7 +1071,7 @@ async function listTimetables(
      GROUP BY timetable.id, programme.id, teacher.id
      ORDER BY CASE timetable.status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END,
               timetable.submitted_at DESC`,
-    [userId, account.role],
+    [userId, account.role, programmeId],
   );
   return services.jsonResponse(200, {
     timetables: result.rows.map((row) => ({
@@ -1443,10 +1473,13 @@ async function notifyProgrammeStudents(
 async function listScheduleOccurrences(
   account: CollaborationAccount,
   services: CollaborationServices,
+  programmeId: string | null,
 ): Promise<Response> {
   if (!["administrator", "teacher", "learner"].includes(account.role)) {
     return services.jsonResponse(403, { error: "Dashboard access is required." });
   }
+  const programmeAccessError = await validateTeacherProgrammeAccess(account, programmeId, services);
+  if (programmeAccessError) return programmeAccessError;
   const userId = account.role === "administrator" ? null : account.id;
   const result = await services.pool.query(
     `SELECT timetable.id AS timetable_id, slot.id AS slot_id,
@@ -1472,11 +1505,15 @@ async function listScheduleOccurrences(
      LEFT JOIN tgf_live_session_attendance attendance
        ON attendance.session_id = session.id AND attendance.user_id = $1
      WHERE timetable.deleted_at IS NULL AND programme.deleted_at IS NULL
+       AND ($3::uuid IS NULL OR timetable.programme_id = $3)
        AND (timetable.status = 'approved' OR session.id IS NOT NULL)
        AND slot.weekday = EXTRACT(ISODOW FROM calendar.class_date)::smallint
        AND (
          $2 = 'administrator' OR
-         ($2 = 'teacher' AND timetable.teacher_id = $1) OR
+         ($2 = 'teacher' AND timetable.teacher_id = $1 AND EXISTS (
+           SELECT 1 FROM tgf_programme_teachers assigned
+           WHERE assigned.teacher_id = $1 AND assigned.programme_id = timetable.programme_id
+         )) OR
          ($2 = 'learner' AND EXISTS (
            SELECT 1 FROM tgf_enrollments enrollment
            WHERE enrollment.user_id = $1 AND enrollment.programme_id = timetable.programme_id
@@ -1484,7 +1521,7 @@ async function listScheduleOccurrences(
          ))
        )
      ORDER BY starts_at, programme.title`,
-    [userId, account.role],
+    [userId, account.role, programmeId],
   );
   const clock = await services.pool.query<{ server_now: Date }>("SELECT NOW() AS server_now");
   const serverNow = clock.rows[0]?.server_now || new Date();
@@ -1525,7 +1562,10 @@ async function listScheduleOccurrences(
 async function listRecordings(
   account: CollaborationAccount,
   services: CollaborationServices,
+  programmeId: string | null,
 ): Promise<Response> {
+  const programmeAccessError = await validateTeacherProgrammeAccess(account, programmeId, services);
+  if (programmeAccessError) return programmeAccessError;
   await services.pool.query(
     `UPDATE tgf_live_sessions
      SET recording_status = 'failed',
@@ -1597,19 +1637,23 @@ async function listRecordings(
      LEFT JOIN tgf_live_recording_notification_jobs notification_job ON notification_job.session_id = session.id
      WHERE (
        $2 = 'administrator' OR
-       ($2 = 'teacher' AND session.teacher_id = $1) OR
+       ($2 = 'teacher' AND session.teacher_id = $1 AND EXISTS (
+         SELECT 1 FROM tgf_programme_teachers assigned
+         WHERE assigned.teacher_id = $1 AND assigned.programme_id = session.programme_id
+       )) OR
        ($2 = 'learner' AND session.recording_status = 'ready' AND EXISTS (
          SELECT 1 FROM tgf_enrollments enrollment
          WHERE enrollment.user_id = $1 AND enrollment.programme_id = session.programme_id
            AND enrollment.approval_status = 'approved'
        ))
      )
+       AND ($3::uuid IS NULL OR session.programme_id = $3)
        AND session.recording_deleted_at IS NULL
        AND ($2 <> 'administrator' OR session.recording_hidden_from_admin_at IS NULL)
        AND ($2 <> 'teacher' OR session.recording_hidden_from_teacher_at IS NULL)
      ORDER BY session.class_date DESC, COALESCE(session.started_at, session.created_at) DESC
      LIMIT 500`,
-    [userId, account.role],
+    [userId, account.role, programmeId],
   );
   return services.jsonResponse(200, {
     recordings: result.rows.map((row) => {
@@ -1682,7 +1726,10 @@ async function renameRecording(
      SET recording_title = $2, updated_at = NOW()
      WHERE id = $1 AND recording_status = 'ready'
        AND recording_deleted_at IS NULL
-       AND ($3 = 'administrator' OR ($3 = 'teacher' AND teacher_id = $4))
+       AND ($3 = 'administrator' OR ($3 = 'teacher' AND teacher_id = $4 AND EXISTS (
+         SELECT 1 FROM tgf_programme_teachers assigned
+         WHERE assigned.teacher_id = $4 AND assigned.programme_id = tgf_live_sessions.programme_id
+       )))
      RETURNING id`,
     [sessionId, validation.title, account.role, account.id],
   );
@@ -1707,9 +1754,10 @@ async function dismissFailedRecording(
   const existing = await services.pool.query<{
     recording_status: string;
     teacher_id: string;
+    programme_id: string;
     recording_hidden_from_admin_at: Date | null;
   }>(
-    `SELECT recording_status, teacher_id, recording_hidden_from_admin_at
+    `SELECT recording_status, teacher_id, programme_id, recording_hidden_from_admin_at
      FROM tgf_live_sessions WHERE id = $1`,
     [sessionId],
   );
@@ -1719,6 +1767,10 @@ async function dismissFailedRecording(
   if (account.role === "teacher" && existing.rows[0].teacher_id !== account.id) {
     return services.jsonResponse(403, { error: "Only the assigned tutor can delete this failed recording." });
   }
+  const programmeAccessError = account.role === "teacher"
+    ? await validateTeacherProgrammeAccess(account, existing.rows[0].programme_id, services)
+    : null;
+  if (programmeAccessError) return programmeAccessError;
   if (account.role === "administrator" && existing.rows[0].recording_hidden_from_admin_at) {
     return services.jsonResponse(200, { deleted: true, alreadyGone: true });
   }
@@ -1742,8 +1794,8 @@ async function removeTeacherRecordingMetadata(
   if (account.role !== "teacher") {
     return services.jsonResponse(403, { error: "Only a tutor can remove this recording from their dashboard." });
   }
-  const existing = await services.pool.query<{ teacher_id: string }>(
-    "SELECT teacher_id FROM tgf_live_sessions WHERE id = $1",
+  const existing = await services.pool.query<{ teacher_id: string; programme_id: string }>(
+    "SELECT teacher_id, programme_id FROM tgf_live_sessions WHERE id = $1",
     [sessionId],
   );
   if (!existing.rows[0]) {
@@ -1752,6 +1804,12 @@ async function removeTeacherRecordingMetadata(
   if (existing.rows[0].teacher_id !== account.id) {
     return services.jsonResponse(403, { error: "Only the assigned tutor can delete this recording." });
   }
+  const programmeAccessError = await validateTeacherProgrammeAccess(
+    account,
+    existing.rows[0].programme_id,
+    services,
+  );
+  if (programmeAccessError) return programmeAccessError;
   const trashed = await moveRecordingToTrash(services.pool, sessionId, account.id);
   if (!trashed) {
     return services.jsonResponse(409, {
@@ -2416,12 +2474,16 @@ async function saveTeacherLiveGroup(
 async function listLiveSessions(
   account: CollaborationAccount,
   services: CollaborationServices,
+  programmeId: string | null,
 ): Promise<Response> {
   if (account.role !== "teacher" && account.role !== "learner") {
     return services.jsonResponse(403, { error: "Teacher or learner access is required." });
   }
+  const programmeAccessError = await validateTeacherProgrammeAccess(account, programmeId, services);
+  if (programmeAccessError) return programmeAccessError;
   const result = await services.pool.query<{
     id: string;
+    programme_id: string;
     programme_title: string;
     teacher_name: string;
     group_name: string | null;
@@ -2429,7 +2491,7 @@ async function listLiveSessions(
     ended_at: Date | null;
     invited_count: number;
   }>(
-    `SELECT session.id, programme.title AS programme_title,
+    `SELECT session.id, session.programme_id, programme.title AS programme_title,
             teacher.full_name AS teacher_name, live_group.name AS group_name,
             session.started_at, session.ended_at,
             (SELECT COUNT(*)::int FROM tgf_live_session_invites invite
@@ -2457,13 +2519,19 @@ async function listLiveSessions(
            WHERE invite.session_id = session.id AND invite.user_id = $1
          ))
        )
+       AND ($3::uuid IS NULL OR session.programme_id = $3)
+       AND ($2 <> 'teacher' OR EXISTS (
+         SELECT 1 FROM tgf_programme_teachers assigned
+         WHERE assigned.teacher_id = $1 AND assigned.programme_id = session.programme_id
+       ))
      ORDER BY session.created_at DESC
      LIMIT 100`,
-    [account.id, account.role],
+    [account.id, account.role, programmeId],
   );
   return services.jsonResponse(200, {
     sessions: result.rows.map((row) => ({
       sessionId: row.id,
+      programmeId: row.programme_id,
       programmeTitle: row.programme_title,
       teacherName: row.teacher_name,
       groupName: row.group_name,
@@ -4518,7 +4586,10 @@ async function serveRecording(
        AND session.recording_deleted_at IS NULL
        AND (
          $3 = 'administrator' OR
-         ($3 = 'teacher' AND session.teacher_id = $2) OR
+         ($3 = 'teacher' AND session.teacher_id = $2 AND EXISTS (
+           SELECT 1 FROM tgf_programme_teachers assigned
+           WHERE assigned.teacher_id = $2 AND assigned.programme_id = session.programme_id
+         )) OR
          ($3 = 'learner' AND EXISTS (
            SELECT 1 FROM tgf_enrollments enrollment
            WHERE enrollment.user_id = $2 AND enrollment.programme_id = session.programme_id
@@ -4574,7 +4645,10 @@ async function serveRecordingPart(
        AND part.cloudinary_public_id <> ''
        AND (
          $3 = 'administrator' OR
-         ($3 = 'teacher' AND session.teacher_id = $4) OR
+         ($3 = 'teacher' AND session.teacher_id = $4 AND EXISTS (
+           SELECT 1 FROM tgf_programme_teachers assigned
+           WHERE assigned.teacher_id = $4 AND assigned.programme_id = session.programme_id
+         )) OR
          ($3 = 'learner' AND EXISTS (
            SELECT 1 FROM tgf_enrollments enrollment
            WHERE enrollment.user_id = $4 AND enrollment.programme_id = session.programme_id
@@ -4751,7 +4825,13 @@ export async function handleCollaborationRequest(
       return await servePeerAttachment(request, segments[4], account, services);
     }
     if (pathname === "/api/collaboration/timetable") {
-      if (request.method === "GET") return await listTimetables(account, services);
+      if (request.method === "GET") {
+        return await listTimetables(
+          account,
+          services,
+          new URL(request.url).searchParams.get("programmeId"),
+        );
+      }
       if (request.method === "POST") return await submitTimetable(request, account, services);
       return services.jsonResponse(405, { error: "Method not allowed." });
     }
@@ -4769,15 +4849,26 @@ export async function handleCollaborationRequest(
       return await reviewTimetable(request, segments[3], account, services);
     }
     if (pathname === "/api/collaboration/schedule" && request.method === "GET") {
-      return await listScheduleOccurrences(account, services);
+      return await listScheduleOccurrences(
+        account,
+        services,
+        new URL(request.url).searchParams.get("programmeId"),
+      );
     }
     if (pathname === "/api/collaboration/attendance" && request.method === "GET") {
+      const programmeId = new URL(request.url).searchParams.get("programmeId");
+      const programmeAccessError = await validateTeacherProgrammeAccess(account, programmeId, services);
+      if (programmeAccessError) return programmeAccessError;
       return services.jsonResponse(200, {
-        weeks: await listWeeklyLiveAttendance(services.pool, account),
+        weeks: await listWeeklyLiveAttendance(services.pool, account, programmeId),
       }, { "Cache-Control": "no-store" });
     }
     if (pathname === "/api/collaboration/recordings" && request.method === "GET") {
-      return await listRecordings(account, services);
+      return await listRecordings(
+        account,
+        services,
+        new URL(request.url).searchParams.get("programmeId"),
+      );
     }
     if (segments.length === 5 &&
         segments.slice(0, 3).join("/") === "api/collaboration/recordings" &&
@@ -4803,7 +4894,11 @@ export async function handleCollaborationRequest(
       return await updateDashboardPreferences(request, account, services);
     }
     if (pathname === "/api/collaboration/live-sessions" && request.method === "GET") {
-      return await listLiveSessions(account, services);
+      return await listLiveSessions(
+        account,
+        services,
+        new URL(request.url).searchParams.get("programmeId"),
+      );
     }
     if (pathname === "/api/collaboration/live-sessions" && request.method === "POST") {
       return await createInstantSession(request, account, services);

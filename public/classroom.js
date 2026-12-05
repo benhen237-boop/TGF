@@ -119,6 +119,12 @@ let studentPresenceTimer;
 let studentPaymentStatusSnapshot = "";
 let studentPaymentRefreshInProgress = false;
 let teacherAccountRole = "";
+let teacherAccountId = "";
+let assignedTeacherProgrammes = [];
+let selectedTeacherProgrammeId = "";
+let teacherStudioLoadRevision = 0;
+let teacherAssignmentRefreshTimer = 0;
+let teacherAssignmentRefreshInFlight = false;
 let teacherProfilePhotoFile = null;
 let teacherProfilePhotoPreviewUrl = "";
 let activeStudentModule = null;
@@ -501,6 +507,12 @@ function showClassroomLogin(message = "", error = false) {
     document.querySelector("#student-register-form").hidden = false;
   }
   if (isTeacherPage) {
+    window.clearInterval(teacherAssignmentRefreshTimer);
+    teacherAssignmentRefreshTimer = 0;
+    teacherAccountRole = "";
+    teacherAccountId = "";
+    assignedTeacherProgrammes = [];
+    selectedTeacherProgrammeId = "";
     document.querySelector("#teacher-login-form").hidden = false;
     document.querySelector("#teacher-register-form").hidden = false;
   }
@@ -2339,28 +2351,304 @@ function renderTeacherNextClass(liveClass) {
   target.append(card);
 }
 
+function teacherProgrammeStorageKey() {
+  return `tgf-teacher-course:${teacherAccountId}`;
+}
+
+function courseUploadDraftStorageKey(programmeId) {
+  return `${COURSE_UPLOAD_DRAFT_KEY}:${teacherAccountId}:${programmeId}`;
+}
+
+function saveSelectedTeacherProgramme(programmeId) {
+  selectedTeacherProgrammeId = programmeId;
+  window.tgfTeacherCourseId = programmeId;
+  try {
+    if (programmeId) window.localStorage.setItem(teacherProgrammeStorageKey(), programmeId);
+    else window.localStorage.removeItem(teacherProgrammeStorageKey());
+  } catch {
+    // The selection remains active for this page session.
+  }
+}
+
+function populateTeacherProgrammeSelect(select, programmes, selectedId) {
+  if (!select) return;
+  select.replaceChildren();
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = programmes.length ? "Choose a course" : "No assigned courses";
+  placeholder.disabled = programmes.length > 0;
+  select.append(placeholder);
+  for (const programme of programmes) {
+    const option = document.createElement("option");
+    option.value = programme.id;
+    option.textContent = programme.title;
+    option.title = programme.title;
+    select.append(option);
+  }
+  select.value = programmes.some((programme) => programme.id === selectedId) ? selectedId : "";
+  select.disabled = programmes.length === 0;
+  if (select.dataset.teacherCourseBound !== "true") {
+    select.dataset.teacherCourseBound = "true";
+    select.addEventListener("change", () => {
+      if (select.value) void selectTeacherProgramme(select.value);
+    });
+  }
+}
+
+function teacherProgrammeStatusLabel(status) {
+  return {
+    approved: "Approved content",
+    pending: "Pending review",
+    rejected: "Rejected",
+    preparing: "Being prepared",
+    empty: "No content yet",
+  }[status] || "No content yet";
+}
+
+function renderTeacherProgrammeControls(programmes) {
+  const context = document.querySelector("#teacher-course-context");
+  const switcher = document.querySelector("#teacher-course-switcher");
+  const currentName = document.querySelector("#teacher-current-course-name");
+  const cards = document.querySelector("#teacher-course-cards");
+  const noCourse = document.querySelector("#teacher-no-assigned-course");
+  const previousSelection = selectedTeacherProgrammeId;
+  const selectedProgrammeExists = programmes.some((programme) =>
+    programme.id === selectedTeacherProgrammeId);
+  if (!selectedProgrammeExists) {
+    let remembered = "";
+    try {
+      remembered = window.localStorage.getItem(teacherProgrammeStorageKey()) || "";
+    } catch {
+      remembered = "";
+    }
+    const rememberedIsValid = programmes.some((programme) => programme.id === remembered);
+    saveSelectedTeacherProgramme(rememberedIsValid ? remembered : programmes[0]?.id || "");
+  }
+  assignedTeacherProgrammes = programmes;
+  if (teacherAccountRole === "teacher" && previousSelection !== selectedTeacherProgrammeId) {
+    window.dispatchEvent(new CustomEvent("tgf:teacher-course-change", {
+      detail: { programmeId: selectedTeacherProgrammeId },
+    }));
+  }
+  const selected = programmes.find((programme) => programme.id === selectedTeacherProgrammeId);
+  if (context) context.hidden = teacherAccountRole !== "teacher";
+  if (currentName) {
+    currentName.textContent = selected?.title || "No assigned course";
+    currentName.title = selected?.title || "";
+    currentName.hidden = programmes.length > 1;
+  }
+  if (switcher) {
+    populateTeacherProgrammeSelect(switcher, programmes, selectedTeacherProgrammeId);
+    switcher.hidden = programmes.length <= 1;
+  }
+  populateTeacherProgrammeSelect(
+    document.querySelector("#material-course"),
+    programmes,
+    selectedTeacherProgrammeId,
+  );
+  populateTeacherProgrammeSelect(
+    document.querySelector("#course-submission-programme"),
+    programmes,
+    selectedTeacherProgrammeId,
+  );
+  document.querySelector("#teacher-material-form button[type=submit]").disabled =
+    programmes.length === 0;
+  document.querySelector("#teacher-course-submission-form button[type=submit]").disabled =
+    programmes.length === 0 || teacherAccountRole !== "teacher";
+  setCourseUploadControls(activeCourseUpload);
+  if (noCourse) noCourse.hidden = teacherAccountRole !== "teacher" || programmes.length > 0;
+  if (cards) {
+    cards.replaceChildren();
+    cards.hidden = teacherAccountRole !== "teacher";
+    for (const programme of teacherAccountRole === "teacher" ? programmes : []) {
+      const card = node("button", "teacher-course-card");
+      card.type = "button";
+      card.title = programme.title;
+      card.setAttribute("aria-label", `${programme.title}, ${teacherProgrammeStatusLabel(programme.contentStatus)}`);
+      card.setAttribute("aria-pressed", String(programme.id === selectedTeacherProgrammeId));
+      card.append(
+        node("strong", "", programme.title),
+        node("span", "", teacherProgrammeStatusLabel(programme.contentStatus)),
+      );
+      card.addEventListener("click", () => void selectTeacherProgramme(programme.id));
+      cards.append(card);
+    }
+  }
+}
+
+function resetTeacherCourseForms() {
+  const materialForm = document.querySelector("#teacher-material-form");
+  materialForm.reset();
+  materialForm.elements.programmeId.value = selectedTeacherProgrammeId;
+  showMessage(document.querySelector("#teacher-material-message"), "");
+  const submissionForm = document.querySelector("#teacher-course-submission-form");
+  submissionForm.reset();
+  submissionForm.elements.programmeId.value = selectedTeacherProgrammeId;
+  showCourseSubmissionPreview(null);
+  showMessage(document.querySelector("#teacher-course-submission-message"), "");
+}
+
+async function selectTeacherProgramme(programmeId) {
+  if (!assignedTeacherProgrammes.some((programme) => programme.id === programmeId) ||
+      programmeId === selectedTeacherProgrammeId) return;
+  if (activeCourseUpload) {
+    showMessage(
+      courseUploadElements().message,
+      "Finish or cancel the current course upload before switching courses.",
+      true,
+    );
+    renderTeacherProgrammeControls(assignedTeacherProgrammes);
+    return;
+  }
+  courseUploadDraft = null;
+  clearTeacherProgrammeContent();
+  resetTeacherCourseForms();
+  setCourseUploadControls(null);
+  saveSelectedTeacherProgramme(programmeId);
+  renderTeacherProgrammeControls(assignedTeacherProgrammes);
+  window.dispatchEvent(new CustomEvent("tgf:teacher-course-change", {
+    detail: { programmeId },
+  }));
+  await loadTeacherStudio();
+  await restoreCourseUploadDraft();
+}
+
+function focusCourseSubmissionForm() {
+  const form = document.querySelector("#teacher-course-submission-form");
+  if (!form) return;
+  form.scrollIntoView({ behavior: "smooth", block: "start" });
+  form.elements.title.focus({ preventScroll: true });
+}
+
+function renderTeacherCourseContentState(programme, modules) {
+  const status = document.querySelector("#teacher-course-content-status");
+  if (!status) return;
+  status.replaceChildren();
+  status.hidden = false;
+  if (!programme) {
+    status.textContent = "No course has been assigned to you yet. The administrator will assign one soon.";
+    return;
+  }
+  const state = programme.contentStatus || "empty";
+  if (state === "pending") {
+    status.textContent = "Your content is waiting for administrator review.";
+  } else if (state === "rejected") {
+    status.append(
+      node("strong", "", "Your course content was not approved."),
+      node("p", "", programme.adminFeedback || "The administrator has not added a reason."),
+    );
+    const submitAgain = createButton("Submit again", focusCourseSubmissionForm, "small-action");
+    status.append(submitAgain);
+  } else if (state === "preparing" || (state === "approved" && modules.length === 0)) {
+    status.textContent = "Your course is being prepared. Modules will appear here once approved.";
+  } else if (state === "empty") {
+    status.append(node("p", "", `You haven't added content for ${programme.title} yet. Submit your course for review.`));
+    status.append(createButton("Submit course content", focusCourseSubmissionForm, "button button-orange"));
+  } else {
+    status.textContent = `Approved course content for ${programme.title} is shown below.`;
+  }
+}
+
+function teacherProgrammeUrl(path, programmeId = selectedTeacherProgrammeId) {
+  if (!programmeId) return path;
+  return `${path}?programmeId=${encodeURIComponent(programmeId)}`;
+}
+
+function clearTeacherProgrammeContent() {
+  for (const selector of [
+    "#teacher-module-list",
+    "#teacher-class-list",
+    "#teacher-material-list",
+    "#teacher-course-submission-list",
+    "#teacher-capstone-list",
+    "#teacher-daily-answer-list",
+  ]) {
+    document.querySelector(selector)?.replaceChildren();
+  }
+  document.querySelector("#teacher-class-count").textContent = "0";
+  document.querySelector("#teacher-module-count").textContent = "0";
+  document.querySelector("#teacher-material-count").textContent = "0";
+  renderTeacherNextClass(null);
+}
+
+async function refreshTeacherAssignments() {
+  if (teacherAccountRole !== "teacher" || teacherDashboard.hidden ||
+      teacherAssignmentRefreshInFlight) return;
+  teacherAssignmentRefreshInFlight = true;
+  try {
+    const previousProgrammes = assignedTeacherProgrammes;
+    const previousIds = new Set(previousProgrammes.map((programme) => programme.id));
+    const programmes = await requestJson("/api/teacher/programmes");
+    const selectedBeforeRefresh = selectedTeacherProgrammeId;
+    const newlyAssigned = programmes.filter((programme) => !previousIds.has(programme.id));
+    const assignmentsChanged = programmes.length !== previousIds.size ||
+      programmes.some((programme) => !previousIds.has(programme.id));
+    const selectedBefore = previousProgrammes.find((programme) =>
+      programme.id === selectedBeforeRefresh);
+    const selectedAfter = programmes.find((programme) =>
+      programme.id === selectedBeforeRefresh);
+    const selectedStatusChanged = Boolean(selectedBefore && selectedAfter &&
+      (selectedBefore.contentStatus !== selectedAfter.contentStatus ||
+        selectedBefore.adminFeedback !== selectedAfter.adminFeedback));
+    renderTeacherProgrammeControls(programmes);
+    if (assignmentsChanged) {
+      window.dispatchEvent(new Event("tgf:teacher-course-assignments-change"));
+    }
+    if (newlyAssigned.length) {
+      const notice = document.querySelector("#teacher-assignment-notice");
+      notice.textContent = `You have been assigned a new course: ${newlyAssigned.map((programme) => programme.title).join(", ")}`;
+      notice.hidden = false;
+    }
+    if (selectedBeforeRefresh !== selectedTeacherProgrammeId) {
+      clearTeacherProgrammeContent();
+      courseUploadDraft = null;
+      resetTeacherCourseForms();
+      setCourseUploadControls(null);
+    }
+    if (selectedBeforeRefresh !== selectedTeacherProgrammeId || selectedStatusChanged) {
+      await loadTeacherStudio();
+      await restoreCourseUploadDraft();
+    }
+  } catch (error) {
+    showMessage(document.querySelector("#teacher-class-message"), error.message, true);
+  } finally {
+    teacherAssignmentRefreshInFlight = false;
+  }
+}
+
 async function loadTeacherStudio() {
+  const revision = ++teacherStudioLoadRevision;
   showMessage(document.querySelector("#teacher-class-message"), "Loading your teaching studio…");
   try {
-    const profileRequest = teacherAccountRole === "teacher"
-      ? requestJson("/api/teacher/profile")
-      : Promise.resolve(null);
-    const courseWorkflowRequest = teacherAccountRole === "teacher"
-      ? Promise.all([
-          requestJson("/api/teacher/programmes"),
-          requestJson("/api/teacher/course-submissions"),
-          requestJson("/api/teacher/capstones"),
-          requestJson("/api/teacher/daily-answers"),
-        ])
-      : Promise.resolve([[], [], [], []]);
-    const [modules, classes, materials, profile, courseWorkflow] = await Promise.all([
-      requestJson("/api/teacher/modules"),
-      requestJson("/api/teacher/classes"),
-      requestJson("/api/teacher/materials"),
-      profileRequest,
-      courseWorkflowRequest,
+    const [programmes, profile, courseSubmissions] = await Promise.all([
+      teacherAccountRole === "teacher"
+        ? requestJson("/api/teacher/programmes")
+        : requestJson("/api/admin/programmes"),
+      teacherAccountRole === "teacher" ? requestJson("/api/teacher/profile") : Promise.resolve(null),
+      teacherAccountRole === "teacher" ? requestJson("/api/teacher/course-submissions") : Promise.resolve([]),
     ]);
-    const [assignedProgrammes, courseSubmissions, capstones, dailyAnswers] = courseWorkflow;
+    if (revision !== teacherStudioLoadRevision) return;
+    const courseOptions = teacherAccountRole === "teacher"
+      ? programmes
+      : programmes.map((programme) => ({ ...programme, contentStatus: "empty", adminFeedback: "" }));
+    renderTeacherProgrammeControls(courseOptions);
+    const selectedProgramme = courseOptions.find((programme) => programme.id === selectedTeacherProgrammeId) || null;
+    const hasSelectedCourse = Boolean(selectedProgramme);
+    const courseData = hasSelectedCourse
+      ? Promise.all([
+          requestJson(teacherProgrammeUrl("/api/teacher/modules")),
+          requestJson(teacherProgrammeUrl("/api/teacher/classes")),
+          requestJson(teacherProgrammeUrl("/api/teacher/materials")),
+          teacherAccountRole === "teacher"
+            ? requestJson(teacherProgrammeUrl("/api/teacher/capstones"))
+            : Promise.resolve([]),
+          teacherAccountRole === "teacher"
+            ? requestJson(teacherProgrammeUrl("/api/teacher/daily-answers"))
+            : Promise.resolve([]),
+        ])
+      : Promise.resolve([[], [], [], [], []]);
+    const [modules, classes, materials, capstones, dailyAnswers] = await courseData;
+    if (revision !== teacherStudioLoadRevision) return;
     const upcomingClasses = getUpcomingTeacherClasses(classes);
     document.querySelector("#teacher-class-count").textContent = String(upcomingClasses.length);
     renderTeacherNextClass(upcomingClasses[0]);
@@ -2381,18 +2669,23 @@ async function loadTeacherStudio() {
     } else {
       teacherProfileForm.hidden = true;
     }
-    document.querySelector("#material-assigned-course").textContent =
-      assignedProgrammes[0]?.title || "No active course is assigned to your account.";
-    document.querySelector("#teacher-material-form button[type=submit]").disabled =
-      assignedProgrammes.length === 0;
-    document.querySelector("#teacher-course-submission-form button[type=submit]").disabled =
-      assignedProgrammes.length === 0;
+    const materialCourse = document.querySelector("#material-course");
+    if (materialCourse) materialCourse.disabled = !hasSelectedCourse;
+    const submissionCourse = document.querySelector("#course-submission-programme");
+    if (submissionCourse) submissionCourse.disabled = !hasSelectedCourse || teacherAccountRole !== "teacher";
     renderTeacherMaterials(materials);
-    renderTeacherCourseSubmissions(courseSubmissions);
+    renderTeacherCourseSubmissions(courseSubmissions.filter((submission) =>
+      submission.programmeId === selectedTeacherProgrammeId));
     renderTeacherCapstones(capstones);
     renderTeacherDailyAnswers(dailyAnswers);
+    renderTeacherCourseContentState(selectedProgramme, modules);
     const moduleList = document.querySelector("#teacher-module-list");
     moduleList.replaceChildren();
+    if (!modules.length) {
+      moduleList.append(node("p", "admin-empty", selectedProgramme
+        ? `No approved modules are available for ${selectedProgramme.title} yet.`
+        : "No course has been assigned to you yet. The administrator will assign one soon."));
+    }
     for (const module of modules) {
       const item = node("article", "teacher-module-card");
       const details = node("div");
@@ -2439,6 +2732,7 @@ async function loadTeacherStudio() {
       classList.append(item);
     }
     showMessage(document.querySelector("#teacher-class-message"), "");
+    if (teacherAccountRole === "teacher") renderTeacherProgrammeControls(programmes);
   } catch (error) {
     showMessage(document.querySelector("#teacher-class-message"), error.message, true);
   }
@@ -2764,6 +3058,7 @@ async function submitTeacherCourseContent(event) {
   }
   const active = {
     file,
+    programmeId: selectedTeacherProgrammeId,
     title: savedDraft ? savedDraft.title : form.elements.title.value.trim(),
     uploadId: savedDraft ? savedDraft.uploadId : null,
     offset: savedDraft ? savedDraft.offset : 0,
@@ -2795,9 +3090,14 @@ function courseUploadElements() {
 function setCourseUploadControls(active, retryable = false) {
   const elements = courseUploadElements();
   const locked = Boolean(active);
-  elements.title.disabled = locked;
-  elements.file.disabled = locked;
-  elements.submit.disabled = locked;
+  const canSubmit = teacherAccountRole === "teacher" && Boolean(selectedTeacherProgrammeId);
+  elements.title.disabled = locked || !canSubmit;
+  elements.file.disabled = locked || !canSubmit;
+  elements.submit.disabled = locked || !canSubmit;
+  document.querySelector("#course-submission-programme").disabled =
+    locked || !selectedTeacherProgrammeId;
+  const switcher = document.querySelector("#teacher-course-switcher");
+  if (switcher) switcher.disabled = locked || assignedTeacherProgrammes.length <= 1;
   elements.cancel.hidden = !locked || (!active.uploadId && !retryable);
   elements.cancel.disabled = false;
   elements.retry.hidden = !retryable;
@@ -2813,7 +3113,9 @@ function updateCourseUploadProgress(percent, label) {
 
 function readCourseUploadDraft() {
   try {
-    const draft = JSON.parse(window.sessionStorage.getItem(COURSE_UPLOAD_DRAFT_KEY) || "null");
+    const draft = JSON.parse(
+      window.sessionStorage.getItem(courseUploadDraftStorageKey(selectedTeacherProgrammeId)) || "null",
+    );
     if (!draft || typeof draft.uploadId !== "string" ||
         typeof draft.filename !== "string" || !Number.isSafeInteger(draft.fileSize) ||
         draft.fileSize < 1 || !Number.isSafeInteger(draft.lastModified) ||
@@ -2821,6 +3123,8 @@ function readCourseUploadDraft() {
         draft.offset < 0 || draft.offset > draft.fileSize) {
       return null;
     }
+    if (draft.programmeId !== selectedTeacherProgrammeId ||
+        draft.teacherId !== teacherAccountId) return null;
     return draft;
   } catch {
     return null;
@@ -2831,6 +3135,8 @@ function persistCourseUploadDraft(active) {
   if (!active.uploadId) return;
   courseUploadDraft = {
     uploadId: active.uploadId,
+    programmeId: active.programmeId,
+    teacherId: teacherAccountId,
     filename: active.file.name,
     fileSize: active.file.size,
     lastModified: active.file.lastModified,
@@ -2838,7 +3144,10 @@ function persistCourseUploadDraft(active) {
     offset: active.offset,
   };
   try {
-    window.sessionStorage.setItem(COURSE_UPLOAD_DRAFT_KEY, JSON.stringify(courseUploadDraft));
+    window.sessionStorage.setItem(
+      courseUploadDraftStorageKey(active.programmeId),
+      JSON.stringify(courseUploadDraft),
+    );
   } catch {
     if (!courseUploadStorageWarningShown) {
       courseUploadStorageWarningShown = true;
@@ -2852,9 +3161,10 @@ function persistCourseUploadDraft(active) {
 }
 
 function clearCourseUploadDraft() {
+  const programmeId = courseUploadDraft?.programmeId || selectedTeacherProgrammeId;
   courseUploadDraft = null;
   try {
-    window.sessionStorage.removeItem(COURSE_UPLOAD_DRAFT_KEY);
+    if (programmeId) window.sessionStorage.removeItem(courseUploadDraftStorageKey(programmeId));
   } catch {
     courseUploadDraft = null;
   }
@@ -2867,7 +3177,15 @@ function courseUploadDraftMatchesFile(draft, file) {
 
 async function restoreCourseUploadDraft() {
   const draft = readCourseUploadDraft();
-  if (!draft) return;
+  if (!draft) {
+    courseUploadDraft = null;
+    const elements = courseUploadElements();
+    elements.container.hidden = true;
+    elements.cancel.hidden = true;
+    elements.retry.hidden = true;
+    setCourseUploadControls(null);
+    return;
+  }
   courseUploadDraft = draft;
   const elements = courseUploadElements();
   elements.title.value = draft.title;
@@ -2937,6 +3255,7 @@ async function createCourseUploadSession(active, type, durationSeconds) {
   const response = await requestJson("/api/teacher/course-submission-upload", {
     method: "POST",
     body: JSON.stringify({
+      programmeId: active.programmeId,
       title: active.title,
       filename: active.file.name,
       contentType: type.contentType,
@@ -3221,6 +3540,7 @@ async function retryTeacherCourseUpload() {
   }
   const active = {
     file,
+    programmeId: draft.programmeId,
     title: draft.title,
     uploadId: draft.uploadId,
     offset: draft.offset,
@@ -3275,6 +3595,7 @@ async function submitTeacherMaterial(event) {
   const data = new FormData();
   data.set("title", document.querySelector("#material-title").value);
   data.set("description", document.querySelector("#material-description").value);
+  data.set("programmeId", document.querySelector("#material-course").value);
   data.set("file", file);
   try {
     await requestJson("/api/teacher/materials", { method: "POST", body: data });
@@ -3655,6 +3976,7 @@ async function showClassroom(account) {
     }
     document.querySelector("#teacher-display-name").textContent = account.fullName;
     teacherAccountRole = account.role;
+    teacherAccountId = account.id;
     document.querySelector("#teacher-admin-link").hidden = account.role !== "administrator";
     if (account.accountStatus !== "active" && account.role !== "administrator") {
       paths.loginPanel.hidden = true;
@@ -3680,6 +4002,13 @@ async function showClassroom(account) {
     unlockDashboardActions(teacherDashboard);
     if (account.role !== "administrator") window.dispatchEvent(new Event("tgf-account-authenticated"));
     await loadTeacherStudio();
+    if (account.role === "teacher") {
+      await restoreCourseUploadDraft();
+      window.clearInterval(teacherAssignmentRefreshTimer);
+      teacherAssignmentRefreshTimer = window.setInterval(() => {
+        if (document.visibilityState === "visible") void refreshTeacherAssignments();
+      }, 15000);
+    }
   }
 }
 
@@ -3839,7 +4168,17 @@ const studentLiveRoom = document.querySelector("#live-room");
 if (isTeacherPage) {
   window.setInterval(() => void refreshTeacherDailyAnswers(), 15000);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") void refreshTeacherDailyAnswers();
+    if (document.visibilityState === "visible") {
+      void refreshTeacherDailyAnswers();
+      void refreshTeacherAssignments();
+    }
+  });
+  window.addEventListener("focus", () => void refreshTeacherAssignments());
+  window.addEventListener("tgf:teacher-course-local-change", (event) => {
+    if (teacherAccountRole === "teacher" && event.detail?.programmeId &&
+        event.detail.programmeId !== selectedTeacherProgrammeId) {
+      void selectTeacherProgramme(event.detail.programmeId);
+    }
   });
   teacherProfileForm.addEventListener("submit", saveTeacherProfile);
   document.querySelector("#teacher-profile-photo").addEventListener("change", handleTeacherProfilePhotoChange);
@@ -3866,7 +4205,6 @@ if (isTeacherPage) {
   document.querySelector("#course-submission-retry").addEventListener("click", () => {
     void retryTeacherCourseUpload();
   });
-  void restoreCourseUploadDraft();
   document.querySelector("#board-save").addEventListener("click", () => void saveTeacherBoard());
   document.querySelector("#board-undo").addEventListener("click", () => {
     if (!activeCanvasState) return;

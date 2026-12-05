@@ -126,6 +126,15 @@
               <strong id="teacher-account-approval-title">Account awaiting approval</strong>
               <span id="teacher-account-approval-details"></span>
             </div>
+            <section class="teacher-course-context" id="teacher-course-context" aria-label="Course selection">
+              <div class="teacher-course-context-copy">
+                <span class="micro-label">Working course</span>
+                <strong id="teacher-current-course-name">Loading assigned courses…</strong>
+              </div>
+              <label class="sr-only" for="teacher-course-switcher">Choose a course</label>
+              <select id="teacher-course-switcher" aria-label="Choose a course"></select>
+              <p class="teacher-assignment-notice" id="teacher-assignment-notice" role="status" aria-live="polite" hidden></p>
+            </section>
             <header class="classroom-heading student-welcome teacher-welcome" id="teacher-overview" data-teacher-dashboard-view="teacher-overview">
               <div>
                 <p class="eyebrow"><span></span> TGFVP teacher studio</p>
@@ -138,6 +147,14 @@
                 <a class="button button-dark" href="/admin" id="teacher-admin-link" hidden>Manage courses <span aria-hidden="true">↗</span></a>
               </div>
             </header>
+
+            <section class="teacher-assigned-courses" aria-labelledby="teacher-assigned-courses-title" data-teacher-dashboard-view="teacher-overview">
+              <div class="student-dashboard-section-heading">
+                <div><p class="micro-label">Your teaching assignments</p><h2 id="teacher-assigned-courses-title">Assigned courses</h2></div>
+              </div>
+              <div class="teacher-course-card-list" id="teacher-course-cards"></div>
+              <p class="admin-empty" id="teacher-no-assigned-course" hidden>No course has been assigned to you yet. The administrator will assign one soon.</p>
+            </section>
 
             <section class="student-quick-access" aria-label="Teacher quick access" data-teacher-dashboard-view="teacher-overview">
               <a class="student-quick-card" href="#teacher-go-live">
@@ -299,14 +316,14 @@
               <form class="admin-form teacher-class-form" id="teacher-material-form">
                 <h3>Submit a learning material</h3>
                 <div class="admin-form-grid">
-                  <div><span class="micro-label">Course</span><p class="admin-location-subtitle" id="material-assigned-course">Loading assigned course…</p></div>
+                  <div><label for="material-course">Course</label><select id="material-course" name="programmeId" required></select></div>
                   <div><label for="material-title">Material title</label><input id="material-title" maxlength="120" required></div>
                 </div>
                 <label for="material-description">Description</label>
                 <textarea id="material-description" maxlength="1000" rows="2"></textarea>
                 <label for="material-file">Document, image or video</label>
                 <input id="material-file" type="file" accept=".pdf,.jpg,.jpeg,.png,.webp,.gif,.doc,.docx,.mp4,.mov,.webm" required>
-                <p class="admin-field-hint">PDF, JPG, PNG, WebP, GIF, DOC, DOCX, MP4, MOV or WebM · up to 10 MB. Your assigned course is selected automatically; an administrator assigns approved resources to a module and weekly block.</p>
+                <p class="admin-field-hint">PDF, JPG, PNG, WebP, GIF, DOC, DOCX, MP4, MOV or WebM · up to 10 MB. Choose which assigned course this material is for; an administrator assigns approved resources to a module and weekly block.</p>
                 <p class="admin-message" id="teacher-material-message" role="status" aria-live="polite"></p>
                 <button class="button button-orange" type="submit">Submit for review <span aria-hidden="true">↗</span></button>
               </form>
@@ -318,14 +335,16 @@
                 <div><p class="micro-label">Curriculum workflow</p><h2 id="teacher-course-content-title">Submit course content</h2></div>
                 <span class="student-section-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4h14v16H5zM8 8h8M8 12h8M8 16h5" /></svg></span>
               </div>
-              <p class="admin-intro">Submit one document, image or video for your assigned programme. After administrator review and approval, the platform creates the course modules and their four weekly blocks for the teacher and enrolled learners.</p>
+              <p class="admin-intro">Submit one document, image or video for one assigned course. After administrator review and approval, the platform creates its modules and weekly lessons for you and enrolled learners.</p>
+              <div class="teacher-course-content-status" id="teacher-course-content-status" role="status" aria-live="polite" hidden></div>
               <form class="admin-form teacher-class-form" id="teacher-course-submission-form">
                 <div class="admin-form-grid">
+                  <div><label for="course-submission-programme">Course</label><select id="course-submission-programme" name="programmeId" required></select></div>
                   <div><label for="course-submission-title">Course content title</label><input id="course-submission-title" name="title" maxlength="120" required></div>
                 </div>
                 <label for="course-submission-file">Course content file</label>
                 <input id="course-submission-file" name="file" type="file" accept=".pdf,.doc,.docx,.jpg,.jpeg,.png,.webp,.mp4,.mov,.webm" required>
-                <p class="admin-field-hint">PDF, DOC or DOCX · up to 10 MB; JPG, JPEG, PNG or WebP · up to 10 MB; MP4, MOV or WebM · up to 100 MB. One file per submission. Your assigned course is selected automatically.</p>
+                <p class="admin-field-hint">PDF, DOC or DOCX · up to 10 MB; JPG, JPEG, PNG or WebP · up to 10 MB; MP4, MOV or WebM · up to 100 MB. One file per submission. Choose one of your assigned courses.</p>
                 <div class="course-upload-preview" id="course-submission-preview" hidden></div>
                 <p class="admin-message" id="teacher-course-submission-message" role="status" aria-live="polite"></p>
                 <div class="course-upload-progress" id="course-submission-progress" hidden>

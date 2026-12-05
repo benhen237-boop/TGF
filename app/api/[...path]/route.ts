@@ -514,6 +514,22 @@ function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value);
 }
 
+async function hasActiveTeacherProgrammeAssignment(
+  teacherId: string,
+  programmeId: string,
+): Promise<boolean> {
+  if (!isUuid(programmeId)) return false;
+  const result = await pool.query(
+    `SELECT 1
+     FROM tgf_programme_teachers assigned
+     JOIN tgf_programmes programme ON programme.id = assigned.programme_id
+     WHERE assigned.teacher_id = $1 AND assigned.programme_id = $2
+       AND programme.is_active = TRUE AND programme.deleted_at IS NULL`,
+    [teacherId, programmeId],
+  );
+  return Boolean(result.rowCount);
+}
+
 function databaseActorId(value: string): string | null {
   return isUuid(value) ? value : null;
 }
@@ -4962,6 +4978,7 @@ async function servePrivateFile(request: Request, fileId: string): Promise<Respo
       const materialResult = await pool.query<{
         id: string;
         module_id: string;
+        programme_id: string;
         uploader_user_id: string;
         public_id: string;
         format: string;
@@ -4970,7 +4987,7 @@ async function servePrivateFile(request: Request, fileId: string): Promise<Respo
         review_status: string;
         has_assignment: boolean;
       }>(
-        `SELECT m.id, m.module_id, m.uploader_user_id, m.cloudinary_public_id AS public_id,
+        `SELECT m.id, m.module_id, m.programme_id, m.uploader_user_id, m.cloudinary_public_id AS public_id,
                 m.cloudinary_format AS format,
                 m.original_filename, m.content_type, m.review_status,
                 EXISTS (
@@ -4983,18 +5000,8 @@ async function servePrivateFile(request: Request, fileId: string): Promise<Respo
       const material = materialResult.rows[0];
       if (material) {
         let permitted = account.role === "administrator" ||
-          (account.role === "teacher" && account.id === material.uploader_user_id);
-        if (!permitted && account.role === "teacher") {
-          const assignment = await pool.query(
-            `SELECT 1
-             FROM tgf_modules module
-             JOIN tgf_programme_teachers assigned
-               ON assigned.programme_id = module.programme_id
-             WHERE module.id = $1 AND assigned.teacher_id = $2`,
-            [material.module_id, account.id],
-          );
-          permitted = Boolean(assignment.rowCount);
-        }
+          (account.role === "teacher" &&
+            await hasActiveTeacherProgrammeAssignment(account.id, material.programme_id));
         if (!permitted && account.role === "learner" && material.review_status === "approved" &&
             material.has_assignment) {
           const enrollment = await pool.query(
@@ -5094,7 +5101,11 @@ async function servePrivateFile(request: Request, fileId: string): Promise<Respo
           }
           if (!permitted && account.role === "teacher") {
             const assigned = await pool.query(
-              "SELECT 1 FROM tgf_programme_teachers WHERE programme_id = $1 AND teacher_id = $2",
+              `SELECT 1
+               FROM tgf_programme_teachers assigned
+               JOIN tgf_programmes programme ON programme.id = assigned.programme_id
+               WHERE assigned.programme_id = $1 AND assigned.teacher_id = $2
+                 AND programme.is_active = TRUE AND programme.deleted_at IS NULL`,
               [record.programme_id, account.id],
             );
             permitted = Boolean(assigned.rowCount);
@@ -5123,17 +5134,9 @@ async function servePrivateFile(request: Request, fileId: string): Promise<Respo
           const record = courseFile.rows[0];
           if (!record) return jsonResponse(404, { error: "This private document was not found." });
           let permitted = account.role === "administrator" ||
-            (account.role === "teacher" && account.id === record.teacher_id);
-          if (!permitted && account.role === "teacher") {
-            const assigned = await pool.query(
-              `SELECT 1 FROM tgf_programme_teachers assigned
-               JOIN tgf_programmes programme ON programme.id = assigned.programme_id
-               WHERE assigned.programme_id = $1 AND assigned.teacher_id = $2
-                 AND programme.is_active = TRUE AND programme.deleted_at IS NULL`,
-              [record.programme_id, account.id],
-            );
-            permitted = Boolean(assigned.rowCount);
-          }
+            (account.role === "teacher" &&
+              account.id === record.teacher_id &&
+              await hasActiveTeacherProgrammeAssignment(account.id, record.programme_id));
           if (!permitted && account.role === "learner" && record.review_status === "approved") {
             const enrollment = await pool.query(
               `SELECT 1
@@ -5243,9 +5246,16 @@ function serializeLearningMaterial(material: {
   };
 }
 
-async function listTeacherMaterials(teacher: UserSessionRow): Promise<Response> {
+async function listTeacherMaterials(
+  teacher: UserSessionRow,
+  programmeId: string | null = null,
+): Promise<Response> {
   try {
     await ensureSchema();
+    if (teacher.role === "teacher" && programmeId &&
+        !(await hasActiveTeacherProgrammeAssignment(teacher.id, programmeId))) {
+      return jsonResponse(403, { error: "You can only view materials for an assigned course." });
+    }
     const result = await pool.query<{
       id: string;
       module_id: string | null;
@@ -5269,9 +5279,15 @@ async function listTeacherMaterials(teacher: UserSessionRow): Promise<Response> 
        LEFT JOIN tgf_modules module ON module.id = material.module_id
        JOIN tgf_programmes programme ON programme.id = material.programme_id
        JOIN tgf_users uploader ON uploader.id = material.uploader_user_id
-       WHERE $2::boolean OR material.uploader_user_id = $1
+       WHERE ($2::boolean OR (
+         material.uploader_user_id = $1 AND EXISTS (
+           SELECT 1 FROM tgf_programme_teachers assigned
+           WHERE assigned.teacher_id = $1 AND assigned.programme_id = material.programme_id
+         )
+       ))
+         AND ($3::uuid IS NULL OR material.programme_id = $3)
        ORDER BY material.submitted_at DESC LIMIT 100`,
-      [teacher.id, teacher.role === "administrator"],
+      [teacher.id, teacher.role === "administrator", programmeId],
     );
     return jsonResponse(200, result.rows.map((material) => serializeLearningMaterial(material)));
   } catch (error) {
@@ -5306,19 +5322,12 @@ async function submitLearningMaterial(
     if (!(file instanceof File)) return jsonResponse(400, { error: "Choose a learning-material file." });
     await ensureSchema();
     if (teacher.role !== "administrator") {
-      const assigned = await pool.query<{ programme_id: string }>(
-        `SELECT programme.id AS programme_id
-         FROM tgf_programme_teachers assignment
-         JOIN tgf_programmes programme ON programme.id = assignment.programme_id
-         WHERE assignment.teacher_id = $1 AND programme.is_active = TRUE
-         ORDER BY programme.sort_order, lower(programme.title)
-         LIMIT 1`,
-        [teacher.id],
-      );
-      if (!assigned.rowCount) {
-        return jsonResponse(403, { error: "An active course must be assigned to your teaching account before submitting learning materials." });
+      if (!isUuid(programmeId)) {
+        return jsonResponse(400, { error: "Choose a course before submitting this material." });
       }
-      programmeId = assigned.rows[0].programme_id;
+      if (!(await hasActiveTeacherProgrammeAssignment(teacher.id, programmeId))) {
+        return jsonResponse(403, { error: "You can only submit materials for an assigned course." });
+      }
     } else {
       if (!isUuid(programmeId)) return jsonResponse(400, { error: "Choose a valid course." });
       const programme = await pool.query("SELECT 1 FROM tgf_programmes WHERE id = $1", [programmeId]);
@@ -5768,10 +5777,17 @@ function serializeCourseSubmission(row: CourseSubmissionRow, includeGenerationDe
   };
 }
 
-async function listTeacherCourseSubmissions(teacher: UserSessionRow): Promise<Response> {
+async function listTeacherCourseSubmissions(
+  teacher: UserSessionRow,
+  programmeId: string | null = null,
+): Promise<Response> {
   try {
     await ensureSchema();
     await expireCourseSubmissionUploads();
+    if (programmeId &&
+        !(await hasActiveTeacherProgrammeAssignment(teacher.id, programmeId))) {
+      return jsonResponse(403, { error: "You can only view submissions for an assigned course." });
+    }
     const result = await pool.query<CourseSubmissionRow>(
       `SELECT submission.id, submission.programme_id, programme.title AS programme_title,
               submission.teacher_id, teacher.full_name AS teacher_name, submission.title,
@@ -5784,8 +5800,13 @@ async function listTeacherCourseSubmissions(teacher: UserSessionRow): Promise<Re
        JOIN tgf_programmes programme ON programme.id = submission.programme_id
        JOIN tgf_users teacher ON teacher.id = submission.teacher_id
        WHERE submission.teacher_id = $1
+         AND ($2::uuid IS NULL OR submission.programme_id = $2)
+         AND EXISTS (
+           SELECT 1 FROM tgf_programme_teachers assigned
+           WHERE assigned.teacher_id = $1 AND assigned.programme_id = submission.programme_id
+         )
        ORDER BY submission.submitted_at DESC LIMIT 50`,
-      [teacher.id],
+      [teacher.id, programmeId],
     );
     return jsonResponse(200, result.rows.map((row) => serializeCourseSubmission(row)));
   } catch (error) {
@@ -5797,10 +5818,36 @@ async function listTeacherCourseSubmissions(teacher: UserSessionRow): Promise<Re
 async function listTeacherProgrammes(teacherId: string): Promise<Response> {
   try {
     await ensureSchema();
-    const result = await pool.query<{ id: string; title: string }>(
-      `SELECT programme.id, programme.title
+    const result = await pool.query<{
+      id: string;
+      title: string;
+      content_status: string;
+      admin_feedback: string;
+    }>(
+      `SELECT programme.id, programme.title,
+              CASE
+                WHEN latest.review_status = 'generating' THEN 'preparing'
+                WHEN latest.review_status IN ('pending', 'drafted') THEN 'pending'
+                WHEN latest.review_status = 'rejected' THEN 'rejected'
+                WHEN latest.review_status = 'approved' AND EXISTS (
+                  SELECT 1 FROM tgf_modules module WHERE module.programme_id = programme.id
+                ) THEN 'approved'
+                WHEN latest.review_status = 'approved' THEN 'preparing'
+                WHEN EXISTS (
+                  SELECT 1 FROM tgf_modules module WHERE module.programme_id = programme.id
+                ) THEN 'approved'
+                ELSE 'empty'
+              END AS content_status,
+              COALESCE(latest.admin_feedback, '') AS admin_feedback
        FROM tgf_programme_teachers assigned
        JOIN tgf_programmes programme ON programme.id = assigned.programme_id
+       LEFT JOIN LATERAL (
+         SELECT submission.review_status, submission.admin_feedback
+         FROM tgf_course_submissions submission
+         WHERE submission.programme_id = programme.id
+         ORDER BY submission.submitted_at DESC
+         LIMIT 1
+       ) latest ON TRUE
        WHERE assigned.teacher_id = $1 AND programme.is_active = TRUE
        ORDER BY programme.sort_order, lower(programme.title)`,
       [teacherId],
@@ -5808,6 +5855,8 @@ async function listTeacherProgrammes(teacherId: string): Promise<Response> {
     return jsonResponse(200, result.rows.map((programme) => ({
       id: programme.id,
       title: programme.title,
+      contentStatus: programme.content_status,
+      adminFeedback: programme.admin_feedback,
     })));
   } catch (error) {
     safeLogFailure("Teacher programme lookup", error);
@@ -5905,8 +5954,12 @@ async function createTeacherCourseUpload(
     const title = typeof body.title === "string"
       ? body.title.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim()
       : "";
+    const programmeId = typeof body.programmeId === "string" ? body.programmeId : "";
     if (title.length < 2 || title.length > 120) {
       return jsonResponse(400, { error: "Enter a course content title between 2 and 120 characters." });
+    }
+    if (!isUuid(programmeId)) {
+      return jsonResponse(400, { error: "Choose an assigned course before submitting content." });
     }
     const metadata = validateCourseUploadMetadata({
       filename: body.filename,
@@ -5925,19 +5978,9 @@ async function createTeacherCourseUpload(
     }
     await ensureSchema();
     await expireCourseSubmissionUploads();
-    const assignment = await pool.query<{ programme_id: string }>(
-      `SELECT assigned.programme_id
-       FROM tgf_programme_teachers assigned
-       JOIN tgf_programmes programme ON programme.id = assigned.programme_id
-       WHERE assigned.teacher_id = $1 AND programme.is_active = TRUE
-         AND programme.deleted_at IS NULL
-       ORDER BY programme.sort_order, lower(programme.title)
-       LIMIT 1`,
-      [teacher.id],
-    );
-    if (!assignment.rowCount) {
+    if (!(await hasActiveTeacherProgrammeAssignment(teacher.id, programmeId))) {
       return jsonResponse(403, {
-        error: "An active course must be assigned to your teaching account before submitting course content.",
+        error: "You can only submit course content for an assigned course.",
       });
     }
     const result = await pool.query<{ id: string }>(
@@ -5948,7 +5991,7 @@ async function createTeacherCourseUpload(
        RETURNING id`,
       [
         teacher.id,
-        assignment.rows[0].programme_id,
+        programmeId,
         title,
         metadata.upload.filename,
         metadata.upload.contentType,
@@ -5983,7 +6026,12 @@ async function getTeacherCourseUploadStatus(
     }>(
       `SELECT next_offset, file_size, status, submission_id
        FROM tgf_course_submission_upload_sessions
-       WHERE id = $1 AND teacher_id = $2`,
+       WHERE id = $1 AND teacher_id = $2
+         AND EXISTS (
+           SELECT 1 FROM tgf_programme_teachers assigned
+           WHERE assigned.teacher_id = $2
+             AND assigned.programme_id = tgf_course_submission_upload_sessions.programme_id
+         )`,
       [uploadId, teacher.id],
     );
     const session = result.rows[0];
@@ -6023,6 +6071,11 @@ async function cancelTeacherCourseUpload(
       `SELECT status, cloudinary_public_id
        FROM tgf_course_submission_upload_sessions
        WHERE id = $1 AND teacher_id = $2
+         AND EXISTS (
+           SELECT 1 FROM tgf_programme_teachers assigned
+           WHERE assigned.teacher_id = $2
+             AND assigned.programme_id = tgf_course_submission_upload_sessions.programme_id
+         )
        FOR UPDATE`,
       [uploadId, teacher.id],
     );
@@ -6204,6 +6257,11 @@ async function uploadTeacherCourseChunk(
               storage_offset::text, pending_chunk, status, submission_id
        FROM tgf_course_submission_upload_sessions
        WHERE id = $1 AND teacher_id = $2 AND expires_at > NOW()
+         AND EXISTS (
+           SELECT 1 FROM tgf_programme_teachers assigned
+           WHERE assigned.teacher_id = $2
+             AND assigned.programme_id = tgf_course_submission_upload_sessions.programme_id
+         )
        FOR UPDATE`,
       [uploadId, teacher.id],
     );
@@ -6418,7 +6476,13 @@ async function deleteTeacherCourseSubmission(
       review_status: string;
     }>(
       `SELECT cloudinary_public_id, content_type, review_status
-       FROM tgf_course_submissions WHERE id = $1 AND teacher_id = $2
+       FROM tgf_course_submissions
+       WHERE id = $1 AND teacher_id = $2
+         AND EXISTS (
+           SELECT 1 FROM tgf_programme_teachers assigned
+           WHERE assigned.teacher_id = $2
+             AND assigned.programme_id = tgf_course_submissions.programme_id
+         )
        FOR UPDATE`,
       [id, teacher.id],
     );
@@ -6436,7 +6500,14 @@ async function deleteTeacherCourseSubmission(
       return jsonResponse(503, { error: "The video could not be removed from secure storage. Please try again." });
     }
     const deleted = await client.query(
-      "DELETE FROM tgf_course_submissions WHERE id = $1 AND teacher_id = $2 RETURNING id",
+      `DELETE FROM tgf_course_submissions
+       WHERE id = $1 AND teacher_id = $2
+         AND EXISTS (
+           SELECT 1 FROM tgf_programme_teachers assigned
+           WHERE assigned.teacher_id = $2
+             AND assigned.programme_id = tgf_course_submissions.programme_id
+         )
+       RETURNING id`,
       [id, teacher.id],
     );
     if (!deleted.rowCount) {
@@ -7164,9 +7235,16 @@ async function reviewCourseCurriculum(
   }
 }
 
-async function listTeacherCapstones(teacherId: string): Promise<Response> {
+async function listTeacherCapstones(
+  teacherId: string,
+  programmeId: string | null = null,
+): Promise<Response> {
   try {
     await ensureSchema();
+    if (programmeId &&
+        !(await hasActiveTeacherProgrammeAssignment(teacherId, programmeId))) {
+      return jsonResponse(403, { error: "You can only view reviews for an assigned course." });
+    }
     const result = await pool.query(
       `SELECT submission.id, submission.module_id, module.title AS module_title,
               module.position, programme.id AS programme_id, programme.title AS programme_title,
@@ -7185,9 +7263,10 @@ async function listTeacherCapstones(teacherId: string): Promise<Response> {
          WHERE submission_id = submission.id ORDER BY uploaded_at LIMIT 1
        ) attachment ON TRUE
        WHERE submission.review_status IN ('submitted', 'changes_requested', 'approved')
+         AND ($2::uuid IS NULL OR programme.id = $2)
        ORDER BY CASE submission.review_status WHEN 'submitted' THEN 0 ELSE 1 END,
                 submission.submitted_at DESC LIMIT 100`,
-      [teacherId],
+      [teacherId, programmeId],
     );
     return jsonResponse(200, result.rows.map((row) => ({
       id: row.id,
@@ -7213,9 +7292,16 @@ async function listTeacherCapstones(teacherId: string): Promise<Response> {
   }
 }
 
-async function listTeacherDailyAnswers(teacherId: string): Promise<Response> {
+async function listTeacherDailyAnswers(
+  teacherId: string,
+  programmeId: string | null = null,
+): Promise<Response> {
   try {
     await ensureSchema();
+    if (programmeId &&
+        !(await hasActiveTeacherProgrammeAssignment(teacherId, programmeId))) {
+      return jsonResponse(403, { error: "You can only view reviews for an assigned course." });
+    }
     const result = await pool.query(
       `WITH latest AS (
          SELECT DISTINCT ON (module_id, user_id, week_number, day_number)
@@ -7225,6 +7311,7 @@ async function listTeacherDailyAnswers(teacherId: string): Promise<Response> {
          ORDER BY module_id, user_id, week_number, day_number, submission_number DESC
        )
        SELECT submission.id, submission.module_id, module.title AS module_title,
+              programme.id AS programme_id,
               module.position, programme.title AS programme_title,
               learner.full_name AS learner_name, submission.week_number, submission.day_number,
               submission.submission_number, submission.response_text, submission.review_status,
@@ -7236,13 +7323,15 @@ async function listTeacherDailyAnswers(teacherId: string): Promise<Response> {
          ON assigned.programme_id = programme.id AND assigned.teacher_id = $1
        JOIN tgf_users learner ON learner.id = submission.user_id
        WHERE submission.review_status IN ('submitted', 'changes_requested', 'approved')
+         AND ($2::uuid IS NULL OR programme.id = $2)
        ORDER BY CASE submission.review_status WHEN 'submitted' THEN 0 ELSE 1 END,
                 submission.submitted_at DESC LIMIT 200`,
-      [teacherId],
+      [teacherId, programmeId],
     );
     return jsonResponse(200, result.rows.map((row) => ({
       id: row.id,
       moduleId: row.module_id,
+      programmeId: row.programme_id,
       moduleTitle: row.module_title,
       modulePosition: row.position,
       programmeTitle: row.programme_title,
@@ -7777,9 +7866,16 @@ async function reviewTeacherCapstone(
   }
 }
 
-async function listTeacherModules(teacher: UserSessionRow): Promise<Response> {
+async function listTeacherModules(
+  teacher: UserSessionRow,
+  programmeId: string | null = null,
+): Promise<Response> {
   try {
     await ensureSchema();
+    if (teacher.role === "teacher" && programmeId &&
+        !(await hasActiveTeacherProgrammeAssignment(teacher.id, programmeId))) {
+      return jsonResponse(403, { error: "You can only view modules for an assigned course." });
+    }
     const result = await pool.query<ModuleRow>(
       `SELECT m.id, m.programme_id, p.title AS programme_title, m.title, m.description,
               m.lesson_content, m.meeting_url, m.position, m.is_released
@@ -7790,13 +7886,11 @@ async function listTeacherModules(teacher: UserSessionRow): Promise<Response> {
          $2::boolean OR EXISTS (
            SELECT 1 FROM tgf_programme_teachers assigned
            WHERE assigned.programme_id = m.programme_id AND assigned.teacher_id = $1
-         ) OR EXISTS (
-           SELECT 1 FROM tgf_live_classes l
-           WHERE l.module_id = m.id AND l.teacher_id = $1 AND l.is_active = TRUE
          )
        )
+         AND ($3::uuid IS NULL OR m.programme_id = $3)
        ORDER BY p.sort_order, m.position`,
-      [teacher.id, teacher.role === "administrator"],
+      [teacher.id, teacher.role === "administrator", programmeId],
     );
     const weeksByModule = await getModuleWeeks(result.rows.map((module) => module.id));
     return jsonResponse(200, result.rows.map((module) =>
@@ -7808,9 +7902,16 @@ async function listTeacherModules(teacher: UserSessionRow): Promise<Response> {
   }
 }
 
-async function listTeacherClasses(teacherId: string): Promise<Response> {
+async function listTeacherClasses(
+  teacher: UserSessionRow,
+  programmeId: string | null = null,
+): Promise<Response> {
   try {
     await ensureSchema();
+    if (teacher.role === "teacher" && programmeId &&
+        !(await hasActiveTeacherProgrammeAssignment(teacher.id, programmeId))) {
+      return jsonResponse(403, { error: "You can only view live classes for an assigned course." });
+    }
     const result = await pool.query<LiveClassRow>(
       `SELECT l.id, l.teacher_id, t.full_name AS teacher_name,
               t.teacher_title, t.teacher_biography, t.teacher_qualifications,
@@ -7824,11 +7925,16 @@ async function listTeacherClasses(teacherId: string): Promise<Response> {
        JOIN tgf_programmes p ON p.id = m.programme_id
        JOIN tgf_users t ON t.id = l.teacher_id
        LEFT JOIN tgf_locations location ON location.id = l.location_id
-       WHERE l.teacher_id = $1 AND l.deleted_at IS NULL
+       WHERE ($2::boolean OR l.teacher_id = $1) AND l.deleted_at IS NULL
+         AND ($3::uuid IS NULL OR p.id = $3)
+         AND ($2::boolean OR EXISTS (
+           SELECT 1 FROM tgf_programme_teachers assigned
+           WHERE assigned.programme_id = p.id AND assigned.teacher_id = $1
+         ))
          AND (l.is_active = TRUE OR l.approval_status = 'rejected')
          AND (l.starts_at >= NOW() - INTERVAL '2 hours' OR l.approval_status = 'rejected')
        ORDER BY l.starts_at LIMIT 50`,
-      [teacherId],
+      [teacher.id, teacher.role === "administrator", programmeId],
     );
     return jsonResponse(200, result.rows.map(serializeLiveClass));
   } catch (error) {
@@ -7930,13 +8036,8 @@ async function listAdminTeacherProfiles(): Promise<Response> {
               COALESCE(array_agg(DISTINCT p.title) FILTER (WHERE p.id IS NOT NULL), ARRAY[]::text[])
                 AS assigned_programmes
        FROM tgf_users t
-       LEFT JOIN tgf_live_classes l
-         ON l.teacher_id = t.id AND l.is_active = TRUE AND l.deleted_at IS NULL
-            AND l.approval_status = 'approved'
-       LEFT JOIN tgf_modules m ON m.id = l.module_id
        LEFT JOIN tgf_programme_teachers assigned ON assigned.teacher_id = t.id
-       LEFT JOIN tgf_programmes p
-         ON (p.id = m.programme_id OR p.id = assigned.programme_id) AND p.is_active = TRUE
+       LEFT JOIN tgf_programmes p ON p.id = assigned.programme_id AND p.is_active = TRUE
        WHERE t.role = 'teacher' AND t.account_status = 'active' AND t.is_frozen = FALSE
        GROUP BY t.id
        ORDER BY lower(t.full_name), lower(t.email)`,
@@ -7969,8 +8070,21 @@ async function listAdminProgrammeTeachers(): Promise<Response> {
          WHERE role = 'teacher' AND account_status = 'active' AND is_frozen = FALSE
          ORDER BY lower(full_name), lower(email)`,
       ),
-      pool.query<{ programme_id: string; teacher_id: string }>(
-        "SELECT programme_id, teacher_id FROM tgf_programme_teachers",
+      pool.query<{
+        programme_id: string;
+        teacher_id: string;
+        teacher_name: string | null;
+        learner_count: number;
+      }>(
+        `SELECT assigned.programme_id, assigned.teacher_id,
+                teacher.full_name AS teacher_name,
+                COUNT(DISTINCT enrollment.user_id)::integer AS learner_count
+         FROM tgf_programme_teachers assigned
+         LEFT JOIN tgf_users teacher ON teacher.id = assigned.teacher_id
+         LEFT JOIN tgf_enrollments enrollment
+           ON enrollment.programme_id = assigned.programme_id
+          AND enrollment.approval_status = 'approved'
+         GROUP BY assigned.programme_id, assigned.teacher_id, teacher.full_name`,
       ),
     ]);
     return jsonResponse(200, {
@@ -7982,6 +8096,8 @@ async function listAdminProgrammeTeachers(): Promise<Response> {
       assignments: assignments.rows.map((assignment) => ({
         programmeId: assignment.programme_id,
         teacherId: assignment.teacher_id,
+        teacherName: assignment.teacher_name || "",
+        learnerCount: Number(assignment.learner_count || 0),
       })),
     });
   } catch (error) {
@@ -8137,6 +8253,14 @@ async function updateTeacherClass(
       const result = await client.query<{ title: string }>(
         `UPDATE tgf_live_classes SET is_active = FALSE, updated_at = NOW()
          WHERE id = $1 AND teacher_id = $2 AND deleted_at IS NULL
+           AND EXISTS (
+             SELECT 1
+             FROM tgf_modules module
+             JOIN tgf_programme_teachers assigned
+               ON assigned.programme_id = module.programme_id
+              AND assigned.teacher_id = $2
+             WHERE module.id = tgf_live_classes.module_id
+           )
          RETURNING title`,
         [classId, teacherId],
       );
@@ -9241,7 +9365,7 @@ async function handleRequest(request: Request): Promise<Response> {
       if (!teacher) {
         return jsonResponse(403, { error: "Teacher access is required." });
       }
-      return listTeacherModules(teacher);
+      return listTeacherModules(teacher, new URL(request.url).searchParams.get("programmeId"));
     } catch (error) {
       safeLogFailure("Teacher access check", error);
       return jsonResponse(503, { error: "Your teacher access could not be verified." });
@@ -9256,7 +9380,7 @@ async function handleRequest(request: Request): Promise<Response> {
       const teacher = await requireTeacher(request);
       if (!teacher) return jsonResponse(403, { error: "Teacher access is required." });
       return request.method === "GET"
-        ? listTeacherMaterials(teacher)
+        ? listTeacherMaterials(teacher, new URL(request.url).searchParams.get("programmeId"))
         : submitLearningMaterial(request, teacher);
     } catch (error) {
       safeLogFailure("Teacher materials access check", error);
@@ -9314,7 +9438,12 @@ async function handleRequest(request: Request): Promise<Response> {
       if (!teacher || teacher.role !== "teacher") {
         return jsonResponse(403, { error: "Teacher access is required." });
       }
-      if (request.method === "GET") return listTeacherCourseSubmissions(teacher);
+      if (request.method === "GET") {
+        return listTeacherCourseSubmissions(
+          teacher,
+          new URL(request.url).searchParams.get("programmeId"),
+        );
+      }
       return deleteTeacherCourseSubmission(request, teacher);
     } catch (error) {
       safeLogFailure("Teacher course submission access check", error);
@@ -9347,7 +9476,10 @@ async function handleRequest(request: Request): Promise<Response> {
       if (!teacher || teacher.role !== "teacher") {
         return jsonResponse(403, { error: "Teacher access is required." });
       }
-      return listTeacherCapstones(teacher.id);
+      return listTeacherCapstones(
+        teacher.id,
+        new URL(request.url).searchParams.get("programmeId"),
+      );
     } catch (error) {
       safeLogFailure("Teacher capstone access check", error);
       return jsonResponse(503, { error: "Your teaching access could not be verified." });
@@ -9360,7 +9492,10 @@ async function handleRequest(request: Request): Promise<Response> {
       if (!teacher || teacher.role !== "teacher") {
         return jsonResponse(403, { error: "Teacher access is required." });
       }
-      return listTeacherDailyAnswers(teacher.id);
+      return listTeacherDailyAnswers(
+        teacher.id,
+        new URL(request.url).searchParams.get("programmeId"),
+      );
     } catch (error) {
       safeLogFailure("Teacher daily answer access check", error);
       return jsonResponse(503, { error: "Your teaching access could not be verified." });
@@ -9455,7 +9590,10 @@ async function handleRequest(request: Request): Promise<Response> {
     try {
       const teacher = await requireTeacher(request);
       if (!teacher) return jsonResponse(403, { error: "Teacher access is required." });
-      return listTeacherClasses(teacher.id);
+      return listTeacherClasses(
+        teacher,
+        new URL(request.url).searchParams.get("programmeId"),
+      );
     } catch (error) {
       safeLogFailure("Teacher live-class access check", error);
       return jsonResponse(503, { error: "Your teacher access could not be verified." });

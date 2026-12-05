@@ -1447,6 +1447,19 @@ async function loadProgrammes() {
 
 async function saveProgrammeTeacher(programme, select, button) {
   const teacherId = select.value;
+  const existingAssignment = programmeTeacherAssignments.find((item) =>
+    item.programmeId === programme.id);
+  const changingAssignedTeacher = Boolean(existingAssignment?.teacherId &&
+    existingAssignment.teacherId !== teacherId);
+  if (changingAssignedTeacher && existingAssignment.learnerCount > 0) {
+    const confirmed = await window.tgfDialogs.confirm(
+      `This course has ${existingAssignment.learnerCount} enrolled learner${existingAssignment.learnerCount === 1 ? "" : "s"}. Removing or changing the assignment will revoke the current teacher's management access, but course content and learner enrollments will be kept. Continue?`,
+    );
+    if (!confirmed) {
+      select.value = existingAssignment.teacherId;
+      return;
+    }
+  }
   button.disabled = true;
   try {
     await requestJson("/api/admin/programme-teachers", {
@@ -3625,8 +3638,8 @@ function renderAdminTeacherProfiles() {
       makeTag("p", "admin-location-subtitle", profile.biography || "No biography provided."),
       makeTag("p", "admin-location-subtitle", profile.qualifications || "No qualifications provided."),
       makeTag("p", "admin-location-subtitle", profile.assignedProgrammes.length
-        ? `Tutor assigned to: ${profile.assignedProgrammes.join(", ")}`
-        : "No approved class assignments yet."),
+        ? `Courses assigned: ${profile.assignedProgrammes.join(", ")}`
+        : "No courses assigned yet."),
       makeTag("span", profile.isVisible ? "visibility-badge" : "visibility-badge is-hidden",
         profile.isVisible ? "Visible to learners" : "Hidden from learners"),
     );

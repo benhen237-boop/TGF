@@ -5,7 +5,8 @@ export function calculateAttendancePercent(classesAttended, classesHeld) {
   return classesHeld ? (classesAttended * 100) / classesHeld : 0;
 }
 
-export async function listWeeklyLiveAttendance(pool, account) {
+/** @param {string | null} [programmeId=null] */
+export async function listWeeklyLiveAttendance(pool, account, programmeId = null) {
   const weekShiftDays = (8 - ATTENDANCE_WEEK_START_ISO_DAY) % 7;
   const accountId = account.role === "administrator" ? null : account.id;
   const result = await pool.query(
@@ -42,14 +43,19 @@ export async function listWeeklyLiveAttendance(pool, account) {
        AND student.is_frozen = FALSE
      LEFT JOIN tgf_live_session_attendance attendance
        ON attendance.session_id = class.id AND attendance.user_id = student.id
-     WHERE ($1 = 'administrator' OR
+     WHERE ($3::uuid IS NULL OR class.programme_id = $3)
+       AND ($1 <> 'teacher' OR EXISTS (
+         SELECT 1 FROM tgf_programme_teachers assigned
+         WHERE assigned.teacher_id = $2 AND assigned.programme_id = class.programme_id
+       ))
+       AND ($1 = 'administrator' OR
        ($1 = 'teacher' AND class.teacher_id = $2) OR
        ($1 = 'learner' AND student.id = $2))
      GROUP BY programme.id, programme.title, class.teacher_id, teacher.full_name,
               student.id, student.full_name, class.week_start
      ORDER BY class.week_start DESC, programme.title, student.full_name
      LIMIT 5000`,
-    [account.role, accountId],
+    [account.role, accountId, programmeId],
   );
   return result.rows.map((row) => {
     const classesHeld = Number(row.classes_held);
