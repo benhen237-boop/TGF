@@ -25,6 +25,7 @@ import {
   SITE_SETTING_DEFAULTS,
   validateSiteSettings,
 } from "../../../server/site-settings.js";
+  getEnrollmentDueDate,
 import {
   getBoardGroups,
   getNextInstallmentPayment,
@@ -2611,13 +2612,14 @@ async function saveProgrammePaymentPlan(
         await client.query(
           `INSERT INTO tgf_programme_payment_plan_version_installments
              (plan_version_id, sequence_number, label, amount, payment_category,
-              window_start_date, window_end_date)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+              due_days_after_enrollment, window_start_date, window_end_date)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
           [
             version.rows[0].id,
             installment.sequenceNumber,
             installment.label,
             installment.amount,
+            installment.dueDaysAfterEnrollment,
             installment.paymentCategory,
             installment.windowStartDate,
             installment.windowEndDate,
@@ -3008,8 +3010,7 @@ async function listStudentCourses(userId: string): Promise<Response> {
               windowEndDate: installment.window_end_date,
               paymentCategory: installment.payment_category,
               dueAt: installment.due_days_after_enrollment !== null && programme.enrolled_at
-                ? new Date(new Date(programme.enrolled_at).getTime() +
-                  installment.due_days_after_enrollment * 24 * 60 * 60 * 1000).toISOString()
+                ? getEnrollmentDueAt(programme.enrolled_at, installment.due_days_after_enrollment)
                 : null,
             })),
             amountPaid: Number(programme.amount_paid),
@@ -3135,8 +3136,7 @@ async function listStudentCourses(userId: string): Promise<Response> {
             windowEndDate: installment.window_end_date,
             paymentCategory: installment.payment_category,
             dueAt: installment.due_days_after_enrollment !== null && programme.enrolled_at
-              ? new Date(new Date(programme.enrolled_at).getTime() +
-                installment.due_days_after_enrollment * 24 * 60 * 60 * 1000).toISOString()
+              ? getEnrollmentDueAt(programme.enrolled_at, installment.due_days_after_enrollment)
               : null,
           })),
           amountPaid: Number(programme.amount_paid),
@@ -3179,6 +3179,11 @@ function getCurrentDateInDouala(): string {
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
   return `${values.year}-${values.month}-${values.day}`;
 }
+function getEnrollmentDueAt(enrolledAt: Date | string, dueDaysAfterEnrollment: number): string | null {
+  const dueDate = getEnrollmentDueDate(enrolledAt, dueDaysAfterEnrollment);
+  return dueDate ? new Date(`${dueDate}T12:00:00+01:00`).toISOString() : null;
+}
+
 
 function cloudinaryParameterSignature(parameters: Record<string, string>): string {
   const apiSecret = process.env.CLOUDINARY_API_SECRET;
@@ -4154,8 +4159,9 @@ async function submitStudentPayment(request: Request, userId: string): Promise<R
       const enrollment = await client.query<{
         total_fee: string;
         plan_version_id: string;
+        enrolled_at: Date;
       }>(
-        `SELECT version.total_fee::text, version.id AS plan_version_id
+        `SELECT version.total_fee::text, version.id AS plan_version_id, e.enrolled_at
          FROM tgf_enrollments e
          JOIN tgf_programme_payment_plan_versions version
            ON version.id = e.payment_plan_version_id
@@ -4189,6 +4195,7 @@ async function submitStudentPayment(request: Request, userId: string): Promise<R
         sequence_number: number;
         amount: string;
         label: string;
+        due_days_after_enrollment: number | null;
         window_start_date: string | null;
       }>(
         `SELECT sequence_number, amount::text, label, window_start_date::text
@@ -4223,13 +4230,24 @@ async function submitStudentPayment(request: Request, userId: string): Promise<R
         uploaded = null;
         return jsonResponse(409, { error: "The selected payment is no longer available. Refresh and try again." });
       }
-      if (selectedPayment.window_start_date &&
-          getCurrentDateInDouala() < selectedPayment.window_start_date) {
+      const paymentOpensDate = selectedPayment.due_days_after_enrollment === null
+        ? selectedPayment.window_start_date
+        : getEnrollmentDueDate(
+            enrollment.rows[0].enrolled_at,
+            selectedPayment.due_days_after_enrollment,
+          );
+      if (!paymentOpensDate) {
+        await client.query("ROLLBACK");
+        await destroyPrivateCloudinaryAsset(uploaded.publicId);
+        uploaded = null;
+        return jsonResponse(503, { error: "The scheduled payment due date could not be calculated." });
+      }
+      if (paymentOpensDate && getCurrentDateInDouala() < paymentOpensDate) {
         await client.query("ROLLBACK");
         await destroyPrivateCloudinaryAsset(uploaded.publicId);
         uploaded = null;
         return jsonResponse(409, {
-          error: "This payment window has not opened yet. You can submit evidence from its start date.",
+          error: `This scheduled payment is not available until ${paymentOpensDate}.`,
         });
       }
       const remaining = Number(enrollment.rows[0].total_fee) -
@@ -4535,8 +4553,7 @@ async function listPaymentManagement(): Promise<Response> {
         windowEndDate: installment.window_end_date,
         paymentCategory: installment.payment_category,
         dueAt: installment.due_days_after_enrollment !== null
-          ? new Date(new Date(row.enrolled_at).getTime() +
-            installment.due_days_after_enrollment * 24 * 60 * 60 * 1000).toISOString()
+          ? getEnrollmentDueAt(row.enrolled_at, installment.due_days_after_enrollment)
           : null,
       }));
       return {
@@ -4611,8 +4628,12 @@ async function recordAdminPayment(request: Request, enrollmentId: string, admini
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
-      const enrollment = await client.query<{ total_fee: string; plan_version_id: string }>(
-        `SELECT version.total_fee::text, version.id AS plan_version_id
+      const enrollment = await client.query<{
+        total_fee: string;
+        plan_version_id: string;
+        enrolled_at: Date;
+      }>(
+        `SELECT version.total_fee::text, version.id AS plan_version_id, e.enrolled_at
          FROM tgf_enrollments e
          JOIN tgf_programme_payment_plan_versions version
            ON version.id = e.payment_plan_version_id
@@ -4646,10 +4667,11 @@ async function recordAdminPayment(request: Request, enrollmentId: string, admini
         amount: string;
         payment_category: string;
         label: string;
+        due_days_after_enrollment: number | null;
         window_start_date: string | null;
       }>(
         `SELECT sequence_number, amount::text, payment_category, label,
-                window_start_date::text
+                due_days_after_enrollment, window_start_date::text
          FROM tgf_programme_payment_plan_version_installments
          WHERE plan_version_id = $1
          ORDER BY sequence_number`,
@@ -4674,10 +4696,19 @@ async function recordAdminPayment(request: Request, enrollmentId: string, admini
           error: "Choose the next unpaid payment category and its exact scheduled amount.",
         });
       }
-      if (selectedInstallment.window_start_date &&
-          getCurrentDateInDouala() < selectedInstallment.window_start_date) {
+      const paymentOpensDate = selectedInstallment.due_days_after_enrollment === null
+        ? selectedInstallment.window_start_date
+        : getEnrollmentDueDate(
+            enrollment.rows[0].enrolled_at,
+            selectedInstallment.due_days_after_enrollment,
+          );
+      if (!paymentOpensDate) {
         await client.query("ROLLBACK");
-        return jsonResponse(409, { error: "This payment window has not opened yet." });
+        return jsonResponse(503, { error: "The scheduled payment due date could not be calculated." });
+      }
+      if (paymentOpensDate && getCurrentDateInDouala() < paymentOpensDate) {
+        await client.query("ROLLBACK");
+        return jsonResponse(409, { error: `This scheduled payment is not available until ${paymentOpensDate}.` });
       }
 
       await client.query(

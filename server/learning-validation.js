@@ -47,6 +47,32 @@ function validDateOnly(value) {
   return date.toISOString().slice(0, 10) === value;
 }
 
+export function getEnrollmentDueDate(enrolledAt, dueDaysAfterEnrollment) {
+  if (!(enrolledAt instanceof Date) && typeof enrolledAt !== "string") return null;
+  const enrollmentDate = enrolledAt instanceof Date ? enrolledAt : new Date(enrolledAt);
+  if (!Number.isFinite(enrollmentDate.getTime()) ||
+      !Number.isSafeInteger(dueDaysAfterEnrollment) ||
+      dueDaysAfterEnrollment < 0 ||
+      dueDaysAfterEnrollment > 3650) {
+    return null;
+  }
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Africa/Douala",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(enrollmentDate);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  const dueDate = new Date(0);
+  dueDate.setUTCHours(0, 0, 0, 0);
+  dueDate.setUTCFullYear(
+    Number(values.year),
+    Number(values.month) - 1,
+    Number(values.day) + dueDaysAfterEnrollment,
+  );
+  return Number.isFinite(dueDate.getTime()) ? dueDate.toISOString().slice(0, 10) : null;
+}
+
 export function getBoardGroups() {
   return [...boardGroups];
 }
@@ -139,7 +165,9 @@ export function validateProgrammePaymentPlan(value, registrationFee = 0) {
   const installments = [];
   let amountTotal = 0;
   let previousWindowEnd = "";
+  let previousDueDays = -1;
   let registrationInstallmentSeen = false;
+  let timingMode = "";
   for (const [index, item] of value.installments.entries()) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
       return { error: "Enter valid payment interval details." };
@@ -150,12 +178,34 @@ export function validateProgrammePaymentPlan(value, registrationFee = 0) {
         amountTotal > Number.MAX_SAFE_INTEGER - item.amount) {
       return { error: "Enter valid payment interval amounts." };
     }
-    const windowStartDate = item.windowStartDate;
-    const windowEndDate = item.windowEndDate;
-    if (!validDateOnly(windowStartDate) || !validDateOnly(windowEndDate) ||
-        windowEndDate < windowStartDate ||
-        (previousWindowEnd && windowStartDate <= previousWindowEnd)) {
-      return { error: "Enter valid, non-overlapping payment date windows in chronological order." };
+    const hasDueDays = item.dueDaysAfterEnrollment !== undefined &&
+      item.dueDaysAfterEnrollment !== null;
+    const hasDateWindow = item.windowStartDate !== undefined ||
+      item.windowEndDate !== undefined;
+    const installmentTimingMode = hasDueDays ? "relative" : "window";
+    if (hasDueDays === hasDateWindow ||
+        (timingMode && timingMode !== installmentTimingMode)) {
+      return { error: "Choose either enrollment-relative due days or date windows for the full schedule." };
+    }
+    timingMode = installmentTimingMode;
+    const dueDaysAfterEnrollment = hasDueDays ? item.dueDaysAfterEnrollment : null;
+    const windowStartDate = hasDateWindow ? item.windowStartDate : null;
+    const windowEndDate = hasDateWindow ? item.windowEndDate : null;
+    if (hasDueDays) {
+      if (!Number.isSafeInteger(dueDaysAfterEnrollment) ||
+          dueDaysAfterEnrollment < 0 ||
+          dueDaysAfterEnrollment > 3650 ||
+          dueDaysAfterEnrollment < previousDueDays) {
+        return { error: "Enter whole-number due days in chronological order, from 0 to 3650 days after enrollment." };
+      }
+      previousDueDays = dueDaysAfterEnrollment;
+    } else {
+      if (!validDateOnly(windowStartDate) || !validDateOnly(windowEndDate) ||
+          windowEndDate < windowStartDate ||
+          (previousWindowEnd && windowStartDate <= previousWindowEnd)) {
+        return { error: "Enter valid, non-overlapping payment date windows in chronological order." };
+      }
+      previousWindowEnd = windowEndDate;
     }
     const paymentCategory = item.paymentCategory === undefined
       ? "installment"
@@ -165,17 +215,17 @@ export function validateProgrammePaymentPlan(value, registrationFee = 0) {
     }
     if (paymentCategory === "registration") {
       if (registrationInstallmentSeen || index !== 0 || item.amount !== registrationFee ||
-          !windowStartDate || !windowEndDate) {
+          (hasDueDays && dueDaysAfterEnrollment !== 0)) {
         return { error: "The registration payment must be first and match the registration fee." };
       }
       registrationInstallmentSeen = true;
     }
     amountTotal += item.amount;
-    previousWindowEnd = windowEndDate;
     installments.push({
       sequenceNumber: index + 1,
       label: label.value,
       amount: item.amount,
+      dueDaysAfterEnrollment,
       windowStartDate,
       windowEndDate,
       paymentCategory,

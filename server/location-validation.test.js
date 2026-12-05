@@ -24,6 +24,7 @@ import {
   validateSiteSettings,
 } from "./site-settings.js";
 import {
+  getEnrollmentDueDate,
   getBoardGroups,
   getNextInstallmentPayment,
   validateBoardMember,
@@ -481,6 +482,87 @@ test("validates registration followed by three installments", () => {
       ...plan.paymentPlan.installments.slice(1),
     ],
   }, 5000).error);
+});
+
+test("validates 2-4 enrollment-relative installments with ordered 30-day defaults", () => {
+  for (const count of [2, 3, 4]) {
+    const balance = count * 1000 + 1;
+    const base = Math.floor(balance / count);
+    const remainder = balance % count;
+    const installments = [
+      {
+        label: "Registration fee",
+        paymentCategory: "registration",
+        amount: 500,
+        dueDaysAfterEnrollment: 0,
+      },
+      ...Array.from({ length: count }, (_, index) => ({
+        label: `Installment ${index + 1}`,
+        paymentCategory: "installment",
+        amount: base + (index < remainder ? 1 : 0),
+        dueDaysAfterEnrollment: (index + 1) * 30,
+      })),
+    ];
+    const result = validateProgrammePaymentPlan({
+      totalFee: balance + 500,
+      paymentInstructions: "",
+      installments,
+    }, 500);
+    assert.equal(result.error, undefined);
+    assert.equal(result.paymentPlan.installments.length, count + 1);
+    assert.equal(
+      result.paymentPlan.installments.reduce((sum, item) => sum + item.amount, 0),
+      balance + 500,
+    );
+  }
+});
+
+test("validates enrollment-relative due-day order and keeps timing modes separate", () => {
+  const plan = {
+    totalFee: 2000,
+    paymentInstructions: "",
+    installments: [
+      { label: "First installment", amount: 1000, dueDaysAfterEnrollment: 30 },
+      { label: "Second installment", amount: 1000, dueDaysAfterEnrollment: 60 },
+    ],
+  };
+  assert.equal(validateProgrammePaymentPlan(plan).paymentPlan.installments.length, 2);
+  assert.ok(validateProgrammePaymentPlan({
+    ...plan,
+    installments: [
+      plan.installments[0],
+      { ...plan.installments[1], dueDaysAfterEnrollment: 29 },
+    ],
+  }).error);
+  assert.ok(validateProgrammePaymentPlan({
+    ...plan,
+    installments: [
+      plan.installments[0],
+      { ...plan.installments[1], dueDaysAfterEnrollment: 3651 },
+    ],
+  }).error);
+  assert.ok(validateProgrammePaymentPlan({
+    ...plan,
+    installments: [
+      plan.installments[0],
+      {
+        label: "Second installment",
+        amount: 1000,
+        dueDaysAfterEnrollment: 60,
+        windowStartDate: "2025-03-01",
+        windowEndDate: "2025-03-31",
+      },
+    ],
+  }).error);
+});
+
+test("calculates due dates from the enrollment day in Africa/Douala", () => {
+  assert.equal(
+    getEnrollmentDueDate("2025-01-01T23:30:00.000Z", 30),
+    "2025-02-01",
+  );
+  assert.equal(getEnrollmentDueDate("2025-01-01T23:30:00.000Z", 0), "2025-01-02");
+  assert.equal(getEnrollmentDueDate("invalid", 30), null);
 });
 
 test("calculates the next unpaid installment and its remaining amount", () => {

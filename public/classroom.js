@@ -246,6 +246,19 @@ function getDoualaToday() {
   return `${values.year}-${values.month}-${values.day}`;
 }
 
+function getInstallmentAvailableDate(installment) {
+  if (installment.windowStartDate) return installment.windowStartDate;
+  if (!installment.dueAt) return "";
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Africa/Douala",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(installment.dueAt));
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
 function formatDoualaDate(value) {
   if (!value) return "";
   const date = new Date(`${value}T12:00:00+01:00`);
@@ -798,8 +811,8 @@ async function loadStudentCourses(programmesSnapshot) {
           };
         });
         const nextInstallment = paymentOptions.find((installment) => installment.amountDue > 0);
-        const nextPaymentWindowNotOpen = Boolean(nextInstallment?.windowStartDate) &&
-          getDoualaToday() < nextInstallment.windowStartDate;
+        const nextPaymentWindowNotOpen = Boolean(nextInstallment) &&
+          getInstallmentAvailableDate(nextInstallment) > getDoualaToday();
         if (paymentOptions.length) {
           const scheduleSection = node("div", "student-fee-schedule");
           const scheduleHeading = node("div", "student-fee-schedule-heading");
@@ -811,6 +824,7 @@ async function loadStudentCourses(programmesSnapshot) {
           for (const installment of paymentOptions) {
             const windowStart = installment.windowStartDate || "";
             const windowEnd = installment.windowEndDate || "";
+            const availableDate = getInstallmentAvailableDate(installment);
             const dueDate = installment.dueAt
               ? new Intl.DateTimeFormat("en-CM", {
                   dateStyle: "medium",
@@ -820,7 +834,7 @@ async function loadStudentCourses(programmesSnapshot) {
             const dateWindow = windowStart && windowEnd
               ? `Inclusive window: ${formatDoualaDate(windowStart)} – ${formatDoualaDate(windowEnd)} (Africa/Douala)`
               : `Due ${dueDate}`;
-            const windowNotOpen = Boolean(windowStart) && getDoualaToday() < windowStart;
+            const windowNotOpen = Boolean(availableDate) && getDoualaToday() < availableDate;
             const windowExpired = Boolean(windowEnd) && getDoualaToday() > windowEnd;
             const status = installment.amountDue === 0
               ? "Paid"
@@ -828,7 +842,7 @@ async function loadStudentCourses(programmesSnapshot) {
                 ? "Awaiting review"
                 : installment.sequenceNumber === nextInstallment?.sequenceNumber
                   ? windowNotOpen
-                    ? `Opens ${formatDoualaDate(windowStart)}`
+                    ? `Opens ${formatDoualaDate(availableDate)}`
                     : windowExpired
                       ? `Overdue · ${formatXaf(installment.amountDue)}`
                       : `Next · ${formatXaf(installment.amountDue)}`
@@ -881,7 +895,8 @@ async function loadStudentCourses(programmesSnapshot) {
                 : "Date to be confirmed";
               const windowStart = installment.windowStartDate || "";
               const windowEnd = installment.windowEndDate || "";
-              const windowNotOpen = Boolean(windowStart) && getDoualaToday() < windowStart;
+              const availableDate = getInstallmentAvailableDate(installment);
+              const windowNotOpen = Boolean(availableDate) && getDoualaToday() < availableDate;
               const dateLabel = windowStart && windowEnd
                 ? `${formatDoualaDate(windowStart)}–${formatDoualaDate(windowEnd)} (Africa/Douala)`
                 : dueDate;
@@ -891,7 +906,7 @@ async function loadStudentCourses(programmesSnapshot) {
                   ? "Awaiting verification"
                   : installment.sequenceNumber === nextInstallment?.sequenceNumber
                     ? windowNotOpen
-                      ? `Opens ${formatDoualaDate(windowStart)}`
+                      ? `Opens ${formatDoualaDate(availableDate)}`
                       : "Next payment"
                     : "Available after the previous installment";
               const amountToShow = installment.amountDue || installment.amount;
@@ -917,7 +932,7 @@ async function loadStudentCourses(programmesSnapshot) {
               pendingReview
                 ? "Your submitted payment is being reviewed. You can choose the next scheduled payment after verification."
                 : nextPaymentWindowNotOpen
-                  ? `This payment window opens ${formatDoualaDate(nextInstallment.windowStartDate)}.`
+                  ? `This scheduled payment is available from ${formatDoualaDate(getInstallmentAvailableDate(nextInstallment))}.`
                   : "The next unpaid payment is selected automatically. Attach its payment evidence, then submit.",
             );
             const evidenceLabel = document.createElement("label");
