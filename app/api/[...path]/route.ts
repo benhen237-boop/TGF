@@ -97,6 +97,7 @@ import { recordingStorage } from "../../../server/recording-storage.js";
 import {
   assertCourseCanBePurged,
 } from "../../../server/course-trash.js";
+import { sortDailyAnswerSubmissions } from "../../../server/daily-answer-reviews.js";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -7794,19 +7795,20 @@ async function listTeacherDailyAnswers(
        JOIN tgf_programme_teachers assigned
          ON assigned.programme_id = programme.id AND assigned.teacher_id = $1
        JOIN tgf_users learner ON learner.id = submission.user_id
-       JOIN tgf_enrollments enrollment
-         ON enrollment.programme_id = programme.id
-        AND enrollment.user_id = submission.user_id
-        AND enrollment.approval_status = 'approved'
        LEFT JOIN tgf_module_weeks week
          ON week.module_id = submission.module_id
         AND week.week_number = submission.week_number
-       WHERE submission.review_status IN ('submitted', 'changes_requested', 'approved', 'superseded')
+       WHERE submission.review_status IN ('submitted', 'changes_requested', 'approved')
          AND ($2::uuid IS NULL OR programme.id = $2)
-       ORDER BY submission.submitted_at DESC LIMIT 600`,
+       ORDER BY CASE submission.review_status
+                  WHEN 'submitted' THEN 0
+                  WHEN 'changes_requested' THEN 1
+                  ELSE 2
+                END,
+                submission.submitted_at DESC`,
       [teacherId, programmeId],
     );
-    return jsonResponse(200, result.rows.map((row) => ({
+    const submissions = sortDailyAnswerSubmissions(result.rows.map((row) => ({
       id: row.id,
       moduleId: row.module_id,
       programmeId: row.programme_id,
@@ -7822,6 +7824,7 @@ async function listTeacherDailyAnswers(
       teacherFeedback: row.teacher_feedback,
       submittedAt: row.submitted_at,
     })));
+    return jsonResponse(200, submissions);
   } catch (error) {
     safeLogFailure("Teacher daily answer lookup", error);
     return jsonResponse(503, { error: "Daily answers are temporarily unavailable." });

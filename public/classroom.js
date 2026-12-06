@@ -3013,6 +3013,13 @@ async function reviewTeacherCapstone(submission, action, button) {
 function renderTeacherDailyAnswers(submissions) {
   const list = document.querySelector("#teacher-daily-answer-list");
   list.replaceChildren();
+  const waitingCount = (submissions || []).filter((item) =>
+    item.reviewStatus === "submitted" && !item.learnerDeleted).length;
+  const navCount = document.querySelector("#teacher-daily-answer-nav-count");
+  if (navCount) {
+    navCount.textContent = String(waitingCount);
+    navCount.hidden = waitingCount === 0;
+  }
   if (!Array.isArray(submissions) || !submissions.length) {
     list.append(node("p", "admin-empty", "No answers have been submitted yet."));
     return;
