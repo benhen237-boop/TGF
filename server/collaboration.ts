@@ -59,7 +59,6 @@ interface CollaborationAccount {
 
 interface CollaborationServices {
   pool: Pool;
-  ensureSchema: () => Promise<void>;
   scheduleBackgroundTask: (task: () => Promise<void>) => void;
   getAccountForSession: (request: Request) => Promise<CollaborationAccount | null>;
   hasSameOrigin: (request: Request) => boolean;
@@ -6265,7 +6264,6 @@ export async function handleCollaborationRequest(
   }
 
   try {
-    await services.ensureSchema();
     const account = await services.getAccountForSession(request);
     if (!isActiveAccount(account)) {
       return services.jsonResponse(401, { error: "Sign in with an active account to continue." });

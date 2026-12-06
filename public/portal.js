@@ -5,6 +5,12 @@ const loginMessage = document.querySelector("#portal-login-message");
 const passwordForm = document.querySelector("#portal-password-form");
 const passwordMessage = document.querySelector("#portal-password-message");
 const signOutButton = document.querySelector("#portal-sign-out");
+const sessionRetryButton = document.createElement("button");
+sessionRetryButton.type = "button";
+sessionRetryButton.className = "small-action";
+sessionRetryButton.textContent = "Retry";
+sessionRetryButton.hidden = true;
+loginMessage.insertAdjacentElement("afterend", sessionRetryButton);
 const roleLabels = {
   administrator: "Administrator",
   executive: "Executive",
@@ -22,21 +28,33 @@ const companyLabels = {
 };
 
 async function requestJson(url, options = {}) {
-  const response = await fetch(url, {
-    credentials: "same-origin",
-    ...options,
-    headers: {
-      ...(options.body ? { "Content-Type": "application/json" } : {}),
-      ...options.headers,
-    },
-  });
+  let response;
+  try {
+    response = await fetch(url, {
+      credentials: "same-origin",
+      ...options,
+      headers: {
+        ...(options.body ? { "Content-Type": "application/json" } : {}),
+        ...options.headers,
+      },
+    });
+  } catch {
+    throw new Error("We couldn't complete your request. Please try again.");
+  }
   let result;
   try {
     result = await response.json();
   } catch {
-    throw new Error("The server returned an unreadable response. Please try again.");
+    throw new Error("We couldn't complete your request. Please try again.");
   }
-  if (!response.ok) throw new Error(result.error || "The request could not be completed.");
+  if (!response.ok) {
+    const message = result && typeof result.error === "string"
+      ? result.error
+      : "We couldn't complete your request. Please try again.";
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
+  }
   return result;
 }
 
@@ -49,10 +67,12 @@ function showLogin(message = "") {
   loginPanel.hidden = false;
   dashboardPanel.hidden = true;
   signOutButton.hidden = true;
+  sessionRetryButton.hidden = true;
   if (message) setMessage(loginMessage, message, true);
 }
 
 function renderDashboard(account) {
+  sessionRetryButton.hidden = true;
   loginPanel.hidden = true;
   dashboardPanel.hidden = false;
   signOutButton.hidden = false;
@@ -84,9 +104,23 @@ async function loadSession() {
     const account = await requestJson("/api/dashboard/session");
     renderDashboard(account);
   } catch (error) {
+    if (error.status >= 500 || !error.status) {
+      showLogin("We couldn't check your account right now. Please try again.");
+      sessionRetryButton.hidden = false;
+      return;
+    }
     showLogin(error.message.includes("no longer active") ? error.message : "");
   }
 }
+
+sessionRetryButton.addEventListener("click", async () => {
+  sessionRetryButton.disabled = true;
+  try {
+    await loadSession();
+  } finally {
+    sessionRetryButton.disabled = false;
+  }
+});
 
 loginForm.addEventListener("submit", async (event) => {
   event.preventDefault();

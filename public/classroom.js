@@ -205,25 +205,51 @@ const paths = isStudentPage
       }
     : null;
 
-async function requestJson(url, options = {}) {
-  const response = await fetch(url, {
-    credentials: "same-origin",
-    ...options,
-    headers: {
-      ...(options.body && !(options.body instanceof FormData)
-        ? { "Content-Type": "application/json" }
-        : {}),
-      ...options.headers,
-    },
+const classroomSessionRetryButton = paths ? document.createElement("button") : null;
+if (classroomSessionRetryButton) {
+  classroomSessionRetryButton.type = "button";
+  classroomSessionRetryButton.className = "small-action";
+  classroomSessionRetryButton.textContent = "Retry";
+  classroomSessionRetryButton.hidden = true;
+  paths.loginMessage.insertAdjacentElement("afterend", classroomSessionRetryButton);
+  classroomSessionRetryButton.addEventListener("click", async () => {
+    classroomSessionRetryButton.disabled = true;
+    try {
+      await loadClassroomSession();
+    } finally {
+      classroomSessionRetryButton.disabled = false;
+    }
   });
+}
+
+async function requestJson(url, options = {}) {
+  let response;
+  try {
+    response = await fetch(url, {
+      credentials: "same-origin",
+      ...options,
+      headers: {
+        ...(options.body && !(options.body instanceof FormData)
+          ? { "Content-Type": "application/json" }
+          : {}),
+        ...options.headers,
+      },
+    });
+  } catch {
+    throw new Error("We couldn't complete your request. Please try again.");
+  }
   let value;
   try {
     value = await response.json();
   } catch {
-    throw new Error("The server returned an unreadable response. Please try again.");
+    throw new Error("We couldn't complete your request. Please try again.");
   }
   if (!response.ok) {
-    const error = new Error(value.error || "The request could not be completed.");
+    const message = value && typeof value.error === "string"
+      ? value.error
+      : "We couldn't complete your request. Please try again.";
+    const error = new Error(message);
+    error.status = response.status;
     if (typeof value.referenceCode === "string") error.referenceCode = value.referenceCode;
     throw error;
   }
@@ -490,6 +516,7 @@ function unlockDashboardActions(dashboard) {
 }
 
 function showClassroomLogin(message = "", error = false) {
+  if (classroomSessionRetryButton) classroomSessionRetryButton.hidden = true;
   const messageCenter = document.querySelector('[data-message-center="user"]');
   if (messageCenter) messageCenter.hidden = true;
   clearPaymentProofError();
@@ -520,6 +547,7 @@ function showClassroomLogin(message = "", error = false) {
   const teacherAccountStatusMessage = document.querySelector("#teacher-account-status-message");
   if (teacherAccountStatusMessage) teacherAccountStatusMessage.hidden = true;
   if (message) showMessage(paths.loginMessage, message, error);
+  else showMessage(paths.loginMessage, "");
 }
 
 async function loadStudentCourses(programmesSnapshot) {
@@ -4410,10 +4438,12 @@ async function openTeacherBoard(module) {
 }
 
 async function showClassroom(account, isRefresh = false) {
+  if (classroomSessionRetryButton) classroomSessionRetryButton.hidden = true;
   if (paths) {
     paths.loginPanel.hidden = true;
     paths.dashboard.hidden = isStudentPage;
   }
+  if (isTeacherPage) syncTeacherNavigation();
   classroomSignOut.hidden = false;
   if (account.isFrozen) {
     paths.loginPanel.hidden = false;
@@ -4535,7 +4565,12 @@ async function loadClassroomSession() {
       return;
     }
     await showClassroom(account);
-  } catch {
+  } catch (error) {
+    if (error.status >= 500 || !error.status) {
+      showClassroomLogin("We couldn't check your account right now. Please try again.", true);
+      classroomSessionRetryButton.hidden = false;
+      return;
+    }
     showClassroomLogin();
   }
 }

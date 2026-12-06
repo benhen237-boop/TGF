@@ -1,5 +1,4 @@
 import { createHash, createHmac, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { after } from "next/server";
 import { Pool } from "pg";
@@ -13,8 +12,9 @@ import {
   validateAccountPassword,
   validateFreezeReason,
   validateAccountReview,
-  verifyPassword,
 } from "../../../server/account-security.js";
+import { evaluateSignIn, signInServerError } from "../../../server/authentication.js";
+import { sanitizeApiError } from "../../../server/api-errors.js";
 import { normalizeWhatsAppNumber } from "../../../server/whatsapp-number.js";
 import {
   DEFAULT_MESSAGE_ATTACHMENT_MAX_BYTES,
@@ -25,6 +25,7 @@ import {
   SITE_SETTING_DEFAULTS,
   validateSiteSettings,
 } from "../../../server/site-settings.js";
+import { settleAdminOverviewQueries } from "../../../server/admin-overview.js";
 import {
   getEnrollmentDueDate,
   getBoardGroups,
@@ -322,14 +323,17 @@ const expectedPasswordHash = loginPassword
 const loginAttempts = new Map<string, LoginAttempt>();
 const registrationAttempts = new Map<string, LoginAttempt>();
 const publicSubmissionAttempts = new Map<string, LoginAttempt>();
-let schemaReady: Promise<void> | null = null;
 
 function jsonResponse(
   status: number,
   value: object,
   additionalHeaders: HeadersInit = {},
 ): Response {
-  return Response.json(value, {
+  const errorValue = value as { error?: unknown };
+  const message = typeof errorValue.error === "string" ? errorValue.error : "";
+  const safeMessage = sanitizeApiError(status, message);
+  const responseValue = message && safeMessage !== message ? { ...value, error: safeMessage } : value;
+  return Response.json(responseValue, {
     status,
     headers: {
       "Cache-Control": "no-store",
@@ -351,6 +355,17 @@ function safeLogFailure(operation: string, error: unknown, referenceCode?: strin
   console.error(`${operation} failed (error code: ${code}).`);
 }
 
+function signInFailureResponse(operation: string, error: unknown): Response {
+  const referenceCode = randomUUID().replace(/-/g, "").slice(0, 8).toUpperCase();
+  const failure = signInServerError(referenceCode, error);
+  console.error(`${operation} failed.`, {
+    referenceCode,
+    errorCode: failure.errorCode,
+    errorMessage: failure.errorMessage,
+  });
+  return jsonResponse(failure.status, { error: failure.error, referenceCode });
+}
+
 const PAYMENT_PROOF_UPLOAD_ERROR =
   "We couldn't save your payment proof. Please try again, or upload a smaller image.";
 
@@ -370,55 +385,6 @@ function privateUploadFailure(operation: string, error: unknown): Error & {
     status: 503,
     referenceCode,
   });
-}
-
-async function ensureSchema(): Promise<void> {
-  if (!schemaReady) {
-    schemaReady = import("node:fs/promises")
-      .then(async ({ readdir }) => {
-        const migrationDirectory = path.join(process.cwd(), "db", "migrations");
-        const migrations = (await readdir(migrationDirectory))
-          .filter((name) => /^\d+_.+\.sql$/.test(name))
-          .sort((left, right) => left.localeCompare(right));
-        if (migrations.length === 0) throw new Error("No database migrations were found.");
-        await pool.query(
-          `CREATE TABLE IF NOT EXISTS tgf_schema_migrations (
-             migration_name TEXT PRIMARY KEY,
-             applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-           )`,
-        );
-        for (const migrationName of migrations) {
-          const migration = await readFile(path.join(migrationDirectory, migrationName), "utf8");
-          const client = await pool.connect();
-          try {
-            await client.query("BEGIN");
-            await client.query("SELECT pg_advisory_xact_lock(917321, 2)");
-            const applied = await client.query(
-              "SELECT 1 FROM tgf_schema_migrations WHERE migration_name = $1",
-              [migrationName],
-            );
-            if (!applied.rowCount) {
-              await client.query(migration);
-              await client.query(
-                "INSERT INTO tgf_schema_migrations (migration_name) VALUES ($1)",
-                [migrationName],
-              );
-            }
-            await client.query("COMMIT");
-          } catch (error) {
-            await client.query("ROLLBACK");
-            throw error;
-          } finally {
-            client.release();
-          }
-        }
-      })
-      .catch((error: unknown) => {
-        schemaReady = null;
-        throw error;
-      });
-  }
-  await schemaReady;
 }
 
 function sessionSignature(payload: string): string {
@@ -493,7 +459,6 @@ async function getAccountForSession(request: Request, includeFrozen = false): Pr
       deleted_at: null,
     };
   }
-  await ensureSchema();
   const result = await pool.query<UserSessionRow>(
     `SELECT id, full_name, email, role, subsidiary, is_frozen, must_change_password,
             account_status, rejection_reason, freeze_reason, deleted_at, whatsapp_number
@@ -647,7 +612,6 @@ function serializeUser(user: UserRow) {
 
 async function getSiteSettings(): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<{ key: string; value: string }>(
       "SELECT key, value FROM tgf_site_settings",
     );
@@ -675,7 +639,6 @@ async function getSiteSettings(): Promise<Response> {
 
 async function listFlyerHistory(): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<{
       id: string;
       image_url: string;
@@ -704,7 +667,6 @@ async function listFlyerHistory(): Promise<Response> {
 
 async function updateSiteSettings(request: Request, userId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const validation = validateSiteSettings(body, process.env.CLOUDINARY_CLOUD_NAME);
     if (validation.error || !validation.settings) {
@@ -771,7 +733,6 @@ async function updateSiteSettings(request: Request, userId: string): Promise<Res
 
 async function listUsers(): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<UserRow>(
       `SELECT id, full_name, email, password_hash, role, subsidiary,
               gender, is_frozen, must_change_password, account_status, rejection_reason,
@@ -791,7 +752,6 @@ async function startUserSupportAccess(
   administratorId: string,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const reason = typeof body.reason === "string" ? body.reason.trim() : "Administrator support review";
     const user = await pool.query<{ id: string; full_name: string; email: string; account_status: string }>(
@@ -831,7 +791,6 @@ async function startUserSupportAccess(
 
 async function listAdminTrash(): Promise<Response> {
   try {
-    await ensureSchema();
     const cleanup = await purgeExpiredRecordingTrash(pool);
     if (cleanup.failed) {
       safeLogFailure(
@@ -924,7 +883,6 @@ async function listAdminTrash(): Promise<Response> {
 
 async function trashAdminProgramme(programmeId: string, administratorId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<{ id: string; title: string }>(
       `UPDATE tgf_programmes
        SET deleted_at = NOW(), deleted_by = $2, deleted_was_active = is_active,
@@ -943,7 +901,6 @@ async function trashAdminProgramme(programmeId: string, administratorId: string)
 
 async function restoreAdminProgramme(programmeId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<{ id: string; title: string }>(
       `UPDATE tgf_programmes
        SET is_active = COALESCE(deleted_was_active, FALSE),
@@ -962,7 +919,6 @@ async function restoreAdminProgramme(programmeId: string): Promise<Response> {
 
 async function restoreAdminCourseTimetable(timetableId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<{ id: string }>(
       `UPDATE tgf_course_timetables
        SET deleted_at = NULL, deleted_by = NULL
@@ -980,7 +936,6 @@ async function restoreAdminCourseTimetable(timetableId: string): Promise<Respons
 
 async function restoreAdminTrashItem(itemId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const current = await pool.query<{ id: string; title: string }>(
       `SELECT id, title FROM tgf_live_classes WHERE id = $1 AND deleted_at IS NOT NULL FOR UPDATE`,
       [itemId],
@@ -1052,7 +1007,6 @@ async function deleteAdminTrashItem(
   let client: PoolClient | null = null;
   let transactionOpen = false;
   try {
-    await ensureSchema();
     client = await pool.connect();
     await client.query("BEGIN");
     transactionOpen = true;
@@ -1116,7 +1070,6 @@ async function deleteAdminTrashItem(
 
 async function emptyAdminTrash(administratorId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const trashed = await pool.query<{ id: string; entity_type: string }>(
       `SELECT id, entity_type
        FROM (
@@ -1175,7 +1128,6 @@ async function emptyAdminTrash(administratorId: string): Promise<Response> {
 
 async function restoreAdminRecordingTrashItem(itemId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const restored = await restoreRecordingFromTrash(pool, itemId);
     if (!restored) return jsonResponse(404, { error: "This class recording is no longer in Trash or has expired." });
     return jsonResponse(200, { restored: true });
@@ -1187,7 +1139,6 @@ async function restoreAdminRecordingTrashItem(itemId: string): Promise<Response>
 
 async function permanentlyDeleteAdminRecording(itemId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const deleted = await permanentlyDeleteRecordingFromTrash(pool, itemId);
     if (!deleted) return jsonResponse(404, { error: "This class recording is no longer in Trash." });
     return jsonResponse(200, { deleted: true, title: deleted.title });
@@ -1199,7 +1150,6 @@ async function permanentlyDeleteAdminRecording(itemId: string): Promise<Response
 
 async function listAdminActivity(request: Request): Promise<Response> {
   try {
-    await ensureSchema();
     const { searchParams } = new URL(request.url);
     const period = searchParams.get("period") || "week";
     const category = searchParams.get("category") || "all";
@@ -1282,45 +1232,45 @@ async function listAdminActivity(request: Request): Promise<Response> {
 
 async function getAdminOverview(): Promise<Response> {
   try {
-    await ensureSchema();
-    const [counts, activities] = await Promise.all([
-      pool.query<{
-        student_count: string;
-        pending_account_count: string;
-        programme_count: string;
-        team_count: string;
-        pending_enrollment_count: string;
-        active_location_count: string;
-        incomplete_programme_count: string;
-        pending_timetable_count: string;
-        pending_payment_count: string;
-      }>(
-        `SELECT
-           (SELECT count(*) FROM tgf_users
-            WHERE role = 'learner' AND account_status <> 'rejected' AND deleted_at IS NULL)::text AS student_count,
-           (SELECT count(*) FROM tgf_users
-            WHERE role IN ('learner', 'teacher') AND account_status = 'pending'
-              AND deleted_at IS NULL)::text AS pending_account_count,
-           (SELECT count(*) FROM tgf_programmes)::text AS programme_count,
-           (SELECT count(*) FROM tgf_users
-            WHERE role <> 'learner' AND account_status = 'active' AND is_frozen = FALSE
-              AND deleted_at IS NULL)::text AS team_count,
-           (SELECT count(*) FROM tgf_enrollments e
-            JOIN tgf_users u ON u.id = e.user_id
-            WHERE e.approval_status = 'pending' AND u.is_frozen = FALSE
-              AND u.deleted_at IS NULL)::text AS pending_enrollment_count,
-           (SELECT count(*) FROM tgf_locations WHERE is_active = TRUE)::text AS active_location_count,
-           (SELECT count(*) FROM tgf_programmes p
-            WHERE p.is_active = TRUE
-              AND NOT EXISTS (SELECT 1 FROM tgf_modules m WHERE m.programme_id = p.id))::text
-             AS incomplete_programme_count,
-           (SELECT count(*) FROM tgf_live_classes
-            WHERE approval_status = 'pending' AND is_active = TRUE AND deleted_at IS NULL)::text
-             AS pending_timetable_count,
-           (SELECT count(*) FROM tgf_payment_submissions
-            WHERE status = 'pending')::text AS pending_payment_count`,
+    const countQuery = (sql: string) => () => pool.query<{ count: string }>(sql);
+    const results = await settleAdminOverviewQueries({
+      students: countQuery(
+        `SELECT count(*)::text AS count FROM tgf_users
+         WHERE role = 'learner' AND account_status <> 'rejected' AND deleted_at IS NULL`,
       ),
-      pool.query<{
+      pendingAccounts: countQuery(
+        `SELECT count(*)::text AS count FROM tgf_users
+         WHERE role IN ('learner', 'teacher') AND account_status = 'pending'
+           AND deleted_at IS NULL`,
+      ),
+      programmes: countQuery("SELECT count(*)::text AS count FROM tgf_programmes"),
+      teamMembers: countQuery(
+        `SELECT count(*)::text AS count FROM tgf_users
+         WHERE role <> 'learner' AND account_status = 'active' AND is_frozen = FALSE
+           AND deleted_at IS NULL`,
+      ),
+      pendingEnrollments: countQuery(
+        `SELECT count(*)::text AS count FROM tgf_enrollments e
+         JOIN tgf_users u ON u.id = e.user_id
+         WHERE e.approval_status = 'pending' AND u.is_frozen = FALSE
+           AND u.deleted_at IS NULL`,
+      ),
+      activeLocations: countQuery(
+        "SELECT count(*)::text AS count FROM tgf_locations WHERE is_active = TRUE",
+      ),
+      incompleteProgrammes: countQuery(
+        `SELECT count(*)::text AS count FROM tgf_programmes p
+         WHERE p.is_active = TRUE
+           AND NOT EXISTS (SELECT 1 FROM tgf_modules m WHERE m.programme_id = p.id)`,
+      ),
+      pendingTimetables: countQuery(
+        `SELECT count(*)::text AS count FROM tgf_live_classes
+         WHERE approval_status = 'pending' AND is_active = TRUE AND deleted_at IS NULL`,
+      ),
+      pendingPayments: countQuery(
+        "SELECT count(*)::text AS count FROM tgf_payment_submissions WHERE status = 'pending'",
+      ),
+      activities: () => pool.query<{
         id: string;
         kind: string;
         label: string;
@@ -1372,31 +1322,44 @@ async function getAdminOverview(): Promise<Response> {
          ORDER BY occurred_at DESC, id DESC
          LIMIT 8`,
       ),
-    ]);
-    const totals = counts.rows[0];
+    });
+    const failures = Object.entries(results).filter(([, result]) => result.status === "rejected");
+    for (const [name, result] of failures) {
+      if (result.status === "rejected") safeLogFailure(`Administrator overview ${name}`, result.reason);
+    }
+    if (failures.length === Object.keys(results).length) {
+      return jsonResponse(503, { error: "We couldn't load the overview. Try again." });
+    }
+    const count = (
+      result: PromiseSettledResult<{ rows: Array<{ count: string }> }>,
+    ): number | null => {
+      return result.status === "fulfilled" ? Number(result.value.rows[0]?.count || 0) : null;
+    };
+    const activityResult = results.activities;
     return jsonResponse(200, {
       stats: {
-        students: Number(totals?.student_count || 0),
-        pendingAccounts: Number(totals?.pending_account_count || 0),
-        programmes: Number(totals?.programme_count || 0),
-        teamMembers: Number(totals?.team_count || 0),
-        pendingEnrollments: Number(totals?.pending_enrollment_count || 0),
-        activeLocations: Number(totals?.active_location_count || 0),
+        students: count(results.students),
+        pendingAccounts: count(results.pendingAccounts),
+        programmes: count(results.programmes),
+        teamMembers: count(results.teamMembers),
+        pendingEnrollments: count(results.pendingEnrollments),
+        activeLocations: count(results.activeLocations),
       },
       tasks: {
-        pendingAccounts: Number(totals?.pending_account_count || 0),
-        pendingEnrollments: Number(totals?.pending_enrollment_count || 0),
-        incompleteProgrammes: Number(totals?.incomplete_programme_count || 0),
-        pendingTimetables: Number(totals?.pending_timetable_count || 0),
-        pendingPayments: Number(totals?.pending_payment_count || 0),
+        pendingAccounts: count(results.pendingAccounts),
+        pendingEnrollments: count(results.pendingEnrollments),
+        incompleteProgrammes: count(results.incompleteProgrammes),
+        pendingTimetables: count(results.pendingTimetables),
+        pendingPayments: count(results.pendingPayments),
       },
-      activities: activities.rows.map((activity) => ({
+      activitiesAvailable: activityResult.status === "fulfilled",
+      activities: activityResult.status === "fulfilled" ? activityResult.value.rows.map((activity) => ({
         id: activity.id,
         kind: activity.kind,
         label: activity.label,
         subject: activity.subject,
         occurredAt: activity.occurred_at,
-      })),
+      })) : [],
       integrations: {
         browserRecording: {
           configured: recordingStorage.getMissingConfiguration().length === 0,
@@ -1405,13 +1368,12 @@ async function getAdminOverview(): Promise<Response> {
     });
   } catch (error) {
     safeLogFailure("Administrator dashboard overview", error);
-    return jsonResponse(503, { error: "The dashboard overview is temporarily unavailable." });
+    return jsonResponse(503, { error: "We couldn't load the overview. Try again." });
   }
 }
 
 async function listPendingAccounts(): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<{
       id: string;
       full_name: string;
@@ -1451,7 +1413,6 @@ async function reviewPendingAccount(
   actor: UserSessionRow,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const validation = validateAccountReview(body);
     if (validation.error || !validation.review) {
@@ -1539,7 +1500,6 @@ async function reviewPendingAccount(
 
 async function listUserStatusHistory(userId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<{
       id: string;
       status: string;
@@ -1570,7 +1530,6 @@ async function listUserStatusHistory(userId: string): Promise<Response> {
 
 async function listAdminStudents(): Promise<Response> {
   try {
-    await ensureSchema();
     const students = await pool.query<{
         id: string;
         full_name: string;
@@ -1634,7 +1593,6 @@ async function listAdminStudents(): Promise<Response> {
 
 async function listStudentModuleControls(userId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const student = await pool.query<{ id: string }>(
       "SELECT id FROM tgf_users WHERE id = $1 AND role = 'learner'",
       [userId],
@@ -1697,7 +1655,6 @@ async function updateStudentModuleOverride(
   moduleId: string,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const accessState = body.accessState;
     if (accessState !== "default" && accessState !== "unlocked" && accessState !== "blocked") {
@@ -1736,7 +1693,6 @@ async function updateStudentModuleOverride(
 
 async function createUser(request: Request): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const validation = validateAccount(body);
     if (validation.error || !validation.account) {
@@ -1792,7 +1748,6 @@ async function createUser(request: Request): Promise<Response> {
 
 async function updateUser(request: Request, id: string, actorId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const validation = validateAccount(body);
     if (validation.error || !validation.account) {
@@ -1929,7 +1884,6 @@ async function updateUser(request: Request, id: string, actorId: string): Promis
 
 async function deleteUser(id: string, actorId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -2231,7 +2185,6 @@ async function serveTeacherProfilePhoto(request: Request, teacherId: string): Pr
   }
   if (!isUuid(teacherId)) return jsonResponse(404, { error: "Profile photo unavailable." });
   try {
-    await ensureSchema();
     const profile = await pool.query<{ photo_url: string; is_visible: boolean }>(
       `SELECT teacher_profile_photo_url AS photo_url,
               teacher_profile_visible AS is_visible
@@ -2277,7 +2230,6 @@ async function serveTeacherProfilePhoto(request: Request, teacherId: string): Pr
 
 async function listBoardMembers(admin = false): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<BoardMemberRow>(
       `SELECT id, full_name, position_title, hierarchy_group, biography,
               photo_url, sort_order, is_active
@@ -2306,7 +2258,6 @@ async function listBoardMembers(admin = false): Promise<Response> {
 
 async function saveBoardMember(request: Request, id?: string): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const validation = validateBoardMember(body, process.env.CLOUDINARY_CLOUD_NAME);
     if (validation.error || !validation.member) {
@@ -2358,7 +2309,6 @@ async function saveBoardMember(request: Request, id?: string): Promise<Response>
 
 async function deleteBoardMember(id: string): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query(
       "DELETE FROM tgf_board_members WHERE id = $1 RETURNING id",
       [id],
@@ -2374,7 +2324,6 @@ async function deleteBoardMember(id: string): Promise<Response> {
 
 async function listProgrammes(admin = false): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<ProgrammeRow>(
       `SELECT p.id, p.title, p.description, p.sort_order, p.is_active, p.registration_fee::text,
               p.allow_early_payment
@@ -2412,7 +2361,6 @@ async function listProgrammes(admin = false): Promise<Response> {
 
 async function saveProgramme(request: Request, id?: string): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const validation = validateProgramme(body);
     if (validation.error || !validation.programme) {
@@ -2509,7 +2457,6 @@ async function saveProgrammePaymentPlan(
   administratorId: string,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const client = await pool.connect();
     try {
@@ -2660,7 +2607,6 @@ async function saveProgrammePaymentPlan(
 
 async function listProgrammeModules(programmeId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<ModuleRow>(
       `SELECT id, programme_id, title, description, lesson_content, meeting_url,
               position, is_released
@@ -2684,7 +2630,6 @@ async function saveModule(
   id?: string,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const validation = validateModule(body);
     if (validation.error || !validation.module) {
@@ -2752,7 +2697,6 @@ async function saveModule(
 
 async function saveModuleWeeks(request: Request, moduleId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     if (!Array.isArray(body.weeks) || body.weeks.length !== 4) {
       return jsonResponse(400, { error: "Provide exactly four weekly learning blocks." });
@@ -2835,7 +2779,6 @@ async function registerAccount(
     return jsonResponse(429, { error: "Too many registration attempts. Try again in 15 minutes." });
   }
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const fullName = typeof body.fullName === "string" ? body.fullName.trim() : "";
     const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
@@ -2931,7 +2874,6 @@ async function registerAccount(
 
 async function listStudentCourses(userId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const programmeResult = await pool.query<ProgrammeRow & {
       enrollment_status: string | null;
       registration_fee: string;
@@ -3472,7 +3414,6 @@ async function findLegacyPublicMediaUrl(digest: string): Promise<string | null> 
 
 async function servePublicMedia(assetId: string): Promise<Response> {
   try {
-    await ensureSchema();
     let response: Response;
     let contentType: string;
     if (/^[0-9a-f-]{36}$/i.test(assetId)) {
@@ -3525,7 +3466,6 @@ async function uploadAdminPublicMedia(
 ): Promise<Response> {
   let uploaded: { publicId: string; format: string } | null = null;
   try {
-    await ensureSchema();
     const form = await request.formData();
     const file = form.get("file");
     const mediaGroup = form.get("folder");
@@ -3624,7 +3564,6 @@ async function submitPublicForm(request: Request, kind: "career" | "community" |
       return jsonResponse(400, { error: "The submission is invalid." });
     }
 
-    await ensureSchema();
     const cv = form.get("cv");
     let validatedCv: Awaited<ReturnType<typeof validatePrivateUpload>> | null = null;
     if (kind === "career") {
@@ -3690,7 +3629,6 @@ async function getAdminPublicSubmissions(request: Request): Promise<Response> {
     if (!(await requireAdministrator(request))) {
       return jsonResponse(403, { error: "Administrator access is required." });
     }
-    await ensureSchema();
     const url = new URL(request.url);
     const requestedOffset = Number(url.searchParams.get("offset") || 0);
     const offset = Number.isSafeInteger(requestedOffset) && requestedOffset >= 0
@@ -3727,7 +3665,6 @@ async function getAdminPublicSubmissions(request: Request): Promise<Response> {
 
 async function getCorporateSiteContent(): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<{ content: CorporateContent; updated_at: string | null }>(
       `SELECT content, updated_at
        FROM tgf_corporate_site_content
@@ -3761,7 +3698,6 @@ async function handleAdminCorporateSiteContent(request: Request): Promise<Respon
     if (!administrator) {
       return jsonResponse(403, { error: "Administrator access is required." });
     }
-    await ensureSchema();
     if (request.method === "GET") {
       const result = await pool.query<{ content: CorporateContent; updated_at: string | null }>(
         `SELECT content, updated_at
@@ -3833,7 +3769,6 @@ async function updateAdminPublicSubmission(request: Request, id: string): Promis
     if (status !== "new" && status !== "reviewed" && status !== "closed") {
       return jsonResponse(400, { error: "Choose a valid submission status." });
     }
-    await ensureSchema();
     const result = await pool.query(
       `UPDATE tgf_public_submissions SET status = $2 WHERE id = $1 RETURNING id`,
       [id, status],
@@ -3854,7 +3789,6 @@ async function deleteAdminPublicSubmission(request: Request, id: string): Promis
     if (!(await requireAdministrator(request))) {
       return jsonResponse(403, { error: "Administrator access is required." });
     }
-    await ensureSchema();
     const result = await pool.query<{ cv_public_id: string | null }>(
       `SELECT cv_public_id FROM tgf_public_submissions WHERE id = $1`,
       [id],
@@ -3878,7 +3812,6 @@ async function downloadAdminPublicSubmissionCv(request: Request, id: string): Pr
     if (!(await requireAdministrator(request))) {
       return jsonResponse(403, { error: "Administrator access is required." });
     }
-    await ensureSchema();
     const result = await pool.query<{
       cv_public_id: string | null;
       cv_format: string | null;
@@ -3932,7 +3865,6 @@ async function enrollStudent(request: Request, userId: string): Promise<Response
     }
     const formFile = form.get("paymentProof");
     const file = formFile instanceof File ? formFile : null;
-    await ensureSchema();
     const activeProgramme = await pool.query<{
       registration_fee: string;
       current_payment_plan_version_id: string | null;
@@ -4162,7 +4094,6 @@ async function submitStudentPayment(request: Request, userId: string): Promise<R
     if (!file) return jsonResponse(400, { error: "Upload payment evidence to submit your payment." });
     paymentProofUploadStarted = true;
     const validFile = await validatePaymentProofUpload(file);
-    await ensureSchema();
     uploaded = await uploadPrivateCloudinaryFile(file, userId, "payment-proofs", validFile);
     const client = await pool.connect();
     try {
@@ -4326,7 +4257,6 @@ async function submitStudentPayment(request: Request, userId: string): Promise<R
 
 async function completeStudentModule(userId: string, moduleId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query(
       `INSERT INTO tgf_module_completions (user_id, module_id)
        SELECT $1, m.id
@@ -4384,7 +4314,6 @@ async function completeStudentModule(userId: string, moduleId: string): Promise<
 
 async function listPendingEnrollments(): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<{
       id: string;
       full_name: string;
@@ -4434,7 +4363,6 @@ async function listPendingEnrollments(): Promise<Response> {
 
 async function listPaymentManagement(): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<{
       enrollment_id: string;
       user_id: string;
@@ -4621,7 +4549,6 @@ async function listPaymentManagement(): Promise<Response> {
 
 async function recordAdminPayment(request: Request, enrollmentId: string, administratorId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const amountValue = typeof body.amount === "number" ? body.amount : Number(body.amount);
     const paymentCategory = typeof body.paymentCategory === "string"
@@ -4770,7 +4697,6 @@ async function reviewPaymentSubmission(
   administratorId: string,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const action = body.action === "approve" || body.action === "reject" ? body.action : "";
     const reason = typeof body.reason === "string" ? body.reason.trim() : "";
@@ -4852,7 +4778,6 @@ async function reviewEnrollment(
   administratorId: string,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const action = body.action === "approve" || body.action === "reject" ? body.action : "";
     const reason = typeof body.reason === "string" ? body.reason.trim() : "";
@@ -4922,7 +4847,6 @@ async function reviewEnrollment(
 
 async function getEnrollmentHistory(enrollmentId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<{
       event_type: string;
       status: string;
@@ -4986,7 +4910,6 @@ async function servePrivateFile(request: Request, fileId: string): Promise<Respo
     if (!account || account.account_status !== "active" || account.must_change_password) {
       return jsonResponse(401, { error: "Sign in with an active account to access this document." });
     }
-    await ensureSchema();
     const result = await pool.query<{
       student_user_id: string;
       public_id: string;
@@ -5289,7 +5212,6 @@ async function listTeacherMaterials(
   programmeId: string | null = null,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     if (teacher.role === "teacher" && programmeId &&
         !(await hasActiveTeacherProgrammeAssignment(teacher.id, programmeId))) {
       return jsonResponse(403, { error: "You can only view materials for an assigned course." });
@@ -5358,7 +5280,6 @@ async function submitLearningMaterial(
       return jsonResponse(400, { error: "Enter a material title and a description of up to 1000 characters." });
     }
     if (!(file instanceof File)) return jsonResponse(400, { error: "Choose a learning-material file." });
-    await ensureSchema();
     if (teacher.role !== "administrator") {
       if (!isUuid(programmeId)) {
         return jsonResponse(400, { error: "Choose a course before submitting this material." });
@@ -5398,7 +5319,6 @@ async function submitLearningMaterial(
 
 async function listAdminLearningMaterials(): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<{
       id: string;
       module_id: string | null;
@@ -5440,7 +5360,6 @@ async function listAdminLearningMaterials(): Promise<Response> {
 
 async function listAdminWeeklyLessonRepairs(): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<{
       week_id: string;
       programme_id: string;
@@ -5551,7 +5470,6 @@ async function generateWeeklyLessonRepair(
   let sourceFilename = "";
   let sourceLessonContent = "";
   try {
-    await ensureSchema();
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -5761,7 +5679,6 @@ async function reviewWeeklyLessonRepair(
   administratorId: string,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const action = body.action === "save_draft" || body.action === "apply"
       ? body.action
@@ -5871,7 +5788,6 @@ async function generateMaterialCurriculum(
       return jsonResponse(400, { error: "Choose a curriculum between 1 and 8 modules." });
     }
 
-    await ensureSchema();
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -5997,7 +5913,6 @@ async function reviewLearningMaterial(
   administratorId: string,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const action = body.action === "approve" || body.action === "reject" ||
       body.action === "save_draft" ? body.action : "";
@@ -6260,7 +6175,6 @@ async function listTeacherCourseSubmissions(
   programmeId: string | null = null,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     await expireCourseSubmissionUploads();
     if (programmeId &&
         !(await hasActiveTeacherProgrammeAssignment(teacher.id, programmeId))) {
@@ -6295,7 +6209,6 @@ async function listTeacherCourseSubmissions(
 
 async function listTeacherProgrammes(teacherId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<{
       id: string;
       title: string;
@@ -6412,7 +6325,6 @@ async function expireCourseSubmissionUploads(): Promise<void> {
 
 async function getTeacherCourseUploadConfig(): Promise<Response> {
   try {
-    await ensureSchema();
     return jsonResponse(200, getCourseUploadConfiguration());
   } catch (error) {
     safeLogFailure("Teacher course upload configuration", error);
@@ -6454,7 +6366,6 @@ async function createTeacherCourseUpload(
         return jsonResponse(400, { error: "Choose a video between 1 second and 24 hours long." });
       }
     }
-    await ensureSchema();
     await expireCourseSubmissionUploads();
     if (!(await hasActiveTeacherProgrammeAssignment(teacher.id, programmeId))) {
       return jsonResponse(403, {
@@ -6495,7 +6406,6 @@ async function getTeacherCourseUploadStatus(
   uploadId: string,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<{
       next_offset: string;
       file_size: string;
@@ -6540,7 +6450,6 @@ async function cancelTeacherCourseUpload(
 ): Promise<Response> {
   const client = await pool.connect();
   try {
-    await ensureSchema();
     await client.query("BEGIN");
     const result = await client.query<{
       status: "uploading" | "completed";
@@ -6725,7 +6634,6 @@ async function uploadTeacherCourseChunk(
   let transactionOpen = false;
   let standaloneUploadedPublicId: string | null = null;
   try {
-    await ensureSchema();
     await client.query("BEGIN");
     transactionOpen = true;
     const result = await client.query<CourseUploadSessionRow>(
@@ -6945,7 +6853,6 @@ async function deleteTeacherCourseSubmission(
     if (!/^[0-9a-f-]{36}$/i.test(id)) {
       return jsonResponse(400, { error: "The video submission reference is invalid." });
     }
-    await ensureSchema();
     client = await pool.connect();
     await client.query("BEGIN");
     const submission = await client.query<{
@@ -7012,7 +6919,6 @@ async function deleteTeacherCourseSubmission(
 async function deleteAdminCourseSubmission(id: string): Promise<Response> {
   let client: PoolClient | undefined;
   try {
-    await ensureSchema();
     client = await pool.connect();
     await client.query("BEGIN");
     const submission = await client.query<{
@@ -7067,7 +6973,6 @@ async function deleteAdminCourseSubmission(id: string): Promise<Response> {
 
 async function listAdminCourseSubmissions(): Promise<Response> {
   try {
-    await ensureSchema();
     const stale = await pool.query<{ id: string; module_count: number }>(
       `UPDATE tgf_course_submissions
        SET generation_heartbeat_at = NOW()
@@ -7179,7 +7084,6 @@ async function processCourseCurriculumGeneration(submissionId: string, moduleCou
   let activeProviderName = "unknown";
   const config = getCurriculumProviderConfiguration();
   try {
-    await ensureSchema();
     const selected = await pool.query<{
       programme_title: string;
       title: string;
@@ -7462,7 +7366,6 @@ async function generateCourseCurriculum(submissionId: string, request: Request):
     });
   }
   try {
-    await ensureSchema();
     const claimed = await pool.query<{ id: string }>(
       `UPDATE tgf_course_submissions
        SET review_status = 'generating', generation_error = '',
@@ -7578,7 +7481,6 @@ async function reviewCourseCurriculum(
   administratorId: string,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const action = typeof body.action === "string" &&
       ["approve", "reject", "save_draft"].includes(body.action) ? body.action : "";
@@ -7718,7 +7620,6 @@ async function listTeacherCapstones(
   programmeId: string | null = null,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     if (programmeId &&
         !(await hasActiveTeacherProgrammeAssignment(teacherId, programmeId))) {
       return jsonResponse(403, { error: "You can only view reviews for an assigned course." });
@@ -7779,7 +7680,6 @@ async function listTeacherDailyAnswers(
   programmeId: string | null = null,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     if (programmeId &&
         !(await hasActiveTeacherProgrammeAssignment(teacherId, programmeId))) {
       return jsonResponse(403, { error: "You can only view reviews for an assigned course." });
@@ -7849,7 +7749,6 @@ async function submitStudentDailyAnswer(
     if (responseText.length < 10 || responseText.length > 12000) {
       return jsonResponse(400, { error: "Write a response of 10 to 12000 characters." });
     }
-    await ensureSchema();
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -7997,7 +7896,6 @@ async function reviewTeacherDailyAnswer(
     if (feedback.length > 2000 || (action === "request_changes" && feedback.length < 5)) {
       return jsonResponse(400, { error: "Explain the requested changes in 5 to 2000 characters." });
     }
-    await ensureSchema();
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -8082,7 +7980,6 @@ async function submitStudentCapstone(
     if (selectedFile && file.size > MAX_PRIVATE_UPLOAD_BYTES) {
       return jsonResponse(413, { error: "Files must be smaller than 10 MB." });
     }
-    await ensureSchema();
     const access = await pool.query(
       `SELECT 1 FROM tgf_modules module
        JOIN tgf_programmes programme ON programme.id = module.programme_id
@@ -8254,7 +8151,6 @@ async function reviewTeacherCapstone(
   teacherId: string,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const action = body.action === "approve" || body.action === "request_changes" ? body.action : "";
     const feedback = typeof body.feedback === "string" ? body.feedback.trim() : "";
@@ -8360,7 +8256,6 @@ async function listTeacherModules(
   programmeId: string | null = null,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     if (teacher.role === "teacher" && programmeId &&
         !(await hasActiveTeacherProgrammeAssignment(teacher.id, programmeId))) {
       return jsonResponse(403, { error: "You can only view modules for an assigned course." });
@@ -8396,7 +8291,6 @@ async function listTeacherClasses(
   programmeId: string | null = null,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     if (teacher.role === "teacher" && programmeId &&
         !(await hasActiveTeacherProgrammeAssignment(teacher.id, programmeId))) {
       return jsonResponse(403, { error: "You can only view live classes for an assigned course." });
@@ -8434,7 +8328,6 @@ async function listTeacherClasses(
 
 async function getTeacherProfile(teacherId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<{
       teacher_title: string;
       teacher_biography: string;
@@ -8466,7 +8359,6 @@ async function getTeacherProfile(teacherId: string): Promise<Response> {
 
 async function updateTeacherProfile(request: Request, teacherId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const validation = validateTeacherProfile(
       body,
@@ -8517,7 +8409,6 @@ async function updateTeacherProfile(request: Request, teacherId: string): Promis
 
 async function listAdminTeacherProfiles(): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query(
       `SELECT t.id, t.full_name, t.email, t.teacher_title, t.teacher_biography,
               t.teacher_qualifications, t.teacher_profile_visible,
@@ -8552,7 +8443,6 @@ async function listAdminTeacherProfiles(): Promise<Response> {
 
 async function listAdminProgrammeTeachers(): Promise<Response> {
   try {
-    await ensureSchema();
     const [teachers, assignments] = await Promise.all([
       pool.query<{ id: string; full_name: string; email: string }>(
         `SELECT id, full_name, email FROM tgf_users
@@ -8600,7 +8490,6 @@ async function assignProgrammeTeacher(
   administratorId: string,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const programmeId = typeof body.programmeId === "string" ? body.programmeId : "";
     const teacherId = typeof body.teacherId === "string" ? body.teacherId : "";
@@ -8661,7 +8550,6 @@ async function setAdminTeacherProfileVisibility(
   administratorId: string,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     if (typeof body.isVisible !== "boolean") {
       return jsonResponse(400, { error: "Choose whether this teacher profile should be visible." });
@@ -8735,7 +8623,6 @@ async function updateTeacherClass(
     if (body.isActive !== false || Object.keys(body).length !== 1) {
       return jsonResponse(400, { error: "Only class cancellation is available here. Submit classes through the timetable." });
     }
-    await ensureSchema();
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -8779,7 +8666,6 @@ async function updateTeacherClass(
 
 async function listAdminTimetables(): Promise<Response> {
   try {
-    await ensureSchema();
     const result = await pool.query<LiveClassRow & {
       teacher_email: string;
       teacher_profile_visible: boolean;
@@ -8820,7 +8706,6 @@ async function reviewAdminTimetable(
   administratorId: string,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const action = body.action === "approve" || body.action === "reject" ? body.action : "";
     const reason = typeof body.reason === "string" ? body.reason.trim() : "";
@@ -8889,7 +8774,6 @@ async function updateAdminTimetable(
   administratorId: string,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const validation = validateLiveClass(body);
     if (validation.error || !validation.liveClass) {
@@ -8966,7 +8850,6 @@ async function updateAdminTimetable(
 
 async function trashAdminTimetable(classId: string, administratorId: string): Promise<Response> {
   try {
-    await ensureSchema();
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -9051,7 +8934,6 @@ async function readLessonBoard(
   user: UserSessionRow,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     if (user.role === "learner") {
       if (user.account_status !== "active" || user.is_frozen) {
         return jsonResponse(403, { error: "Your account is not approved for classroom access." });
@@ -9166,7 +9048,6 @@ async function getOrCreateMessageThread(userId: string): Promise<string> {
 
 async function listAdminMessageRecipients(search: string): Promise<Response> {
   try {
-    await ensureSchema();
     const maximum = getMessageAttachmentMaxBytes();
     const result = await pool.query<{
       user_id: string;
@@ -9414,7 +9295,6 @@ async function sendMessage(
         },
       });
     }
-    await ensureSchema();
 
     if (sender.role === "administrator") {
       const target = await pool.query(
@@ -9526,7 +9406,6 @@ async function serveMessageAttachment(request: Request, attachmentId: string): P
       return jsonResponse(401, { error: "Sign in with an active account to access this attachment." });
     }
     if (!isUuid(attachmentId)) return jsonResponse(404, { error: "This attachment was not found." });
-    await ensureSchema();
     const result = await pool.query<{
       user_id: string;
       public_id: string;
@@ -9617,6 +9496,27 @@ async function serveMessageAttachment(request: Request, attachmentId: string): P
 async function handleRequest(request: Request): Promise<Response> {
   const { pathname } = new URL(request.url);
   const segments = pathname.split("/").filter(Boolean);
+  if (pathname === "/api/health") {
+    if (request.method !== "GET") {
+      return new Response("unavailable", {
+        status: 405,
+        headers: { "Cache-Control": "no-store", "Content-Type": "text/plain; charset=utf-8" },
+      });
+    }
+    try {
+      await pool.query("SELECT 1");
+      return new Response("ok", {
+        status: 200,
+        headers: { "Cache-Control": "no-store", "Content-Type": "text/plain; charset=utf-8" },
+      });
+    } catch (error) {
+      safeLogFailure("Health check", error);
+      return new Response("unavailable", {
+        status: 503,
+        headers: { "Cache-Control": "no-store", "Content-Type": "text/plain; charset=utf-8" },
+      });
+    }
+  }
   if (segments.length === 4 &&
       segments.slice(0, 3).join("/") === "api/public/media" &&
       request.method === "GET") {
@@ -9629,7 +9529,6 @@ async function handleRequest(request: Request): Promise<Response> {
   }
   const collaborationResponse = await handleCollaborationRequest(request, {
     pool,
-    ensureSchema,
     scheduleBackgroundTask: (task) => after(task),
     getAccountForSession,
     hasSameOrigin,
@@ -9703,7 +9602,6 @@ async function handleRequest(request: Request): Promise<Response> {
           account.is_frozen || account.must_change_password) {
         return jsonResponse(401, { error: "Sign in with an active account to access messages." });
       }
-      await ensureSchema();
       return request.method === "GET"
         ? await getMessageThread(account.id, account)
         : await sendMessage(request, account.id, account);
@@ -9737,7 +9635,6 @@ async function handleRequest(request: Request): Promise<Response> {
     try {
       const administrator = await requireAdministrator(request);
       if (!administrator) return jsonResponse(403, { error: "Administrator access is required." });
-      await ensureSchema();
       if (request.method === "POST") return sendMessage(request, segments[3], administrator);
       const target = await pool.query(
         `SELECT 1 FROM tgf_users
@@ -10346,7 +10243,6 @@ async function handleRequest(request: Request): Promise<Response> {
   if (segments.length === 2 && segments[0] === "api" && segments[1] === "locations") {
     if (request.method !== "GET") return jsonResponse(405, { error: "Method not allowed." });
     try {
-      await ensureSchema();
       const result = await pool.query<LocationRow>(
         `SELECT id, city, region, address, description, image_url, is_active, sort_order
          FROM tgf_locations
@@ -10371,7 +10267,6 @@ async function handleRequest(request: Request): Promise<Response> {
       if (!account || account.account_status !== "active" || account.is_frozen || account.must_change_password) {
         return jsonResponse(401, { error: "Sign in and update your temporary password to join class." });
       }
-      await ensureSchema();
       const liveClass = await pool.query<{ module_id: string; teacher_id: string; meeting_url: string }>(
         `SELECT l.module_id, l.teacher_id, l.meeting_url
          FROM tgf_live_classes l
@@ -10418,7 +10313,6 @@ async function handleRequest(request: Request): Promise<Response> {
           account.is_frozen || account.must_change_password) {
         return jsonResponse(401, { error: "Sign in as a student to update class presence." });
       }
-      await ensureSchema();
       const liveClass = await pool.query<{ module_id: string }>(
         `SELECT l.module_id FROM tgf_live_classes l
          JOIN tgf_modules m ON m.id = l.module_id
@@ -10480,7 +10374,10 @@ async function handleRequest(request: Request): Promise<Response> {
         return jsonResponse(403, { error: "This request must come from the TGFVP website." });
       }
       if (!loginPassword || !sessionSecret) {
-        return jsonResponse(503, { error: "Admin access is not configured on the server." });
+        return signInFailureResponse(
+          "Admin sign-in",
+          new Error("Administrator sign-in configuration is unavailable."),
+        );
       }
       if (isRateLimited(request)) {
         return jsonResponse(429, {
@@ -10511,10 +10408,15 @@ async function handleRequest(request: Request): Promise<Response> {
         const status =
           error && typeof error === "object" && "status" in error
             ? Number((error as { status: unknown }).status)
-            : 400;
-        return jsonResponse(status, {
-          error: error instanceof Error ? error.message : "The sign-in request could not be completed.",
-        });
+            : 0;
+        if (status >= 400 && status < 500) {
+          return jsonResponse(status, {
+            error: status === 401
+              ? "Incorrect email or password."
+              : "Please check your sign-in details and try again.",
+          });
+        }
+        return signInFailureResponse("Admin sign-in", error);
       }
     }
 
@@ -10535,13 +10437,15 @@ async function handleRequest(request: Request): Promise<Response> {
       return jsonResponse(403, { error: "This request must come from the TGFVP website." });
     }
     if (!sessionSecret) {
-      return jsonResponse(503, { error: "Secure sign-in is not configured on the server." });
+      return signInFailureResponse(
+        "Account sign-in",
+        new Error("Session signing configuration is unavailable."),
+      );
     }
     if (isRateLimited(request)) {
       return jsonResponse(429, { error: "Too many sign-in attempts. Try again in 15 minutes." });
     }
     try {
-      await ensureSchema();
       const body = await readJson(request);
       const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
       const password = typeof body.password === "string" ? body.password : "";
@@ -10551,7 +10455,7 @@ async function handleRequest(request: Request): Promise<Response> {
         !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
       ) {
         recordFailedLogin(request);
-        return jsonResponse(401, { error: "The email or password was not recognised." });
+        return jsonResponse(401, { error: "Incorrect email or password." });
       }
       const result = await pool.query<UserRow>(
         `SELECT id, full_name, email, password_hash, role, subsidiary,
@@ -10564,17 +10468,14 @@ async function handleRequest(request: Request): Promise<Response> {
         [email],
       );
       const user = result.rows[0];
-      if (!user || !verifyPassword(password, user.password_hash)) {
+      if (!user) {
         recordFailedLogin(request);
-        return jsonResponse(401, { error: "The email or password was not recognised." });
+        return jsonResponse(401, { error: "Incorrect email or password." });
       }
-      if (user.is_frozen) {
+      const decision = evaluateSignIn(user, password);
+      if (decision.status !== 200) {
         recordFailedLogin(request);
-        return jsonResponse(403, {
-          error: user.freeze_reason
-            ? `This account is suspended. Reason: ${user.freeze_reason}`
-            : "This account is currently suspended. Contact your TGF Group administrator.",
-        });
+        return jsonResponse(decision.status, { error: decision.error });
       }
       const address = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
       loginAttempts.delete(address);
@@ -10592,14 +10493,15 @@ async function handleRequest(request: Request): Promise<Response> {
       const status =
         error && typeof error === "object" && "status" in error
           ? Number((error as { status: unknown }).status)
-          : 400;
-      if (status) {
+          : 0;
+      if (status >= 400 && status < 500) {
         return jsonResponse(status, {
-          error: error instanceof Error ? error.message : "The sign-in request could not be completed.",
+          error: status === 401
+            ? "Incorrect email or password."
+            : "Please check your sign-in details and try again.",
         });
       }
-      safeLogFailure("Account sign-in", error);
-      return jsonResponse(503, { error: "Sign-in is temporarily unavailable." });
+      return signInFailureResponse("Account sign-in", error);
     }
   }
 
@@ -10638,7 +10540,7 @@ async function handleRequest(request: Request): Promise<Response> {
       });
     } catch (error) {
       safeLogFailure("Dashboard session lookup", error);
-      return jsonResponse(503, { error: "Your account could not be checked." });
+      return jsonResponse(503, { error: "We couldn't load your session. Please try again." });
     }
   }
 
@@ -10662,7 +10564,6 @@ async function handleRequest(request: Request): Promise<Response> {
       if (password.length < 14 || password.length > 1024) {
         return jsonResponse(400, { error: "Your new password must be at least 14 characters long." });
       }
-      await ensureSchema();
       const result = await pool.query<{ id: string }>(
         `UPDATE tgf_users
          SET password_hash = $2, must_change_password = FALSE, updated_at = NOW()
@@ -10774,7 +10675,6 @@ async function handleRequest(request: Request): Promise<Response> {
 
     if (isAdminLocationCollection && request.method === "GET") {
       try {
-        await ensureSchema();
         const result = await pool.query<LocationRow>(
           `SELECT id, city, region, address, description, image_url, is_active, sort_order
            FROM tgf_locations
@@ -11097,7 +10997,6 @@ async function handleRequest(request: Request): Promise<Response> {
       if (!teacher || teacher.role !== "teacher") {
         return jsonResponse(403, { error: "Teacher access is required." });
       }
-      await ensureSchema();
       const form = await request.formData();
       const file = form.get("file");
       if (!(file instanceof File)) {
@@ -11419,7 +11318,6 @@ async function handleRequest(request: Request): Promise<Response> {
         return jsonResponse(403, { error: "This request must come from the TGFVP website." });
       }
       try {
-        await ensureSchema();
         const result = await pool.query<{ id: string }>(
           "DELETE FROM tgf_locations WHERE id = $1 RETURNING id",
           [segments[3]],
@@ -11490,7 +11388,6 @@ async function saveLocation(
   id?: string,
 ): Promise<Response> {
   try {
-    await ensureSchema();
     const body = await readJson(request);
     const validated = validatedBody(body);
     if (validated.error) return jsonResponse(400, { error: validated.error });

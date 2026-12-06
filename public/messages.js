@@ -70,19 +70,29 @@
   }
 
   async function requestJson(url, options = {}) {
-    const response = await fetch(url, {
-      credentials: "same-origin",
-      cache: "no-store",
-      ...options,
-      headers: { ...(options.headers || {}) },
-    });
+    let response;
+    try {
+      response = await fetch(url, {
+        credentials: "same-origin",
+        cache: "no-store",
+        ...options,
+        headers: { ...(options.headers || {}) },
+      });
+    } catch {
+      throw new Error("We couldn't complete your request. Please try again.");
+    }
     let result;
     try {
       result = await response.json();
     } catch {
-      throw new Error("The server returned an unreadable response. Please try again.");
+      throw new Error("We couldn't complete your request. Please try again.");
     }
-    if (!response.ok) throw new Error(result.error || "The request could not be completed.");
+    if (!response.ok) {
+      const message = result && typeof result.error === "string"
+        ? result.error
+        : "We couldn't complete your request. Please try again.";
+      throw new Error(message);
+    }
     return result;
   }
 
