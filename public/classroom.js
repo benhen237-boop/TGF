@@ -969,6 +969,8 @@ async function loadStudentCourses(programmesSnapshot) {
               "admin-field-hint",
               pendingReview
                 ? "Your submitted payment is being reviewed. Another installment cannot be submitted until it is verified."
+                : programme.allowEarlyPayment === false && nextPaymentWindowNotOpen
+                  ? `Early payment is off. This payment is due ${formatDoualaDate(getInstallmentAvailableDate(nextInstallment))}.`
                 : nextInstallment
                   ? `Due ${formatDoualaDate(getInstallmentAvailableDate(nextInstallment))}. You can pay earlier if you prefer.`
                   : "Attach payment evidence to the selected unpaid installment, then submit.",
@@ -981,17 +983,103 @@ async function loadStudentCourses(programmesSnapshot) {
             evidenceInput.name = "paymentProof";
             evidenceInput.accept = ".pdf,.jpg,.jpeg,.png,.webp,.doc,.docx,.mp4,.mov,.webm";
             evidenceInput.setAttribute("aria-label", `Payment evidence for ${programme.title}`);
-            evidenceInput.disabled = pendingReview || !nextInstallment;
+            evidenceInput.hidden = true;
             evidenceLabel.append(evidenceInput);
+            const uploadBox = node("div", "payment-evidence-dropzone");
+            uploadBox.append(
+              node("strong", "", "Choose payment evidence"),
+              node("span", "admin-location-subtitle", "PDF, image, Word or video · up to 10 MB, or 100 MB for video"),
+            );
+            const chooseButton = node("button", "button button-quiet payment-evidence-choose", "Choose file");
+            chooseButton.type = "button";
+            uploadBox.append(chooseButton);
+            evidenceLabel.append(uploadBox);
+            const preview = node("div", "payment-evidence-preview");
+            preview.hidden = true;
+            evidenceLabel.append(preview);
             const clearPaymentError = () => {
               const message = document.querySelector("#student-course-message");
               if (message.classList.contains("is-error")) showMessage(message, "");
             };
-            installmentSelect.addEventListener("change", clearPaymentError);
+            const earlyLockedInitially = programme.allowEarlyPayment === false && nextPaymentWindowNotOpen;
+            evidenceInput.disabled = pendingReview || !nextInstallment || earlyLockedInitially;
+            uploadBox.classList.toggle("is-disabled", evidenceInput.disabled);
+            chooseButton.disabled = evidenceInput.disabled;
+            installmentSelect.addEventListener("change", () => {
+              clearPaymentError();
+              if (programme.allowEarlyPayment === false) {
+                const selected = paymentOptions.find((item) =>
+                  String(item.sequenceNumber) === installmentSelect.value);
+                const availableDate = selected ? getInstallmentAvailableDate(selected) : "";
+                const locked = Boolean(availableDate) && getDoualaToday() < availableDate;
+                evidenceInput.disabled = pendingReview || !nextInstallment || locked;
+                uploadBox.classList.toggle("is-disabled", evidenceInput.disabled);
+                chooseButton.disabled = evidenceInput.disabled;
+                paymentHint.textContent = locked
+                  ? `Early payment is off. Due ${formatDoualaDate(availableDate)}.`
+                  : `Due ${formatDoualaDate(availableDate || "")}. You can pay earlier if you prefer.`;
+              }
+            });
+            chooseButton.addEventListener("click", () => evidenceInput.click());
+            uploadBox.addEventListener("click", (event) => {
+              if (event.target !== chooseButton) evidenceInput.click();
+            });
+            uploadBox.addEventListener("dragover", (event) => {
+              event.preventDefault();
+              uploadBox.classList.add("is-dragover");
+            });
+            uploadBox.addEventListener("dragleave", () => uploadBox.classList.remove("is-dragover"));
+            uploadBox.addEventListener("drop", (event) => {
+              event.preventDefault();
+              uploadBox.classList.remove("is-dragover");
+              const file = event.dataTransfer?.files?.[0];
+              if (!file) return;
+              const transfer = new DataTransfer();
+              transfer.items.add(file);
+              evidenceInput.files = transfer.files;
+              evidenceInput.dispatchEvent(new Event("change", { bubbles: true }));
+            });
             evidenceInput.addEventListener("change", () => {
               clearPaymentError();
               const file = evidenceInput.files?.[0];
-              paymentButton.disabled = !file || file.size > paymentProofSizeLimit(file) || pendingReview;
+              preview.replaceChildren();
+              preview.hidden = !file;
+              if (!file) {
+                paymentButton.disabled = true;
+                return;
+              }
+              const validType = /\.(pdf|jpe?g|png|webp|docx?|mp4|mov|webm)$/i.test(file.name);
+              const validSize = file.size <= paymentProofSizeLimit(file);
+              const name = node("strong", "", file.name);
+              const size = node("span", "admin-location-subtitle", `${Math.max(1, Math.round(file.size / 1024))} KB`);
+              preview.append(name, size);
+              const previewActions = node("div", "payment-evidence-preview-actions");
+              const replaceButton = node("button", "small-action", "Replace");
+              replaceButton.type = "button";
+              replaceButton.addEventListener("click", () => evidenceInput.click());
+              const removeButton = node("button", "small-action small-action-danger", "Remove");
+              removeButton.type = "button";
+              removeButton.addEventListener("click", () => {
+                evidenceInput.value = "";
+                evidenceInput.dispatchEvent(new Event("change", { bubbles: true }));
+              });
+              previewActions.append(replaceButton, removeButton);
+              preview.append(previewActions);
+              if (/^image\/(jpeg|png|webp)$/i.test(file.type) || /\.(jpe?g|png|webp)$/i.test(file.name)) {
+                const image = document.createElement("img");
+                image.alt = "";
+                image.src = URL.createObjectURL(file);
+                image.addEventListener("load", () => URL.revokeObjectURL(image.src), { once: true });
+                preview.prepend(image);
+              }
+              if (!validType || !validSize) {
+                showMessage(document.querySelector("#student-course-message"),
+                  validSize ? "Choose a supported PDF, image, Word or video file." : "This file is too large. Use 10 MB or less, or 100 MB or less for video.",
+                  true);
+                paymentButton.disabled = true;
+                return;
+              }
+              paymentButton.disabled = pendingReview;
             });
 
             const paymentForm = document.createElement("form");
@@ -2982,7 +3070,9 @@ function renderTeacherDailyAnswers(submissions) {
       return;
     }
     for (const student of rows) {
-      const waiting = student.items.filter((item) => item.reviewStatus === "submitted").length;
+      const waiting = student.learnerDeleted
+        ? 0
+        : student.items.filter((item) => item.reviewStatus === "submitted").length;
       const approved = student.items.filter((item) => item.reviewStatus === "approved").length;
       const changes = student.items.filter((item) => item.reviewStatus === "changes_requested").length;
       const latest = [...student.items].sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime())[0];
@@ -3006,28 +3096,30 @@ function renderTeacherDailyAnswers(submissions) {
       );
       const detail = node("section", "teacher-daily-answer-detail");
       detail.hidden = true;
-      const messageButton = createButton("Message", () => {
-        window.location.hash = "#teacher-peer-messages";
-        window.dispatchEvent(new CustomEvent("tgf-open-learner-conversation", {
-          detail: { learnerId: student.learnerId, programmeId: latest?.programmeId },
-        }));
-      }, "small-action");
-      detail.append(summary.cloneNode(true), messageButton);
+      detail.append(summary.cloneNode(true));
+      if (!student.learnerDeleted) {
+        const messageButton = createButton("Message", () => {
+          window.location.hash = "#teacher-peer-messages";
+          window.dispatchEvent(new CustomEvent("tgf-open-learner-conversation", {
+            detail: { learnerId: student.learnerId, programmeId: latest?.programmeId },
+          }));
+        }, "small-action");
+        detail.append(messageButton);
+      }
       summary.addEventListener("click", () => {
         detail.hidden = !detail.hidden;
         if (!detail.hidden) {
           const weeks = new Map();
           for (const item of student.items) {
-            if (!item.learnerDeleted) {
-              const key = item.weekNumber;
-              if (!weeks.has(key)) weeks.set(key, []);
-              weeks.get(key).push(item);
-            }
+            const key = item.weekNumber;
+            if (!weeks.has(key)) weeks.set(key, []);
+            weeks.get(key).push(item);
           }
-          detail.queryFor?.remove;
           detail.querySelectorAll(".teacher-daily-answer-week").forEach((week) => week.remove());
           for (const [weekNumber, items] of [...weeks.entries()].sort((a, b) => a[0] - b[0])) {
-            const waitingCount = items.filter((item) => item.reviewStatus === "submitted").length;
+            const waitingCount = student.learnerDeleted
+              ? 0
+              : items.filter((item) => item.reviewStatus === "submitted").length;
             const weekDetails = document.createElement("details");
             weekDetails.className = "teacher-daily-answer-week";
             weekDetails.open = waitingCount > 0;
@@ -3042,17 +3134,26 @@ function renderTeacherDailyAnswers(submissions) {
             for (const [dayNumber, attempts] of [...days.entries()].sort((a, b) => a[0] - b[0])) {
               const day = node("article", "teacher-daily-answer-day");
               day.append(node("h4", "", `Week ${weekNumber}, Day ${dayNumber}`));
-              const latestAttempt = [...attempts].sort((a, b) => b.submissionNumber - a.submissionNumber)[0];
+              const orderedAttempts = [...attempts].sort((a, b) => b.submissionNumber - a.submissionNumber);
+              const latestAttempt = orderedAttempts[0];
               let question = "";
               const lessonContent = String(latestAttempt.lessonContent || "");
               const dayMatch = lessonContent.match(new RegExp(`Day ${dayNumber}\\s*\\|([^\\n]+)`, "i"));
               if (dayMatch) question = dayMatch[1].trim();
               day.append(node("p", "", `Question: ${question || "Daily question and activity"}`));
-              day.append(node("p", "", `Answer: ${latestAttempt.responseText || "No answer text"}`));
-              day.append(node("p", "admin-location-subtitle",
-                `Attempt ${latestAttempt.submissionNumber} · ${latestAttempt.submittedAt ? new Date(latestAttempt.submittedAt).toLocaleString() : "Date unavailable"} · ${String(latestAttempt.reviewStatus).replaceAll("_", " ")}`));
-              if (latestAttempt.teacherFeedback) day.append(node("p", "admin-location-subtitle", `Feedback: ${latestAttempt.teacherFeedback}`));
-              if (latestAttempt.reviewStatus === "submitted") {
+              for (const attempt of orderedAttempts) {
+                const attemptBlock = node("section", "teacher-daily-answer-attempt");
+                attemptBlock.append(
+                  node("p", "", `Answer: ${attempt.responseText || "No answer text"}`),
+                  node("p", "admin-location-subtitle",
+                    `Attempt ${attempt.submissionNumber} · ${attempt.submittedAt ? new Date(attempt.submittedAt).toLocaleString() : "Date unavailable"} · ${String(attempt.reviewStatus).replaceAll("_", " ")}`),
+                );
+                if (attempt.teacherFeedback) {
+                  attemptBlock.append(node("p", "admin-location-subtitle", `Feedback: ${attempt.teacherFeedback}`));
+                }
+                day.append(attemptBlock);
+              }
+              if (latestAttempt.reviewStatus === "submitted" && !student.learnerDeleted) {
                 const actions = node("div", "admin-user-controls");
                 const approve = createButton("Approve answer", () =>
                   void reviewTeacherDailyAnswer(latestAttempt, "approve", approve), "small-action");

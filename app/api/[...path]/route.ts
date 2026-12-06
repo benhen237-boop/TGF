@@ -2603,6 +2603,7 @@ async function saveProgrammePaymentPlan(
       await client.query(
         `UPDATE tgf_programmes
          SET total_fee = $2, registration_fee = $3, payment_instructions = $4,
+             allow_early_payment = COALESCE($6, allow_early_payment),
              current_payment_plan_version_id = $5, updated_at = NOW()
          WHERE id = $1`,
         [
@@ -2611,6 +2612,7 @@ async function saveProgrammePaymentPlan(
           registrationFee,
           validation.paymentPlan.paymentInstructions,
           version.rows[0].id,
+          typeof body.allowEarlyPayment === "boolean" ? body.allowEarlyPayment : null,
         ],
       );
       for (const installment of validation.paymentPlan.installments) {
@@ -7799,7 +7801,7 @@ async function listTeacherDailyAnswers(
        LEFT JOIN tgf_module_weeks week
          ON week.module_id = submission.module_id
         AND week.week_number = submission.week_number
-       WHERE submission.review_status IN ('submitted', 'changes_requested', 'approved')
+       WHERE submission.review_status IN ('submitted', 'changes_requested', 'approved', 'superseded')
          AND ($2::uuid IS NULL OR programme.id = $2)
        ORDER BY submission.submitted_at DESC LIMIT 600`,
       [teacherId, programmeId],
