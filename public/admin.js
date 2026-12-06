@@ -307,6 +307,7 @@ function setDashboardView(viewName) {
     else item.removeAttribute("aria-current");
   }
   if (viewName === "messages") window.dispatchEvent(new Event("tgf-admin-messages-open"));
+  if (viewName === "board-meetings") window.dispatchEvent(new Event("tgf-admin-board-meetings-open"));
   if (viewName === "overview") void loadAdminOverview();
   if (viewName === "enrollments") void loadEnrollments();
   if (viewName === "payments") void loadPayments();
@@ -364,6 +365,9 @@ function refreshVisibleAdminView() {
       break;
     case "messages":
       window.dispatchEvent(new Event("tgf-admin-messages-open"));
+      break;
+    case "board-meetings":
+      window.dispatchEvent(new Event("tgf-admin-board-meetings-open"));
       break;
   }
 }

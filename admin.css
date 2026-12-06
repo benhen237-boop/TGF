@@ -8820,3 +8820,117 @@
     min-height: min(72vh, 420px);
   }
 }
+
+.board-meeting-create-form,
+.board-meeting-card {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.board-meeting-create-form fieldset {
+  min-width: 0;
+  border: 1px solid var(--admin-border);
+  border-radius: 12px;
+  padding: 12px;
+}
+
+.board-meeting-create-form legend {
+  padding: 0 6px;
+  font-weight: 700;
+}
+
+.board-meeting-teacher-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 8px;
+  max-height: 260px;
+  overflow: auto;
+}
+
+.board-meeting-teacher {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  border: 1px solid var(--admin-border);
+  border-radius: 9px;
+  padding: 9px;
+  overflow-wrap: anywhere;
+}
+
+.board-meeting-teacher input {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+}
+
+.board-meeting-list,
+.board-meeting-actions {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+
+.board-meeting-card {
+  border: 1px solid var(--admin-border);
+  border-radius: 14px;
+  padding: clamp(12px, 2vw, 18px);
+  background: var(--admin-surface);
+  color: var(--admin-ink);
+  overflow-wrap: anywhere;
+}
+
+.board-meeting-card-heading,
+.board-meeting-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.board-meeting-card-heading {
+  justify-content: space-between;
+}
+
+.board-meeting-card h3,
+.board-meeting-card p {
+  min-width: 0;
+  margin: 0;
+}
+
+.board-meeting-card details {
+  min-width: 0;
+  border-top: 1px solid var(--admin-border);
+  padding-top: 10px;
+}
+
+.board-meeting-card summary {
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.board-meeting-attendee-list {
+  display: grid;
+  gap: 6px;
+  margin: 10px 0 0;
+  padding-left: 20px;
+}
+
+.board-meeting-actions .small-action,
+.board-meeting-card > .small-action {
+  min-height: 42px;
+}
+
+@media (max-width: 520px) {
+  .board-meeting-card-heading {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .board-meeting-actions > *,
+  .board-meeting-card > .small-action {
+    width: 100%;
+    text-align: center;
+  }
+}

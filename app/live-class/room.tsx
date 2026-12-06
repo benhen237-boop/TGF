@@ -106,7 +106,11 @@ function DashboardSidebar({ role }: { role: DashboardRole }) {
 }
 
 interface JoinResponse {
-  role: "teacher" | "learner";
+  role: "teacher" | "learner" | "administrator";
+  viewerId?: string;
+  isHost?: boolean;
+  sessionKind?: "course" | "board";
+  microphoneAllowed?: boolean;
   sessionId: string;
   roomName: string;
   programmeTitle: string;
@@ -116,6 +120,12 @@ interface JoinResponse {
   waitingForTeacher: boolean;
   classStatus: ClassStatus;
   recordingStatus: string;
+  maxEndAt?: string | null;
+}
+
+function isSessionHost(info: JoinResponse | null): boolean {
+  return Boolean(info && (info.isHost === true ||
+    (info.sessionKind !== "board" && info.role === "teacher")));
 }
 
 interface Attendee {
@@ -473,7 +483,7 @@ export default function LiveClassRoom() {
       `/api/collaboration/sessions/${encodeURIComponent(sessionId)}/attendance`,
     );
     setAttendees(result.attendees);
-  }, [info?.role, info?.sessionId]);
+  }, [info?.isHost, info?.role, info?.sessionId]);
 
   const refreshChat = useCallback(async (sessionId: string) => {
     const result = await requestJson<{ messages: ChatMessage[] }>(
@@ -547,7 +557,7 @@ export default function LiveClassRoom() {
     const loadCurrentState = async () => {
       try {
         await Promise.all([
-          info.role === "teacher" ? refreshAttendance(info.sessionId) : Promise.resolve(),
+          (info.role === "teacher" || info.isHost) ? refreshAttendance(info.sessionId) : Promise.resolve(),
           info.classStatus === "live" ? refreshChat(info.sessionId) : Promise.resolve(),
         ]);
       } catch (error) {
@@ -558,7 +568,7 @@ export default function LiveClassRoom() {
       source.onopen = () => {
         void Promise.all([
           refreshJoin(true),
-          info.role === "teacher" ? refreshAttendance(info.sessionId) : Promise.resolve(),
+          (info.role === "teacher" || info.isHost) ? refreshAttendance(info.sessionId) : Promise.resolve(),
           info.classStatus === "live" ? refreshChat(info.sessionId) : Promise.resolve(),
         ]).catch((error: unknown) => {
           if (active) setNotice(error instanceof Error ? error.message : "Class details could not be refreshed.");
@@ -611,7 +621,10 @@ export default function LiveClassRoom() {
   }, [info?.classStatus, info?.role, info?.sessionId, refreshAttendance, refreshChat, refreshJoin]);
 
   useEffect(() => {
-    if (!info || info.role !== "learner" || info.classStatus !== "live") return;
+    if (!info || info.classStatus !== "live" ||
+        (info.sessionKind === "board"
+          ? !(info.role === "teacher" || (info.role === "administrator" && info.isHost))
+          : info.role !== "learner")) return;
     const attendanceUrl = `/api/collaboration/sessions/${encodeURIComponent(info.sessionId)}/attendance`;
     void requestJson(`${attendanceUrl}/join`, { method: "POST" }).catch((error: unknown) => {
       setNotice(error instanceof Error ? error.message : "Your attendance could not be saved.");
@@ -620,10 +633,10 @@ export default function LiveClassRoom() {
       void requestJson(`${attendanceUrl}/leave`, { method: "POST" }).catch((error: unknown) =>
         logLiveClass("attendance leave failed", { error: String(error) }));
     };
-  }, [info?.classStatus, info?.role, info?.sessionId]);
+  }, [info?.classStatus, info?.isHost, info?.role, info?.sessionId, info?.sessionKind]);
 
   useEffect(() => {
-    if (!info || info.role !== "teacher") return;
+    if (!info || !isSessionHost(info)) return;
     let active = true;
     void Promise.all([
       getRecordingQueueSession(info.sessionId),
@@ -654,7 +667,7 @@ export default function LiveClassRoom() {
     return () => {
       active = false;
     };
-  }, [info?.classStatus, info?.role, info?.sessionId]);
+  }, [info?.classStatus, info?.isHost, info?.role, info?.sessionId]);
 
   useEffect(() => {
     if (recordingState !== "recording") return;
@@ -1135,7 +1148,8 @@ export default function LiveClassRoom() {
   uploadRecordingRef.current = uploadRecording;
 
   useEffect(() => {
-    if (!info || info.role !== "teacher" || info.classStatus !== "live" || !recordingStream) return;
+    if (!info || !isSessionHost(info) ||
+        info.classStatus !== "live" || !recordingStream) return;
     let active = true;
     void getRecordingQueueSession(info.sessionId).then((session) => {
       if (session?.endClassPending || session?.cancelClassPending) return;
@@ -1149,10 +1163,10 @@ export default function LiveClassRoom() {
     return () => {
       active = false;
     };
-  }, [info?.classStatus, info?.role, info?.sessionId, recordingStream]);
+  }, [info?.classStatus, info?.isHost, info?.role, info?.sessionId, recordingStream]);
 
   useEffect(() => {
-    if (!info || info.role !== "teacher") return;
+    if (!info || !isSessionHost(info)) return;
     let active = true;
     const onServiceWorkerMessage = (event: MessageEvent<{
       type?: string;
@@ -1340,6 +1354,24 @@ export default function LiveClassRoom() {
     }
   };
 
+  useEffect(() => {
+    if (!info || info.sessionKind !== "board" || !info.isHost ||
+        info.classStatus !== "live" || !info.maxEndAt) return;
+    const remaining = new Date(info.maxEndAt).getTime() - Date.now();
+    const timeout = window.setTimeout(() => {
+      setBusy(true);
+      setNotice("This Board meeting has reached its three-hour limit. Saving and ending the meeting…");
+      void finalizeAndUploadRecording(info.sessionId, "end")
+        .catch((error: unknown) => {
+          setNotice(error instanceof Error
+            ? error.message
+            : "The meeting reached its time limit but could not be finalized. Retry ending the meeting.");
+        })
+        .finally(() => setBusy(false));
+    }, Math.max(0, remaining));
+    return () => window.clearTimeout(timeout);
+  }, [info?.classStatus, info?.isHost, info?.maxEndAt, info?.sessionId, info?.sessionKind]);
+
   const scrollChatToLatest = (behavior: ScrollBehavior = "smooth") => {
     const list = chatMessagesRef.current;
     if (!list) return;
@@ -1428,6 +1460,7 @@ export default function LiveClassRoom() {
   }
 
   const isTeacher = info.role === "teacher";
+  const isHost = isSessionHost(info);
   const statusLabel = {
     connecting: "Connecting",
     connected: "Class live",
@@ -1443,48 +1476,50 @@ export default function LiveClassRoom() {
       : statusLabel;
   const activeStudents = attendees.filter((attendee) => attendee.isPresent).length;
   const classroomOpen = info.classStatus === "scheduled" || info.classStatus === "live";
-  const currentChatSenderId = isTeacher ? info.teacherId : chatSenderIdRef.current;
+  const currentChatSenderId = isHost
+    ? info.teacherId
+    : info.viewerId || chatSenderIdRef.current;
 
   return (
-    <div className="livekit-dashboard-shell">
+    <div className={`livekit-dashboard-shell${info.role === "administrator" ? " is-host" : ""}`}>
       {(isTeacher || info.role === "learner") && (
         <DashboardSidebar role={isTeacher ? "teacher" : "learner"} />
       )}
       <section className={`${styles.room} livekit-room`}>
       <header className={`${styles.header} livekit-header`}>
         <div className={styles.headerCopy}>
-          <p className={styles.kicker}>Live classroom · {displayedStatus}</p>
+          <p className={styles.kicker}>{info.sessionKind === "board" ? "Board meeting" : "Live classroom"} · {displayedStatus}</p>
           <h1>{info.programmeTitle}</h1>
           <p className={styles.subtitle}>
-            Tutor: {info.teacherName} <span aria-hidden="true">·</span> Live classroom
+            {info.sessionKind === "board" ? "Host" : "Tutor"}: {info.teacherName}
           </p>
         </div>
         <div className={`${styles.headerActions} livekit-header-actions`}>
           <div className={`${styles.connectionStatus} ${styles[`status_${status}`]}`} role="status">
             <span />{displayedStatus}
           </div>
-          {isTeacher && info.classStatus === "scheduled" && (
+          {isHost && info.classStatus === "scheduled" && (
             <button className="button" type="button" disabled={busy} onClick={startClass}>
-              {busy ? "Starting…" : "Start class & record"}
+              {busy ? "Starting…" : info.sessionKind === "board" ? "Start meeting & record" : "Start class & record"}
             </button>
           )}
-          {isTeacher && info.classStatus === "live" && (
+          {isHost && info.classStatus === "live" && (
             <button className="button button-danger" type="button" disabled={busy} onClick={endClass}>
-              {busy ? "Ending…" : "End class"}
+              {busy ? "Ending…" : info.sessionKind === "board" ? "End meeting" : "End class"}
             </button>
           )}
-          {isTeacher && (info.classStatus === "scheduled" || info.classStatus === "live") && (
+          {isHost && (info.classStatus === "scheduled" || info.classStatus === "live") && (
             <button className="button button-outline" type="button" disabled={busy} onClick={cancelClass}>
-              Cancel class
+              {info.sessionKind === "board" ? "Cancel meeting" : "Cancel class"}
             </button>
           )}
         </div>
       </header>
 
       {notice && <p className={`${styles.notice} livekit-recording-notice`} role="alert">{notice}</p>}
-      {isTeacher && info.classStatus === "scheduled" && (
+      {isHost && info.classStatus === "scheduled" && (
         <p className={`${styles.setupNote} livekit-recording-setup`}>
-          Your camera preview is on. Starting the class opens the browser recording picker; choose “This tab” and enable “Share tab audio.”
+          Your camera preview is on. Recording starts automatically after camera and microphone access are granted; no screen-sharing picker is needed.
         </p>
       )}
       {info.classStatus === "cancelled" && (
@@ -1505,13 +1540,16 @@ export default function LiveClassRoom() {
           <div className={`${styles.stage} livekit-main-view`} aria-label="Live classroom stage">
             <LiveMediaRoom
               sessionId={info.sessionId}
-              role={info.role === "teacher" ? "teacher" : "learner"}
+              role={info.sessionKind === "board"
+                ? isHost ? "teacher" : "learner"
+                : info.role === "teacher" ? "teacher" : "learner"}
+              microphoneAllowed={info.microphoneAllowed}
               classStatus={info.classStatus === "live" ? "live" : "scheduled"}
               teacherName={info.teacherName}
               onRecordingStream={setRecordingStream}
               onRecordingAudioResume={setRecordingAudioResume}
             />
-            {isTeacher && (recordingState !== "idle" || info.recordingStatus === "recording" || info.recordingStatus === "ready") && (
+            {isHost && (recordingState !== "idle" || info.recordingStatus === "recording" || info.recordingStatus === "ready") && (
               recordingUploadStatusVisible && info.classStatus === "live"
                 ? (
                     <div className={`${styles.recordingUploadStatus} livekit-recording-upload-status`}>
@@ -1582,7 +1620,7 @@ export default function LiveClassRoom() {
                     </span>
                 )
             )}
-            {isTeacher && info.classStatus === "live" &&
+            {isHost && info.classStatus === "live" &&
               (recordingState !== "recording" || recordingUploadActive || recordingUploadNeedsRetry || !isOnline) &&
               !recordingUploadStatusVisible && (
               <div className={`${styles.recordingControls} livekit-recording-controls`}>
@@ -1603,7 +1641,7 @@ export default function LiveClassRoom() {
             )}
           </div>
           <aside className={`${styles.sidebar} livekit-sidebar`}>
-            {isTeacher && (
+            {isHost && (
               <section className={`${styles.roster} livekit-roster`} aria-label="Class attendance">
                 <header className={styles.cardHeader}>
                   <div><p className={styles.kicker}>Live attendance</p><h2>Class roster</h2></div>
@@ -1803,7 +1841,7 @@ export default function LiveClassRoom() {
           </aside>
         </div>
       )}
-      {isTeacher && (info.classStatus === "ended" || info.classStatus === "cancelled") &&
+      {isHost && (info.classStatus === "ended" || info.classStatus === "cancelled") &&
         ["saved", "uploading", "processing", "ready"].includes(recordingState) && (
         <div className={`${styles.recovery} livekit-recording-recovery`}>
           <p role="status">

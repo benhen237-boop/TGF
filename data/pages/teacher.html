@@ -198,6 +198,13 @@
                 <h3>Live classes for your groups</h3>
                 <div class="collaboration-schedule-list" data-collab-live-sessions aria-live="polite"></div>
               </div>
+              <div class="teacher-live-sessions" data-collab-board-meetings-panel>
+                <div class="admin-panel-heading">
+                  <h3>Board meeting invitations</h3>
+                  <button class="small-action" type="button" data-collab-refresh="board-meetings">Refresh</button>
+                </div>
+                <div class="board-meeting-list" data-collab-teacher-board-meetings aria-live="polite"></div>
+              </div>
               <h3>Your next timetable class</h3>
               <div class="collaboration-schedule-list" data-collab-live-overview data-collab-teacher-overview aria-live="polite"></div>
             </section>
@@ -218,6 +225,10 @@
                   <option value="">Choose a group</option>
                 </select>
                 <p class="admin-location-subtitle" data-go-live-group-summary>Select a course and group to start.</p>
+                <div class="live-group-actions">
+                  <button class="button button-quiet" data-live-group-add-members type="button" disabled>Add members</button>
+                  <button class="button button-quiet button-danger" data-live-group-delete type="button" disabled>Delete group</button>
+                </div>
                 <details class="live-group-editor" data-live-group-editor>
                   <summary>Create a group or change its members</summary>
                   <label for="teacher-live-group-name">Group name</label>
@@ -226,8 +237,13 @@
                     <p class="admin-empty">Choose a course to load eligible students.</p>
                   </div>
                   <button class="button button-quiet" data-live-group-save type="button" disabled>Save group</button>
+                  <details class="live-group-trash">
+                    <summary>Deleted groups</summary>
+                    <div class="live-group-trash-list" data-live-group-trash></div>
+                  </details>
                 </details>
                 <p class="admin-message" data-go-live-status role="status" aria-live="polite"></p>
+                <button class="small-action" data-go-live-undo type="button" hidden>Undo delete</button>
                 <button class="button button-orange" data-go-live-submit type="submit" disabled>Go live now</button>
               </form>
               <div class="live-class-list" id="teacher-class-list"></div>

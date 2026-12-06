@@ -26,6 +26,7 @@
     serverNow: 0,
     serverClockStarted: 0,
     liveGroups: [],
+    deletedLiveGroups: [],
   };
   const dashboardThemeStorageKey = "tgf-dashboard-theme";
 
@@ -37,6 +38,61 @@
       savedTheme = window.localStorage.getItem(dashboardThemeStorageKey) || "light";
     } catch {
       savedTheme = "light";
+    }
+
+    function renderDeletedLiveGroups(form, deletedGroups) {
+      const list = form.querySelector("[data-live-group-trash]");
+      if (!list) return;
+      list.replaceChildren();
+      if (!deletedGroups.length) {
+        list.append(element("p", "admin-empty", "No deleted groups."));
+        return;
+      }
+      for (const group of deletedGroups) {
+        const row = element("article", "live-group-trash-item");
+        const copy = element("div", "live-group-trash-copy");
+        copy.append(
+          element("strong", "", group.name),
+          element("small", "", `${group.memberCount} saved learner${group.memberCount === 1 ? "" : "s"}`),
+        );
+        const restore = element("button", "small-action", "Restore");
+        restore.type = "button";
+        restore.addEventListener("click", async () => {
+          restore.disabled = true;
+          try {
+            await request(`/api/collaboration/live-groups/${encodeURIComponent(group.id)}/restore`, {
+              method: "POST",
+              body: JSON.stringify({}),
+            });
+            await loadLiveGroupEditor(form, group.id);
+            setStatus(form.querySelector("[data-go-live-status]"), "Group restored.");
+          } catch (error) {
+            setStatus(form.querySelector("[data-go-live-status]"), error.message, true);
+            restore.disabled = false;
+          }
+        });
+        const purge = element("button", "small-action small-action-danger", "Delete permanently");
+        purge.type = "button";
+        purge.addEventListener("click", async () => {
+          if (!(await window.tgfDialogs.confirm(
+            `Permanently delete "${group.name}" and its saved member list? Past class history will be kept.`,
+          ))) return;
+          purge.disabled = true;
+          try {
+            await request(`/api/collaboration/live-groups/${encodeURIComponent(group.id)}/permanent`, {
+              method: "DELETE",
+              body: JSON.stringify({}),
+            });
+            await loadLiveGroupEditor(form);
+            setStatus(form.querySelector("[data-go-live-status]"), "Group and saved members permanently deleted. Past class history was kept.");
+          } catch (error) {
+            setStatus(form.querySelector("[data-go-live-status]"), error.message, true);
+            purge.disabled = false;
+          }
+        });
+        row.append(copy, restore, purge);
+        list.append(row);
+      }
     }
     if (!["light", "dark"].includes(savedTheme)) savedTheme = "light";
     page.classList.toggle("is-dark", savedTheme === "dark");
@@ -71,8 +127,11 @@
     const members = form.querySelector("[data-live-group-members]");
     const save = form.querySelector("[data-live-group-save]");
     const submit = form.querySelector("[data-go-live-submit]");
+    const addMembers = form.querySelector("[data-live-group-add-members]");
+    const deleteGroup = form.querySelector("[data-live-group-delete]");
     if (!course || !group || !name || !members || !save || !submit) return;
     const selectedMembers = members.querySelectorAll("input[type=checkbox]:checked").length;
+    const availableMembers = members.querySelectorAll("input[type=checkbox]").length;
     const savedGroup = state.liveGroups.find((item) => item.id === group.value);
     const selectedIds = Array.from(
       members.querySelectorAll("input[type=checkbox]:checked"),
@@ -84,7 +143,10 @@
       selectedIds.length !== savedIds.length ||
       selectedIds.some((id, index) => id !== savedIds[index]);
     save.disabled = !course.value || name.value.trim().length < 2 || selectedMembers === 0;
-    submit.disabled = !course.value || !savedGroup || groupHasUnsavedChanges;
+    submit.disabled = !course.value || !savedGroup || groupHasUnsavedChanges ||
+      savedGroup.memberIds.length === 0;
+    if (addMembers) addMembers.disabled = !course.value || availableMembers === 0;
+    if (deleteGroup) deleteGroup.disabled = !savedGroup;
   }
 
   function renderLiveGroupMembers(form, students, selectedIds = []) {
@@ -122,6 +184,7 @@
     const editor = form.querySelector("[data-live-group-editor]");
     const summary = form.querySelector("[data-go-live-group-summary]");
     const status = form.querySelector("[data-go-live-status]");
+    const undoButton = form.querySelector("[data-go-live-undo]");
     const requestedProgrammeId = course?.value || "";
     if (!course || !groupSelect || !name || !members || !save) return false;
     groupSelect.replaceChildren();
@@ -131,6 +194,7 @@
     placeholder.selected = true;
     groupSelect.append(placeholder);
     state.liveGroups = [];
+    state.deletedLiveGroups = [];
     if (!course.value) {
       groupSelect.disabled = false;
       if (editor) editor.open = false;
@@ -147,6 +211,7 @@
       const result = await request(`/api/collaboration/live-groups?programmeId=${encodeURIComponent(requestedProgrammeId)}`);
       if (course.value !== requestedProgrammeId) return false;
       state.liveGroups = result.groups || [];
+      state.deletedLiveGroups = result.deletedGroups || [];
       const createOption = element("option", "", "Create a new group");
       createOption.value = "new";
       groupSelect.append(createOption);
@@ -163,12 +228,16 @@
       name.value = selectedGroup ? selectedGroup.name : "";
       if (summary) {
         summary.textContent = selectedGroup
-          ? `${selectedGroup.memberIds.length} saved learner${selectedGroup.memberIds.length === 1 ? "" : "s"}; only eligible learners will be invited.`
+          ? selectedGroup.memberIds.length
+            ? `${selectedGroup.memberIds.length} eligible learner${selectedGroup.memberIds.length === 1 ? "" : "s"} saved; only these learners will be invited.`
+            : "This group has no currently eligible learners. Add members before going live."
           : state.liveGroups.length
             ? "Choose a saved group to go live, or create one below."
             : "No groups saved for this course yet. Create one below to continue.";
       }
       renderLiveGroupMembers(form, result.students || [], selectedGroup?.memberIds || []);
+      renderDeletedLiveGroups(form, state.deletedLiveGroups);
+      if (undoButton) undoButton.hidden = true;
       setStatus(status, "");
       updateLiveGroupControls(form);
       return true;
@@ -226,6 +295,9 @@
     const name = form.querySelector("[data-live-group-name]");
     const save = form.querySelector("[data-live-group-save]");
     const members = form.querySelector("[data-live-group-members]");
+    const addMembers = form.querySelector("[data-live-group-add-members]");
+    const deleteGroup = form.querySelector("[data-live-group-delete]");
+    const undoButton = form.querySelector("[data-go-live-undo]");
     const summary = form.querySelector("[data-go-live-group-summary]");
     course?.addEventListener("change", () => {
       publishTeacherProgrammeSelection(course.value);
@@ -238,7 +310,9 @@
       name.value = selected ? selected.name : "";
       if (summary) {
         summary.textContent = selected
-          ? `${selected.memberIds.length} saved learner${selected.memberIds.length === 1 ? "" : "s"}; only eligible learners will be invited.`
+          ? selected.memberIds.length
+            ? `${selected.memberIds.length} eligible learner${selected.memberIds.length === 1 ? "" : "s"} saved; only these learners will be invited.`
+            : "This group has no currently eligible learners. Add members before going live."
           : group.value === "new" ? "Choose active, approved learners for this new group." : "Select a saved group to start.";
       }
       const membersEditor = form.querySelector("[data-live-group-members]");
@@ -251,6 +325,13 @@
         if (!studentIds.length) renderLiveGroupMembers(form, []);
       }
       updateLiveGroupControls(form);
+    });
+    addMembers?.addEventListener("click", () => {
+      const editor = form.querySelector("[data-live-group-editor]");
+      if (editor) editor.open = true;
+      const firstMember = members.querySelector("input[type=checkbox]");
+      if (firstMember) firstMember.focus();
+      else members.scrollIntoView({ behavior: "smooth", block: "nearest" });
     });
     name?.addEventListener("input", () => updateLiveGroupControls(form));
     members?.addEventListener("change", () => updateLiveGroupControls(form));
@@ -280,6 +361,54 @@
         setStatus(form.querySelector("[data-go-live-status]"), error.message, true);
       } finally {
         updateLiveGroupControls(form);
+      }
+    });
+    deleteGroup?.addEventListener("click", async () => {
+      const selected = state.liveGroups.find((item) => item.id === group.value);
+      if (!selected) return;
+      const confirmed = await window.tgfDialogs.confirm(
+        `Move "${selected.name}" to Deleted groups? Past class records will be kept.`,
+      );
+      if (!confirmed) return;
+      let upcomingAction;
+      if (selected.upcomingSessionCount > 0) {
+        const cancelUpcoming = await window.tgfDialogs.confirm(
+          `${selected.upcomingSessionCount} upcoming class${selected.upcomingSessionCount === 1 ? "" : "es"} use this group. ` +
+          "Choose OK to cancel them and notify invitees. Choose Cancel to keep them and detach the group.",
+        );
+        upcomingAction = cancelUpcoming ? "cancel" : "detach";
+      }
+      deleteGroup.disabled = true;
+      try {
+        const result = await request(`/api/collaboration/live-groups/${encodeURIComponent(selected.id)}`, {
+          method: "DELETE",
+          body: JSON.stringify(upcomingAction ? { upcomingAction } : {}),
+        });
+        await loadLiveGroupEditor(form);
+        setStatus(form.querySelector("[data-go-live-status]"), result.message || "Group moved to deleted groups.");
+        if (undoButton) {
+          undoButton.hidden = false;
+          undoButton.dataset.groupId = selected.id;
+        }
+      } catch (error) {
+        setStatus(form.querySelector("[data-go-live-status]"), error.message, true);
+        updateLiveGroupControls(form);
+      }
+    });
+    undoButton?.addEventListener("click", async () => {
+      const groupId = undoButton.dataset.groupId || "";
+      if (!groupId) return;
+      undoButton.disabled = true;
+      try {
+        await request(`/api/collaboration/live-groups/${encodeURIComponent(groupId)}/restore`, {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        await loadLiveGroupEditor(form, groupId);
+        setStatus(form.querySelector("[data-go-live-status]"), "Group restored.");
+      } catch (error) {
+        setStatus(form.querySelector("[data-go-live-status]"), error.message, true);
+        undoButton.disabled = false;
       }
     });
     form.addEventListener("submit", async (event) => {
@@ -1858,11 +1987,279 @@
     }
   }
 
+  let boardMeetingTeachers = [];
+  let boardMeetingTeachersLoaded = false;
+
+  function renderBoardMeetingTeachers(target, selectedIds = []) {
+    if (!target) return;
+    target.replaceChildren();
+    const selected = new Set(selectedIds);
+    if (!boardMeetingTeachers.length) {
+      target.append(element("p", "admin-empty", "No active approved teachers are available."));
+      return;
+    }
+    for (const teacher of boardMeetingTeachers) {
+      const label = element("label", "board-meeting-teacher");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.name = "inviteeIds";
+      checkbox.value = teacher.id;
+      checkbox.checked = selected.has(teacher.id);
+      const name = element("span", "", teacher.name);
+      label.append(checkbox, name);
+      target.append(label);
+    }
+  }
+
+  async function loadBoardMeetingTeachers() {
+    if (state.account?.role !== "administrator" || boardMeetingTeachersLoaded) return;
+    const result = await request("/api/collaboration/board-meeting-teachers", { cache: "no-store" });
+    boardMeetingTeachers = Array.isArray(result.teachers) ? result.teachers : [];
+    boardMeetingTeachersLoaded = true;
+    renderBoardMeetingTeachers(document.querySelector("[data-board-meeting-teachers]"));
+  }
+
+  function renderBoardMeetingCard(meeting, administrator) {
+    const card = element("article", "board-meeting-card");
+    const heading = element("div", "board-meeting-card-heading");
+    const title = element("h3", "", meeting.title);
+    const status = element("span", "visibility-badge", meeting.classStatus === "live"
+      ? "Live"
+      : meeting.classStatus === "ended"
+        ? "Ended"
+        : meeting.classStatus === "cancelled" ? "Cancelled" : "Scheduled");
+    heading.append(title, status);
+    card.append(heading, element("p", "admin-location-subtitle", `Hosted by ${meeting.hostName} · ${meeting.classDate}`));
+
+    if (meeting.classStatus === "scheduled" || meeting.classStatus === "live") {
+      const join = element("a", "small-action", meeting.classStatus === "live" ? "Join meeting" : "Open meeting");
+      join.href = `/live-class?sessionId=${encodeURIComponent(meeting.sessionId)}`;
+      card.append(join);
+    }
+    if (administrator && meeting.classStatus !== "ended" && meeting.classStatus !== "cancelled") {
+      const cancel = element("button", "small-action small-action-danger", "Cancel meeting");
+      cancel.type = "button";
+      cancel.addEventListener("click", async () => {
+        if (!(await window.tgfDialogs.confirm("Cancel this Board meeting for all invited teachers?"))) return;
+        cancel.disabled = true;
+        try {
+          await request(`/api/collaboration/sessions/${encodeURIComponent(meeting.sessionId)}/cancel`, {
+            method: "POST",
+            body: JSON.stringify({}),
+          });
+          await loadBoardMeetings();
+        } catch (error) {
+          setStatus(card.querySelector("[data-board-meeting-status]"), error.message, true);
+          cancel.disabled = false;
+        }
+      });
+      card.append(cancel);
+    }
+
+    const invitees = element("p", "admin-location-subtitle",
+      meeting.invitees.length
+        ? `Invited: ${meeting.invitees.map((invitee) => invitee.name).join(", ")}`
+        : "No teachers are currently invited.");
+    card.append(invitees);
+    const attendance = element("details", "board-meeting-attendance");
+    const attendanceSummary = element("summary", "",
+      `Attendance · ${meeting.attendees.length} ${meeting.attendees.length === 1 ? "person" : "people"}`);
+    attendance.append(attendanceSummary);
+    if (!meeting.attendees.length) {
+      attendance.append(element("p", "admin-empty", "No attendance has been recorded yet."));
+    } else {
+      const attendeeList = element("ul", "board-meeting-attendee-list");
+      for (const attendee of meeting.attendees) {
+        const label = attendee.isPresent ? "Present now" : formatRecordingDuration(attendee.attendanceSeconds);
+        attendeeList.append(element("li", "", `${attendee.name} · ${label}`));
+      }
+      attendance.append(attendeeList);
+    }
+    card.append(attendance);
+
+    if (meeting.recordingStatus === "ready" &&
+        (administrator || meeting.recordingShared)) {
+      const recordingActions = element("div", "board-meeting-actions");
+      const watch = element("a", "small-action", "Watch recording");
+      watch.href = meeting.playbackUrl || `/api/collaboration/sessions/${encodeURIComponent(meeting.sessionId)}/video`;
+      watch.target = "_blank";
+      watch.rel = "noopener noreferrer";
+      recordingActions.append(watch);
+      if (administrator) {
+        const share = element("button", "small-action", "Share recording with invitees");
+        share.type = "button";
+        share.addEventListener("click", async () => {
+          share.disabled = true;
+          try {
+            const result = await request(
+              `/api/collaboration/board-meetings/${encodeURIComponent(meeting.sessionId)}/share-recording`,
+              { method: "POST", body: JSON.stringify({}) },
+            );
+            setStatus(card.querySelector("[data-board-meeting-status]"), result.message || "Recording shared.");
+          } catch (error) {
+            setStatus(card.querySelector("[data-board-meeting-status]"), error.message, true);
+          } finally {
+            share.disabled = false;
+          }
+        });
+        const rename = element("button", "small-action", "Rename recording");
+        rename.type = "button";
+        rename.addEventListener("click", async () => {
+          const nextTitle = await window.tgfDialogs.prompt("Recording title", meeting.recordingTitle || meeting.title);
+          if (nextTitle === null) return;
+          rename.disabled = true;
+          try {
+            await request(`/api/collaboration/recordings/${encodeURIComponent(meeting.sessionId)}/title`, {
+              method: "PATCH",
+              body: JSON.stringify({ title: nextTitle }),
+            });
+            await loadBoardMeetings();
+          } catch (error) {
+            setStatus(card.querySelector("[data-board-meeting-status]"), error.message, true);
+            rename.disabled = false;
+          }
+        });
+        const moveToTrash = element("button", "small-action small-action-danger", "Move recording to Trash");
+        moveToTrash.type = "button";
+        moveToTrash.addEventListener("click", async () => {
+          if (!(await window.tgfDialogs.confirm("Move this recording to Trash? An administrator can restore it within 30 days."))) return;
+          moveToTrash.disabled = true;
+          try {
+            await request(`/api/collaboration/recordings/${encodeURIComponent(meeting.sessionId)}`, {
+              method: "DELETE",
+              body: JSON.stringify({}),
+            });
+            await loadBoardMeetings();
+          } catch (error) {
+            setStatus(card.querySelector("[data-board-meeting-status]"), error.message, true);
+            moveToTrash.disabled = false;
+          }
+        });
+        recordingActions.append(share, rename, moveToTrash);
+      }
+      card.append(recordingActions);
+    } else if (meeting.recordingStatus === "ready") {
+      card.append(element("p", "admin-location-subtitle", "Recording ready. The administrator has not shared it with invitees yet."));
+    } else if (meeting.classStatus === "ended") {
+      card.append(element("p", "admin-location-subtitle", `Recording status: ${meeting.recordingStatus}`));
+    }
+
+    if (administrator) {
+      const inviteDetails = element("details", "board-meeting-invitations");
+      inviteDetails.append(element("summary", "", "Invite additional teachers"));
+      const teacherList = element("div", "board-meeting-teacher-list");
+      const currentIds = meeting.invitees.map((invitee) => invitee.id);
+      renderBoardMeetingTeachers(teacherList, currentIds);
+      for (const input of teacherList.querySelectorAll("input")) {
+        if (currentIds.includes(input.value)) input.disabled = true;
+      }
+      const addInvitees = element("button", "small-action", "Send invitations");
+      addInvitees.type = "button";
+      addInvitees.addEventListener("click", async () => {
+        const inviteeIds = Array.from(
+          teacherList.querySelectorAll("input:checked:not(:disabled)"),
+          (input) => input.value,
+        );
+        if (!inviteeIds.length) {
+          setStatus(card.querySelector("[data-board-meeting-status]"), "Choose at least one new teacher.", true);
+          return;
+        }
+        addInvitees.disabled = true;
+        try {
+          const result = await request(
+            `/api/collaboration/board-meetings/${encodeURIComponent(meeting.sessionId)}/invitations`,
+            { method: "POST", body: JSON.stringify({ inviteeIds }) },
+          );
+          await loadBoardMeetings();
+          setStatus(card.querySelector("[data-board-meeting-status]"), result.message || "Invitations sent.");
+        } catch (error) {
+          setStatus(card.querySelector("[data-board-meeting-status]"), error.message, true);
+          addInvitees.disabled = false;
+        }
+      });
+      inviteDetails.append(teacherList, addInvitees);
+      card.append(inviteDetails);
+    }
+    const message = element("p", "admin-message");
+    message.dataset.boardMeetingStatus = "";
+    message.setAttribute("role", "status");
+    card.append(message);
+    return card;
+  }
+
+  async function loadBoardMeetings() {
+    const lists = [
+      ...document.querySelectorAll("[data-collab-admin-board-meetings], [data-collab-teacher-board-meetings]"),
+    ];
+    const createForm = document.querySelector("[data-board-meeting-create]");
+    if (!lists.length && !createForm) return;
+    for (const list of lists) list.replaceChildren(element("p", "admin-empty", "Loading meetings…"));
+    try {
+      await loadBoardMeetingTeachers();
+      const result = await request("/api/collaboration/board-meetings", { cache: "no-store" });
+      const meetings = Array.isArray(result.meetings) ? result.meetings : [];
+      for (const list of lists) {
+        list.replaceChildren();
+        const administrator = list.hasAttribute("data-collab-admin-board-meetings");
+        if (!meetings.length) {
+          list.append(element("p", "admin-empty", "No Board meetings have been scheduled."));
+          continue;
+        }
+        for (const meeting of meetings) list.append(renderBoardMeetingCard(meeting, administrator));
+      }
+    } catch (error) {
+      for (const list of lists) {
+        list.replaceChildren(element("p", "admin-message is-error", error.message));
+        const retry = element("button", "small-action", "Retry");
+        retry.type = "button";
+        retry.addEventListener("click", () => void loadBoardMeetings());
+        list.append(retry);
+      }
+    }
+  }
+
+  function initializeBoardMeetingForm() {
+    const form = document.querySelector("[data-board-meeting-create]");
+    if (!form || form.dataset.initialized) return;
+    form.dataset.initialized = "true";
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const button = form.querySelector('button[type="submit"]');
+      const inviteeIds = Array.from(
+        form.querySelectorAll("[data-board-meeting-teachers] input:checked"),
+        (input) => input.value,
+      );
+      if (!inviteeIds.length) {
+        setStatus(form.querySelector("[data-board-meeting-create-status]"), "Choose at least one teacher to invite.", true);
+        return;
+      }
+      button.disabled = true;
+      setStatus(form.querySelector("[data-board-meeting-create-status]"), "Creating meeting…");
+      try {
+        const title = form.querySelector('[name="title"]').value.trim();
+        await request("/api/collaboration/board-meetings", {
+          method: "POST",
+          body: JSON.stringify({ title, inviteeIds }),
+        });
+        form.reset();
+        renderBoardMeetingTeachers(form.querySelector("[data-board-meeting-teachers]"));
+        setStatus(form.querySelector("[data-board-meeting-create-status]"), "Meeting created and invitations sent.");
+        await loadBoardMeetings();
+      } catch (error) {
+        setStatus(form.querySelector("[data-board-meeting-create-status]"), error.message, true);
+      } finally {
+        button.disabled = false;
+      }
+    });
+  }
+
   function refreshAll() {
     void loadTimetables();
     void loadSchedule();
     void loadLiveSessions();
     void loadRecordings();
+    initializeBoardMeetingForm();
+    void loadBoardMeetings();
     void loadNotifications();
     document.querySelectorAll("[data-collaboration-root]").forEach((root) => void loadChatContacts(root));
   }
@@ -1915,6 +2312,9 @@
         name: "",
       }, root);
       window.location.hash = "#teacher-peer-messages";
+    });
+    window.addEventListener("tgf-admin-board-meetings-open", () => {
+      void loadBoardMeetings();
     });
     window.addEventListener("tgf:teacher-course-change", (event) => {
       if (state.account?.role !== "teacher") return;
@@ -1987,6 +2387,8 @@
           void loadSchedule();
         } else if (type === "recordings") {
           void loadRecordings();
+        } else if (type === "board-meetings") {
+          void loadBoardMeetings();
         } else {
           document.querySelectorAll("[data-collaboration-root]").forEach((root) => void loadChatContacts(root));
         }
@@ -2003,6 +2405,7 @@
       button.addEventListener("click", () => {
         if (button.dataset.adminView === "weekly-timetables") void loadTimetables();
         if (button.dataset.adminView === "general-classes") void loadRecordings();
+        if (button.dataset.adminView === "board-meetings") void loadBoardMeetings();
       });
     });
     window.addEventListener("tgf-account-authenticated", () => {

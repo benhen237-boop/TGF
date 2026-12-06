@@ -114,6 +114,7 @@ function peerConnectionKey(participantId: string, direction: PeerMediaDirection)
 interface LiveMediaRoomProps {
   sessionId: string;
   role: "teacher" | "learner";
+  microphoneAllowed?: boolean;
   classStatus: "scheduled" | "live";
   teacherName: string;
   onRecordingStream: (stream: MediaStream | null) => void;
@@ -628,6 +629,7 @@ function ParticipantTile({
 export default function LiveMediaRoom({
   sessionId,
   role,
+  microphoneAllowed: initialMicrophoneAllowed = false,
   classStatus,
   teacherName,
   onRecordingStream,
@@ -639,7 +641,7 @@ export default function LiveMediaRoom({
   const [localVideo, setLocalVideo] = useState<MediaStream | null>(null);
   const [cameraOn, setCameraOn] = useState(false);
   const [microphoneOn, setMicrophoneOn] = useState(false);
-  const [microphoneAllowed, setMicrophoneAllowed] = useState(isTeacher);
+  const [microphoneAllowed, setMicrophoneAllowed] = useState(isTeacher || initialMicrophoneAllowed);
   const [screenOn, setScreenOn] = useState(false);
   const [mediaState, setMediaState] = useState<"connecting" | "connected" | "waiting" | "failed">(
     classStatus === "live" ? "connecting" : "waiting",
@@ -667,7 +669,7 @@ export default function LiveMediaRoom({
   const cameraOnRef = useRef(false);
   const microphoneOnRef = useRef(false);
   const screenOnRef = useRef(false);
-  const microphoneAllowedRef = useRef(isTeacher);
+  const microphoneAllowedRef = useRef(isTeacher || initialMicrophoneAllowed);
   const heartbeatRef = useRef<(() => Promise<void>) | null>(null);
   const peerConnectionsRef = useRef(new Map<string, PeerConnectionState>());
   const localSendDirection: PeerMediaDirection = isTeacher ? "t2s" : "s2t";
@@ -2571,13 +2573,13 @@ export default function LiveMediaRoom({
         headers: { "Content-Type": "application/json" },
         body: leaveBody,
       }).catch(() => undefined);
-      microphoneAllowedRef.current = isTeacher;
+      microphoneAllowedRef.current = isTeacher || initialMicrophoneAllowed;
       microphoneOnRef.current = false;
       setMicrophoneOn(false);
       screenOnRef.current = false;
       setScreenOn(false);
     };
-  }, [classStatus, ensureCamera, ensureMicrophone, isTeacher, mediaUrl, setCameraCaptureQuality, upsertRemoteMedia]);
+  }, [classStatus, ensureCamera, ensureMicrophone, initialMicrophoneAllowed, isTeacher, mediaUrl, setCameraCaptureQuality, upsertRemoteMedia]);
 
   const updateCamera = async (enabled: boolean) => {
     try {

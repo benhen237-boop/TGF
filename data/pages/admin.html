@@ -78,6 +78,7 @@
               <button type="button" data-admin-view="materials">Learning materials review</button>
               <button type="button" data-admin-view="weekly-timetables">Weekly timetable approvals</button>
               <button type="button" data-admin-view="general-classes">General Classes</button>
+              <button type="button" data-admin-view="board-meetings">Board meetings</button>
               <button type="button" data-admin-view="teacher-profiles">Teacher profiles</button>
               <button type="button" data-admin-view="messages">Messages <span id="admin-messages-nav-count" hidden></span></button>
               <button type="button" data-admin-view="attendance">Weekly attendance</button>
@@ -311,6 +312,26 @@
               </div>
               <p class="admin-intro">Browse recordings by course and class date. Recordings become available after the class ends and processing finishes.</p>
               <div class="collaboration-recording-list" data-collab-admin-recordings aria-live="polite"></div>
+            </section>
+
+            <section class="admin-panel enrollment-panel" id="admin-board-meetings" data-admin-view-panel="board-meetings" aria-labelledby="board-meetings-heading" hidden>
+              <div class="admin-panel-heading">
+                <div><p class="micro-label">Leadership</p><h2 id="board-meetings-heading">Board meetings</h2></div>
+                <button class="small-action" type="button" data-collab-refresh="board-meetings">Refresh</button>
+              </div>
+              <p class="admin-intro">Create administrator-hosted meetings, invite approved teachers, review attendance and explicitly share ready recordings.</p>
+              <form class="admin-form board-meeting-create-form" data-board-meeting-create>
+                <label for="board-meeting-title">Meeting title</label>
+                <input id="board-meeting-title" name="title" maxlength="120" placeholder="Board meeting">
+                <fieldset>
+                  <legend>Invite teachers</legend>
+                  <div class="board-meeting-teacher-list" data-board-meeting-teachers></div>
+                </fieldset>
+                <p class="admin-message" data-board-meeting-create-status role="status" aria-live="polite"></p>
+                <button class="button button-orange" type="submit">Create meeting</button>
+              </form>
+              <h3>Meeting history</h3>
+              <div class="board-meeting-list" data-collab-admin-board-meetings aria-live="polite"></div>
             </section>
 
             <section class="admin-panel enrollment-panel" id="admin-attendance" data-admin-view-panel="attendance" aria-labelledby="attendance-heading" hidden>

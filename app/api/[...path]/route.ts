@@ -880,13 +880,17 @@ async function listAdminTrash(): Promise<Response> {
          WHERE programme.deleted_at IS NOT NULL
          UNION ALL
          SELECT session.id,
-                programme.title || ' · ' || to_char(session.class_date, 'Mon DD, YYYY'),
-                session.recording_deleted_at, 'ready'::text, teacher.full_name,
+                COALESCE(meeting.title, programme.title, 'Board meeting') ||
+                  ' · ' || to_char(session.class_date, 'Mon DD, YYYY'),
+                session.recording_deleted_at, 'ready'::text,
+                COALESCE(teacher.full_name, host.full_name, 'Administrator'),
                 'class-recording'::text, session.recording_purge_started_at,
                 0::int, 0::int
          FROM tgf_live_sessions session
-         JOIN tgf_programmes programme ON programme.id = session.programme_id
-         JOIN tgf_users teacher ON teacher.id = session.teacher_id
+         LEFT JOIN tgf_programmes programme ON programme.id = session.programme_id
+         LEFT JOIN tgf_board_meetings meeting ON meeting.session_id = session.id
+         LEFT JOIN tgf_users teacher ON teacher.id = session.teacher_id
+         LEFT JOIN tgf_users host ON host.id = session.host_user_id
          WHERE session.recording_deleted_at IS NOT NULL
        ) trash
        ORDER BY deleted_at DESC, lower(title)`,
