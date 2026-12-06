@@ -132,6 +132,64 @@ async function isBoardMeetingInvitee(
   return Boolean(result.rowCount);
 }
 
+async function expireBoardMeetings(
+  services: CollaborationServices,
+  sessionId?: string,
+): Promise<void> {
+  const expired = await services.pool.query<{
+    id: string;
+    host_user_id: string | null;
+  }>(
+    `UPDATE tgf_live_sessions
+     SET class_status = 'ended',
+         ended_at = COALESCE(ended_at, NOW()),
+         recording_status = CASE
+           WHEN recording_status = 'recording' THEN 'uploading'
+           ELSE recording_status
+         END,
+         updated_at = NOW()
+     WHERE session_kind = 'board' AND class_status = 'live'
+       AND ended_at IS NULL AND max_end_at IS NOT NULL
+       AND max_end_at <= NOW()
+       AND ($1::uuid IS NULL OR id = $1)
+     RETURNING id, host_user_id`,
+    [sessionId && isUuid(sessionId) ? sessionId : null],
+  );
+  for (const meeting of expired.rows) {
+    await services.pool.query(
+      `UPDATE tgf_live_session_attendance
+       SET total_seconds = total_seconds +
+             GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - current_joined_at)))::integer),
+           current_joined_at = NULL, last_left_at = NOW()
+       WHERE session_id = $1 AND current_joined_at IS NOT NULL`,
+      [meeting.id],
+    );
+    await services.pool.query(
+      "DELETE FROM tgf_live_class_media_signals WHERE session_id = $1",
+      [meeting.id],
+    );
+    await services.pool.query(
+      "DELETE FROM tgf_live_class_media_participants WHERE session_id = $1",
+      [meeting.id],
+    );
+    await services.pool.query(
+      `DELETE FROM tgf_notifications
+       WHERE notification_type = 'live-class-invitation'
+         AND data ->> 'liveSessionId' = $1`,
+      [meeting.id],
+    );
+    const invitees = await services.pool.query<{ user_id: string }>(
+      "SELECT user_id FROM tgf_live_session_invites WHERE session_id = $1",
+      [meeting.id],
+    );
+    const recipients = invitees.rows.map((invitee) => invitee.user_id);
+    if (meeting.host_user_id) recipients.push(meeting.host_user_id);
+    recipients.push("administrator");
+    await Promise.all(recipients.map((recipient) =>
+      publishCollaborationEvent(services.pool, recipient, "live-session-ended", meeting.id)));
+  }
+}
+
 interface LiveClassChatSession extends QueryResultRow {
   id: string;
   room_name: string;
