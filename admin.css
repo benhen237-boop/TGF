@@ -48,6 +48,13 @@
 
 .dashboard-refresh-action {
   min-height: 44px;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.teacher-course-context .dashboard-refresh-action {
+  width: max-content;
+  max-width: 100%;
 }
 
 .corporate-content-shortcuts {
@@ -5557,9 +5564,31 @@
 
 .teacher-daily-answer-controls {
   display: grid;
-  grid-template-columns: minmax(220px, 1fr) 220px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 220px);
   gap: 10px;
   margin-bottom: 12px;
+}
+
+.teacher-daily-answer-controls input,
+.teacher-daily-answer-controls select {
+  width: 100%;
+  min-width: 0;
+}
+
+.teacher-daily-answer-results,
+.teacher-daily-answer-student,
+.teacher-daily-answer-student-info,
+.teacher-daily-answer-detail,
+.teacher-daily-answer-day-panel {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.teacher-daily-answer-student-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
 }
 
 .teacher-daily-answer-summary {
@@ -5568,11 +5597,30 @@
   grid-template-columns: 48px minmax(0, 1fr);
   gap: 6px 12px;
   align-items: center;
+  min-width: 0;
+  padding: 8px;
   text-align: left;
   border: 0;
   background: transparent;
   color: inherit;
   cursor: pointer;
+}
+
+.teacher-daily-answer-summary:focus-visible,
+.teacher-daily-answer-day-toggle:focus-visible,
+.teacher-daily-answer-close:focus-visible {
+  outline: 3px solid var(--admin-accent, #ef8b3c);
+  outline-offset: 2px;
+}
+
+.teacher-daily-answer-student-info {
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+
+.teacher-daily-answer-name {
+  overflow-wrap: anywhere;
 }
 
 .teacher-daily-answer-avatar {
@@ -5594,10 +5642,48 @@
   object-fit: cover;
 }
 
+.teacher-daily-answer-message-button {
+  min-height: 44px;
+  white-space: nowrap;
+}
+
 .teacher-daily-answer-detail {
   margin-top: 12px;
   padding-top: 12px;
   border-top: 1px solid var(--admin-border);
+}
+
+.teacher-daily-answer-detail-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.teacher-daily-answer-close {
+  display: inline-grid;
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  flex: 0 0 44px;
+  place-items: center;
+  border: 1px solid var(--admin-border);
+  border-radius: 8px;
+  background: var(--admin-surface);
+  color: inherit;
+  font-size: 24px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.teacher-daily-answer-module {
+  margin-top: 14px;
+}
+
+.teacher-daily-answer-module > h4,
+.teacher-daily-answer-week > h5,
+.teacher-daily-answer-day-panel > h5 {
+  margin: 8px 0;
 }
 
 .teacher-daily-answer-week {
@@ -5606,21 +5692,112 @@
 
 .teacher-daily-answer-day {
   margin: 10px 0;
-  padding: 12px;
   border: 1px solid var(--admin-border);
   border-radius: 8px;
+  overflow: hidden;
+}
+
+.teacher-daily-answer-day-toggle {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  gap: 5px;
+  padding: 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.teacher-daily-answer-day-meta {
+  overflow-wrap: anywhere;
+  color: var(--admin-muted, #756b61);
+  font-size: 0.9em;
+}
+
+.teacher-daily-answer-day-panel {
+  padding: 12px;
+  border-top: 1px solid var(--admin-border);
+}
+
+.teacher-daily-answer-label {
+  margin: 10px 0 4px;
+  font-weight: 700;
+  font-size: 14px !important;
+}
+
+.teacher-daily-answer-day-panel > p {
+  overflow-wrap: anywhere;
+  font-size: 14px !important;
+}
+
+.teacher-daily-answer-response {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-size: 14px !important;
+}
+
+.teacher-daily-answer-attempt {
+  min-width: 0;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--admin-border);
+}
+
+.teacher-daily-answer-attempt .admin-location-subtitle {
+  overflow-wrap: anywhere;
+}
+
+.teacher-daily-answer-skeleton {
+  min-height: 88px;
+  margin-bottom: 10px;
+  border: 1px solid var(--admin-border);
+  border-radius: 10px;
+  background: linear-gradient(90deg, var(--admin-surface) 25%, #f3eee8 50%, var(--admin-surface) 75%);
+  background-size: 200% 100%;
+  animation: daily-answer-loading 1.4s ease-in-out infinite;
+}
+
+@keyframes daily-answer-loading {
+  to { background-position: -200% 0; }
 }
 
 @media (max-width: 620px) {
   .teacher-daily-answer-controls {
     grid-template-columns: 1fr;
   }
+
+  #teacher-daily-answers .student-dashboard-section-heading {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+
+  #teacher-daily-answers .admin-panel-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .teacher-daily-answer-student-header {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .teacher-daily-answer-message-button {
+    justify-self: start;
+  }
+
   .payment-evidence-preview {
     grid-template-columns: 48px 1fr;
   }
   .payment-evidence-preview img {
     width: 48px;
     height: 48px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .teacher-daily-answer-skeleton {
+    animation: none;
   }
 }
 

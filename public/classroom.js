@@ -118,6 +118,14 @@ let teacherProfilePhotoPreviewUrl = "";
 let activeStudentModule = null;
 let studentLessonProgressRefreshInProgress = false;
 let teacherDailyAnswerRefreshInProgress = false;
+let teacherDailyAnswerRefreshTimer = 0;
+let teacherDailyAnswerSubmissions = [];
+let teacherDailyAnswerViewState = {
+  search: "",
+  filter: "all",
+  openStudentKey: "",
+  openDayKey: "",
+};
 
 function syncStudentNavigation() {
   const hash = window.location.hash;
@@ -2197,23 +2205,54 @@ async function refreshStudentLessonProgress() {
 
 async function refreshTeacherDailyAnswers() {
   if (!isTeacherPage || teacherAccountRole !== "teacher" || teacherDashboard.hidden ||
-      document.visibilityState !== "visible" || teacherDailyAnswerRefreshInProgress) {
+      teacherDailyAnswerRefreshInProgress) {
+    return;
+  }
+  const programmeId = selectedTeacherProgrammeId;
+  if (!programmeId) {
+    renderTeacherDailyAnswers([]);
     return;
   }
   teacherDailyAnswerRefreshInProgress = true;
+  const refreshButton = document.querySelector("#teacher-refresh-daily-answers");
+  if (refreshButton) refreshButton.disabled = true;
+  renderTeacherDailyAnswersLoading();
   try {
-    const submissions = await requestJson("/api/teacher/daily-answers");
+    const submissions = await requestJson(
+      teacherProgrammeUrl("/api/teacher/daily-answers", programmeId),
+      { cache: "no-store" },
+    );
+    if (programmeId !== selectedTeacherProgrammeId) return;
+    if (!Array.isArray(submissions)) throw new Error("The review list could not be read.");
     renderTeacherDailyAnswers(submissions);
     showMessage(document.querySelector("#teacher-daily-answer-message"), "");
   } catch (error) {
-    showMessage(
-      document.querySelector("#teacher-daily-answer-message"),
-      `Daily answers could not be refreshed: ${error.message}`,
-      true,
-    );
+    if (programmeId === selectedTeacherProgrammeId) renderTeacherDailyAnswersError(error);
   } finally {
     teacherDailyAnswerRefreshInProgress = false;
+    if (refreshButton) refreshButton.disabled = false;
   }
+}
+
+function renderTeacherDailyAnswersLoading() {
+  const list = document.querySelector("#teacher-daily-answer-list");
+  if (!list) return;
+  list.replaceChildren();
+  list.setAttribute("aria-busy", "true");
+  for (let index = 0; index < 3; index += 1) {
+    list.append(node("div", "teacher-daily-answer-skeleton", ""));
+  }
+}
+
+function renderTeacherDailyAnswersError() {
+  const list = document.querySelector("#teacher-daily-answer-list");
+  if (!list) return;
+  list.replaceChildren();
+  list.setAttribute("aria-busy", "false");
+  list.append(
+    node("p", "admin-empty", "We couldn't load daily answer reviews. Please try again."),
+    createButton("Retry", () => void refreshTeacherDailyAnswers(), "small-action"),
+  );
 }
 
 function renderStudentCapstone(module, parent) {
@@ -2721,6 +2760,7 @@ async function refreshTeacherAssignments(forceStudioRefresh = false) {
     showMessage(document.querySelector("#teacher-class-message"), error.message, true);
     showMessage(teacherCourseRefreshMessage,
       "Course data could not be refreshed. Use Refresh course data to try again.", true);
+    renderTeacherDailyAnswersError(error);
   } finally {
     teacherAssignmentRefreshInFlight = false;
   }
@@ -2728,6 +2768,7 @@ async function refreshTeacherAssignments(forceStudioRefresh = false) {
 
 async function loadTeacherStudio(programmesSnapshot) {
   const revision = ++teacherStudioLoadRevision;
+  renderTeacherDailyAnswersLoading();
   showMessage(document.querySelector("#teacher-class-message"), "");
   showMessage(teacherCourseRefreshMessage, "");
   try {
@@ -2745,6 +2786,11 @@ async function loadTeacherStudio(programmesSnapshot) {
     renderTeacherProgrammeControls(courseOptions);
     const selectedProgramme = courseOptions.find((programme) => programme.id === selectedTeacherProgrammeId) || null;
     const hasSelectedCourse = Boolean(selectedProgramme);
+    const dailyAnswersPromise = hasSelectedCourse && teacherAccountRole === "teacher"
+      ? requestJson(teacherProgrammeUrl("/api/teacher/daily-answers"), { cache: "no-store" })
+        .then((submissions) => ({ submissions }))
+        .catch((error) => ({ error }))
+      : Promise.resolve({ submissions: [] });
     const courseData = hasSelectedCourse
       ? Promise.all([
           requestJson(teacherProgrammeUrl("/api/teacher/modules")),
@@ -2753,11 +2799,9 @@ async function loadTeacherStudio(programmesSnapshot) {
           teacherAccountRole === "teacher"
             ? requestJson(teacherProgrammeUrl("/api/teacher/capstones"))
             : Promise.resolve([]),
-          teacherAccountRole === "teacher"
-            ? requestJson(teacherProgrammeUrl("/api/teacher/daily-answers"))
-            : Promise.resolve([]),
+          dailyAnswersPromise,
         ])
-      : Promise.resolve([[], [], [], [], []]);
+      : Promise.resolve([[], [], [], [], { submissions: [] }]);
     const [modules, classes, materials, capstones, dailyAnswers] = await courseData;
     if (revision !== teacherStudioLoadRevision) return;
     const upcomingClasses = getUpcomingTeacherClasses(classes);
@@ -2788,7 +2832,8 @@ async function loadTeacherStudio(programmesSnapshot) {
     renderTeacherCourseSubmissions(courseSubmissions.filter((submission) =>
       submission.programmeId === selectedTeacherProgrammeId));
     renderTeacherCapstones(capstones);
-    renderTeacherDailyAnswers(dailyAnswers);
+    if (dailyAnswers.error) renderTeacherDailyAnswersError(dailyAnswers.error);
+    else renderTeacherDailyAnswers(dailyAnswers.submissions);
     renderTeacherCourseContentState(selectedProgramme, modules);
     const moduleList = document.querySelector("#teacher-module-list");
     moduleList.replaceChildren();
@@ -3012,175 +3057,382 @@ async function reviewTeacherCapstone(submission, action, button) {
 
 function renderTeacherDailyAnswers(submissions) {
   const list = document.querySelector("#teacher-daily-answer-list");
+  if (!list) return;
+  teacherDailyAnswerSubmissions = Array.isArray(submissions) ? submissions : [];
   list.replaceChildren();
-  const waitingCount = (submissions || []).filter((item) =>
+  list.setAttribute("aria-busy", "false");
+  const waitingCount = teacherDailyAnswerSubmissions.filter((item) =>
     item.reviewStatus === "submitted" && !item.learnerDeleted).length;
   const navCount = document.querySelector("#teacher-daily-answer-nav-count");
   if (navCount) {
     navCount.textContent = String(waitingCount);
     navCount.hidden = waitingCount === 0;
   }
-  if (!Array.isArray(submissions) || !submissions.length) {
-    list.append(node("p", "admin-empty", "No answers have been submitted yet."));
-    return;
-  }
-  const active = submissions.filter((item) => !item.learnerDeleted);
-  const former = submissions.filter((item) => item.learnerDeleted);
+
   const controls = node("div", "teacher-daily-answer-controls");
   const search = document.createElement("input");
   search.type = "search";
   search.placeholder = "Search by student name";
+  search.setAttribute("aria-label", "Search by student name");
+  search.value = teacherDailyAnswerViewState.search;
   const filter = document.createElement("select");
-  for (const [value, label] of [["all", "All students"], ["waiting", "Waiting"], ["approved", "Approved"], ["changes", "Changes requested"], ["former", "Former students"]]) {
+  filter.setAttribute("aria-label", "Filter daily answer reviews");
+  for (const [value, label] of [["all", "All"], ["waiting", "Waiting"], ["approved", "Approved"], ["changes", "Changes requested"], ["former", "Former students"]]) {
     const option = document.createElement("option");
     option.value = value;
     option.textContent = label;
     filter.append(option);
   }
+  filter.value = teacherDailyAnswerViewState.filter;
   controls.append(search, filter);
   list.append(controls);
+  const results = node("div", "teacher-daily-answer-results");
+  list.append(results);
+
+  const statusLabel = (status) => ({
+    submitted: "Waiting",
+    approved: "Approved",
+    changes_requested: "Changes requested",
+    superseded: "Earlier attempt",
+  }[status] || "Submitted");
+  const dateLabel = (value) => {
+    const time = Date.parse(value || "");
+    return Number.isFinite(time) ? new Date(time).toLocaleString() : "Date unavailable";
+  };
+  const cleanName = (value, deleted) => {
+    if (deleted) return "Former student";
+    const name = typeof value === "string" ? value.trim() : "";
+    return name && !["undefined", "null", "deleted account"].includes(name.toLowerCase())
+      ? name
+      : "Student";
+  };
+  const safeDomId = (value) => encodeURIComponent(value).replace(/%/g, "_");
+  const statusMatches = (items, selectedStatus) => {
+    if (selectedStatus === "waiting") return items.some((item) => item.reviewStatus === "submitted");
+    if (selectedStatus === "approved") return items.some((item) => item.reviewStatus === "approved");
+    if (selectedStatus === "changes") return items.some((item) => item.reviewStatus === "changes_requested");
+    return true;
+  };
 
   const renderList = () => {
-    list.querySelectorAll(".teacher-daily-answer-student, .daily-answer-empty").forEach((row) => row.remove());
-    const query = search.value.trim().toLowerCase();
-    const statusFilter = filter.value;
+    results.replaceChildren();
+    if (!teacherDailyAnswerSubmissions.length) {
+      results.append(node("p", "admin-empty daily-answer-empty", "No answers have been submitted yet."));
+      return;
+    }
+
+    const query = teacherDailyAnswerViewState.search.trim().toLowerCase();
+    const statusFilter = teacherDailyAnswerViewState.filter;
     const students = new Map();
-    for (const item of statusFilter === "former" ? former : active) {
-      if (!item.learnerId) continue;
-      if (query && !String(item.learnerName || "").toLowerCase().includes(query)) continue;
-      if (!students.has(item.learnerId)) students.set(item.learnerId, {
-        learnerId: item.learnerId,
-        learnerName: item.learnerName,
-        learnerPhotoUrl: item.learnerPhotoUrl,
-        learnerDeleted: item.learnerDeleted,
-        programmeTitle: item.programmeTitle,
+    for (const item of teacherDailyAnswerSubmissions) {
+      if (Boolean(item.learnerDeleted) !== (statusFilter === "former")) continue;
+      const learnerName = cleanName(item.learnerName, item.learnerDeleted);
+      if (query && !learnerName.toLowerCase().includes(query)) continue;
+      const learnerId = String(item.learnerId || `submission-${item.id || students.size}`);
+      const programmeId = String(item.programmeId || "");
+      const key = `${programmeId}:${learnerId}`;
+      if (!students.has(key)) students.set(key, {
+        key,
+        learnerId,
+        learnerName,
+        learnerPhotoUrl: item.learnerDeleted ? "" : item.learnerPhotoUrl || "",
+        learnerDeleted: Boolean(item.learnerDeleted),
+        programmeId,
+        programmeTitle: item.programmeTitle || "",
         items: [],
       });
-      students.get(item.learnerId).items.push(item);
+      students.get(key).items.push(item);
     }
     const rows = [...students.values()].filter((student) => {
-      const items = student.items;
-      if (statusFilter === "waiting") return items.some((item) => item.reviewStatus === "submitted");
-      if (statusFilter === "approved") return items.some((item) => item.reviewStatus === "approved");
-      if (statusFilter === "changes") return items.some((item) => item.reviewStatus === "changes_requested");
-      return true;
+      return statusFilter === "former" || statusMatches(student.items, statusFilter);
     }).sort((left, right) => {
       const leftWaiting = left.items.some((item) => item.reviewStatus === "submitted") ? 0 : 1;
       const rightWaiting = right.items.some((item) => item.reviewStatus === "submitted") ? 0 : 1;
       if (leftWaiting !== rightWaiting) return leftWaiting - rightWaiting;
-      const leftLatest = Math.max(...left.items.map((item) => new Date(item.submittedAt || 0).getTime()));
-      const rightLatest = Math.max(...right.items.map((item) => new Date(item.submittedAt || 0).getTime()));
+      const leftLatest = Math.max(...left.items.map((item) => Date.parse(item.submittedAt || "") || 0));
+      const rightLatest = Math.max(...right.items.map((item) => Date.parse(item.submittedAt || "") || 0));
       return rightLatest - leftLatest;
     });
     if (!rows.length) {
-      list.append(node("p", "admin-empty daily-answer-empty", "No answers have been submitted yet."));
+      const empty = node("div", "admin-empty daily-answer-empty");
+      empty.append(
+        node("p", "", "No answers match this filter."),
+        createButton("Clear filters", () => {
+          teacherDailyAnswerViewState.search = "";
+          teacherDailyAnswerViewState.filter = "all";
+          teacherDailyAnswerViewState.openStudentKey = "";
+          teacherDailyAnswerViewState.openDayKey = "";
+          void refreshTeacherDailyAnswers();
+        }, "small-action"),
+      );
+      results.append(empty);
       return;
     }
+
     for (const student of rows) {
-      const waiting = student.learnerDeleted
-        ? 0
-        : student.items.filter((item) => item.reviewStatus === "submitted").length;
+      const waiting = student.items.filter((item) => item.reviewStatus === "submitted").length;
       const approved = student.items.filter((item) => item.reviewStatus === "approved").length;
       const changes = student.items.filter((item) => item.reviewStatus === "changes_requested").length;
-      const latest = [...student.items].sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime())[0];
+      const latest = [...student.items].sort((a, b) =>
+        (Date.parse(b.submittedAt || "") || 0) - (Date.parse(a.submittedAt || "") || 0))[0];
       const card = node("article", "teacher-module-card teacher-daily-answer-student");
+      const header = node("div", "teacher-daily-answer-student-header");
       const summary = node("button", "teacher-daily-answer-summary");
       summary.type = "button";
+      const studentId = `teacher-daily-answer-student-${safeDomId(student.key)}`;
+      const expanded = teacherDailyAnswerViewState.openStudentKey === student.key;
+      summary.id = `${studentId}-toggle`;
+      summary.setAttribute("aria-expanded", String(expanded));
+      summary.setAttribute("aria-controls", `${studentId}-panel`);
       const avatar = node("span", "teacher-daily-answer-avatar");
       if (student.learnerPhotoUrl) {
         const image = document.createElement("img");
         image.src = student.learnerPhotoUrl;
         image.alt = "";
+        image.addEventListener("error", () => {
+          avatar.replaceChildren();
+          avatar.textContent = student.learnerName.split(/\s+/).slice(0, 2)
+            .map((part) => part[0] || "").join("").toUpperCase();
+        }, { once: true });
         avatar.append(image);
       } else {
-        avatar.textContent = String(student.learnerName || "Student").split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase();
+        avatar.textContent = student.learnerName.split(/\s+/).slice(0, 2)
+          .map((part) => part[0] || "").join("").toUpperCase();
       }
-      summary.append(
-        avatar,
-        node("span", "", `${student.learnerName} · ${student.programmeTitle}`),
-        node("span", "admin-location-subtitle", `${waiting} waiting · ${approved} approved · ${changes} changes requested`),
-        node("span", "admin-location-subtitle", latest?.submittedAt ? `Latest: ${new Date(latest.submittedAt).toLocaleString()}` : ""),
+      const studentInfo = node("span", "teacher-daily-answer-student-info");
+      const studentName = node("strong", "teacher-daily-answer-name", student.learnerName);
+      studentName.title = student.learnerName;
+      studentInfo.append(
+        studentName,
+        node("span", "admin-location-subtitle",
+          `${waiting} waiting · ${approved} approved · ${changes} changes requested`),
+        node("span", "admin-location-subtitle",
+          `${student.programmeTitle ? `${student.programmeTitle} · ` : ""}Latest: ${dateLabel(latest?.submittedAt)}`),
       );
-      const detail = node("section", "teacher-daily-answer-detail");
-      detail.hidden = true;
-      detail.append(summary.cloneNode(true));
-      if (!student.learnerDeleted) {
+      summary.append(avatar, studentInfo);
+
+      if (!student.learnerDeleted && student.programmeId) {
         const messageButton = createButton("Message", () => {
           window.location.hash = "#teacher-peer-messages";
           window.dispatchEvent(new CustomEvent("tgf-open-learner-conversation", {
-            detail: { learnerId: student.learnerId, programmeId: latest?.programmeId },
+            detail: { learnerId: student.learnerId, programmeId: student.programmeId },
           }));
-        }, "small-action");
-        detail.append(messageButton);
+        }, "small-action teacher-daily-answer-message-button");
+        messageButton.setAttribute("aria-label", `Message ${student.learnerName}`);
+        header.append(summary, messageButton);
+      } else {
+        header.append(summary);
       }
+
+      const detail = node("section", "teacher-daily-answer-detail");
+      detail.id = `${studentId}-panel`;
+      detail.hidden = !expanded;
+      const studentClose = createButton("×", () => {
+        teacherDailyAnswerViewState.openStudentKey = "";
+        teacherDailyAnswerViewState.openDayKey = "";
+        renderList();
+        document.getElementById(`${studentId}-toggle`)?.focus();
+      }, "teacher-daily-answer-close");
+      studentClose.setAttribute("aria-label", `Close ${student.learnerName}'s answers`);
+      studentClose.title = "Close";
+      const detailHeading = node("div", "teacher-daily-answer-detail-heading");
+      detailHeading.append(node("strong", "", "Submitted days"), studentClose);
+      detail.append(detailHeading);
+
+      const dayGroups = new Map();
+      for (const item of student.items) {
+        const moduleId = String(item.moduleId || "");
+        const weekNumber = Number(item.weekNumber) || 0;
+        const dayNumber = Number(item.dayNumber) || 0;
+        const key = `${moduleId}:${weekNumber}:${dayNumber}`;
+        if (!dayGroups.has(key)) dayGroups.set(key, {
+          key,
+          moduleId,
+          moduleTitle: item.moduleTitle || "",
+          modulePosition: Number(item.modulePosition) || 0,
+          weekNumber,
+          dayNumber,
+          attempts: [],
+        });
+        dayGroups.get(key).attempts.push(item);
+      }
+      const sortedDayGroups = [...dayGroups.values()].sort((left, right) =>
+        right.modulePosition - left.modulePosition ||
+        right.weekNumber - left.weekNumber ||
+        right.dayNumber - left.dayNumber);
+      const visibleDayGroups = sortedDayGroups.filter((group) =>
+        statusFilter === "former" || statusMatches(group.attempts, statusFilter));
+      const firstWaiting = visibleDayGroups.find((group) =>
+        group.attempts.some((attempt) => attempt.reviewStatus === "submitted"));
+
+      let currentModuleKey = "";
+      let moduleContainer = null;
+      let currentWeekKey = "";
+      let weekContainer = null;
+      for (const group of visibleDayGroups) {
+        if (!group.moduleId || !group.weekNumber || !group.dayNumber) continue;
+        if (group.moduleId !== currentModuleKey) {
+          currentModuleKey = group.moduleId;
+          currentWeekKey = "";
+          moduleContainer = node("section", "teacher-daily-answer-module");
+          moduleContainer.append(node("h4", "", group.moduleTitle || "Course module"));
+          detail.append(moduleContainer);
+        }
+        const weekKey = `${group.moduleId}:${group.weekNumber}`;
+        if (weekKey !== currentWeekKey) {
+          currentWeekKey = weekKey;
+          weekContainer = node("div", "teacher-daily-answer-week");
+          weekContainer.append(node("h5", "", `Week ${group.weekNumber}`));
+          moduleContainer.append(weekContainer);
+        }
+        const attempts = [...group.attempts].sort((left, right) =>
+          Number(right.submissionNumber) - Number(left.submissionNumber));
+        const latestAttempt = attempts[0];
+        const day = node("article", "teacher-daily-answer-day");
+        const dayId = `teacher-daily-answer-day-${safeDomId(`${student.key}:${group.key}`)}`;
+        const dayToggleId = `${dayId}-toggle`;
+        const dayPanelId = `${dayId}-panel`;
+        const dayKey = `${student.key}:${group.key}`;
+        const dayExpanded = expanded && teacherDailyAnswerViewState.openDayKey === dayKey;
+        const dayToggle = node("button", "teacher-daily-answer-day-toggle");
+        dayToggle.type = "button";
+        dayToggle.id = dayToggleId;
+        dayToggle.setAttribute("aria-expanded", String(dayExpanded));
+        dayToggle.setAttribute("aria-controls", dayPanelId);
+        dayToggle.append(
+          node("strong", "", `Week ${group.weekNumber}, Day ${group.dayNumber}`),
+          node("span", "teacher-daily-answer-day-meta",
+            `${statusLabel(latestAttempt.reviewStatus)} · Attempt ${latestAttempt.submissionNumber} · ${dateLabel(latestAttempt.submittedAt)}`),
+        );
+        dayToggle.addEventListener("click", () => {
+          teacherDailyAnswerViewState.openDayKey = dayExpanded ? "" : dayKey;
+          renderList();
+          document.getElementById(dayToggleId)?.focus();
+        });
+        day.append(dayToggle);
+
+        const dayPanel = node("section", "teacher-daily-answer-day-panel");
+        dayPanel.id = dayPanelId;
+        dayPanel.hidden = !dayExpanded;
+        const closeDay = createButton("×", () => {
+          teacherDailyAnswerViewState.openDayKey = "";
+          renderList();
+          document.getElementById(dayToggleId)?.focus();
+        }, "teacher-daily-answer-close");
+        closeDay.setAttribute("aria-label", `Close Week ${group.weekNumber}, Day ${group.dayNumber}`);
+        closeDay.title = "Close";
+        const dayHeading = node("div", "teacher-daily-answer-detail-heading");
+        dayHeading.append(node("strong", "", `Week ${group.weekNumber}, Day ${group.dayNumber}`), closeDay);
+        const lessonContent = String(latestAttempt.lessonContent || "");
+        const questionLine = lessonContent.split(/\r?\n/).find((line) =>
+          new RegExp(`^\\s*Day ${group.dayNumber}\\s*\\|\\s*`, "i").test(line));
+        const question = questionLine
+          ? questionLine.replace(new RegExp(`^\\s*Day ${group.dayNumber}\\s*\\|\\s*`, "i"), "").trim()
+          : "";
+        dayPanel.append(
+          dayHeading,
+          node("h5", "teacher-daily-answer-label", "Question"),
+          node("p", "", question || "The daily question is unavailable."),
+        );
+        for (const attempt of attempts) {
+          const attemptBlock = node("section", "teacher-daily-answer-attempt");
+          attemptBlock.append(
+            node("p", "teacher-daily-answer-label", "Answer"),
+            node("p", "teacher-daily-answer-response",
+              attempt.responseText || "No written answer was provided."),
+            node("p", "admin-location-subtitle",
+              `Attempt ${attempt.submissionNumber} · ${dateLabel(attempt.submittedAt)} · ${statusLabel(attempt.reviewStatus)}`),
+          );
+          if (attempt.teacherFeedback) {
+            attemptBlock.append(node("p", "admin-location-subtitle",
+              `Feedback: ${attempt.teacherFeedback}`));
+          }
+          const attachmentUrl = attempt.fileUrl || attempt.attachmentUrl;
+          if (attachmentUrl) {
+            const openAttachment = node("a", "small-action", "Open attachment");
+            openAttachment.href = attachmentUrl;
+            openAttachment.target = "_blank";
+            openAttachment.rel = "noopener noreferrer";
+            openAttachment.setAttribute("aria-label",
+              `Open attachment${attempt.originalFilename ? ` ${attempt.originalFilename}` : ""}`);
+            attemptBlock.append(openAttachment);
+          }
+          if (attempt.reviewStatus === "submitted" && !student.learnerDeleted) {
+            const actions = node("div", "admin-user-controls");
+            const approve = createButton("Approve answer", () =>
+              void reviewTeacherDailyAnswer(attempt, "approve", approve), "small-action");
+            const changes = createButton("Request changes", () =>
+              void reviewTeacherDailyAnswer(attempt, "request_changes", changes), "small-action small-action-danger");
+            actions.append(approve, changes);
+            attemptBlock.append(actions);
+          }
+          dayPanel.append(attemptBlock);
+        }
+        day.append(dayPanel);
+        weekContainer.append(day);
+      }
+
       summary.addEventListener("click", () => {
-        detail.hidden = !detail.hidden;
-        if (!detail.hidden) {
-          const weeks = new Map();
-          for (const item of student.items) {
-            const key = item.weekNumber;
-            if (!weeks.has(key)) weeks.set(key, []);
-            weeks.get(key).push(item);
-          }
-          detail.querySelectorAll(".teacher-daily-answer-week").forEach((week) => week.remove());
-          for (const [weekNumber, items] of [...weeks.entries()].sort((a, b) => a[0] - b[0])) {
-            const waitingCount = student.learnerDeleted
-              ? 0
-              : items.filter((item) => item.reviewStatus === "submitted").length;
-            const weekDetails = document.createElement("details");
-            weekDetails.className = "teacher-daily-answer-week";
-            weekDetails.open = waitingCount > 0;
-            const weekSummary = document.createElement("summary");
-            weekSummary.textContent = `Week ${weekNumber} · ${waitingCount} waiting`;
-            weekDetails.append(weekSummary);
-            const days = new Map();
-            for (const item of items) {
-              if (!days.has(item.dayNumber)) days.set(item.dayNumber, []);
-              days.get(item.dayNumber).push(item);
-            }
-            for (const [dayNumber, attempts] of [...days.entries()].sort((a, b) => a[0] - b[0])) {
-              const day = node("article", "teacher-daily-answer-day");
-              day.append(node("h4", "", `Week ${weekNumber}, Day ${dayNumber}`));
-              const orderedAttempts = [...attempts].sort((a, b) => b.submissionNumber - a.submissionNumber);
-              const latestAttempt = orderedAttempts[0];
-              let question = "";
-              const lessonContent = String(latestAttempt.lessonContent || "");
-              const dayMatch = lessonContent.match(new RegExp(`Day ${dayNumber}\\s*\\|([^\\n]+)`, "i"));
-              if (dayMatch) question = dayMatch[1].trim();
-              day.append(node("p", "", `Question: ${question || "Daily question and activity"}`));
-              for (const attempt of orderedAttempts) {
-                const attemptBlock = node("section", "teacher-daily-answer-attempt");
-                attemptBlock.append(
-                  node("p", "", `Answer: ${attempt.responseText || "No answer text"}`),
-                  node("p", "admin-location-subtitle",
-                    `Attempt ${attempt.submissionNumber} · ${attempt.submittedAt ? new Date(attempt.submittedAt).toLocaleString() : "Date unavailable"} · ${String(attempt.reviewStatus).replaceAll("_", " ")}`),
-                );
-                if (attempt.teacherFeedback) {
-                  attemptBlock.append(node("p", "admin-location-subtitle", `Feedback: ${attempt.teacherFeedback}`));
-                }
-                day.append(attemptBlock);
-              }
-              if (latestAttempt.reviewStatus === "submitted" && !student.learnerDeleted) {
-                const actions = node("div", "admin-user-controls");
-                const approve = createButton("Approve answer", () =>
-                  void reviewTeacherDailyAnswer(latestAttempt, "approve", approve), "small-action");
-                const changes = createButton("Request changes", () =>
-                  void reviewTeacherDailyAnswer(latestAttempt, "request_changes", changes), "small-action small-action-danger");
-                actions.append(approve, changes);
-                day.append(actions);
-              }
-              weekDetails.append(day);
-            }
-            detail.append(weekDetails);
-          }
+        if (teacherDailyAnswerViewState.openStudentKey === student.key) {
+          teacherDailyAnswerViewState.openStudentKey = "";
+          teacherDailyAnswerViewState.openDayKey = "";
+        } else {
+          teacherDailyAnswerViewState.openStudentKey = student.key;
+          teacherDailyAnswerViewState.openDayKey = firstWaiting
+            ? `${student.key}:${firstWaiting.key}`
+            : "";
+        }
+        renderList();
+        const focusId = expanded
+          ? `${studentId}-toggle`
+          : firstWaiting
+            ? `teacher-daily-answer-day-${safeDomId(`${student.key}:${firstWaiting.key}`)}-toggle`
+            : `${studentId}-toggle`;
+        document.getElementById(focusId)?.focus();
+      });
+      card.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape" ||
+            teacherDailyAnswerViewState.openStudentKey !== student.key) return;
+        const openDayKey = teacherDailyAnswerViewState.openDayKey;
+        if (openDayKey && openDayKey.startsWith(`${student.key}:`)) {
+          event.preventDefault();
+          const toggleId = `teacher-daily-answer-day-${safeDomId(openDayKey)}-toggle`;
+          teacherDailyAnswerViewState.openDayKey = "";
+          renderList();
+          document.getElementById(toggleId)?.focus();
+        } else {
+          event.preventDefault();
+          teacherDailyAnswerViewState.openStudentKey = "";
+          teacherDailyAnswerViewState.openDayKey = "";
+          renderList();
+          document.getElementById(`${studentId}-toggle`)?.focus();
         }
       });
-      card.append(summary, detail);
-      list.append(card);
+      card.append(header, detail);
+      results.append(card);
+    }
+
+    const openStudent = rows.find((student) => student.key === teacherDailyAnswerViewState.openStudentKey);
+    if (openStudent && teacherDailyAnswerViewState.openDayKey) {
+      const openDayToggleId = `teacher-daily-answer-day-${safeDomId(
+        teacherDailyAnswerViewState.openDayKey,
+      )}-toggle`;
+      if (!document.getElementById(openDayToggleId)) teacherDailyAnswerViewState.openDayKey = "";
     }
   };
-  search.addEventListener("input", renderList);
-  filter.addEventListener("change", renderList);
+
+  search.addEventListener("input", () => {
+    teacherDailyAnswerViewState.search = search.value;
+    renderList();
+    window.clearTimeout(teacherDailyAnswerRefreshTimer);
+    teacherDailyAnswerRefreshTimer = window.setTimeout(() => {
+      void refreshTeacherDailyAnswers();
+    }, 350);
+  });
+  filter.addEventListener("change", () => {
+    teacherDailyAnswerViewState.filter = filter.value;
+    void refreshTeacherDailyAnswers();
+  });
   renderList();
 }
 
@@ -3203,7 +3455,9 @@ async function reviewTeacherDailyAnswer(submission, action, button) {
       method: "POST",
       body: JSON.stringify({ action, feedback }),
     });
-    await loadTeacherStudio();
+    submission.reviewStatus = action === "approve" ? "approved" : "changes_requested";
+    submission.teacherFeedback = feedback;
+    renderTeacherDailyAnswers(teacherDailyAnswerSubmissions);
     showMessage(document.querySelector("#teacher-daily-answer-message"),
       action === "approve"
         ? "Daily answer approved."

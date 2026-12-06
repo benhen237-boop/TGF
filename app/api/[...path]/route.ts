@@ -97,7 +97,10 @@ import { recordingStorage } from "../../../server/recording-storage.js";
 import {
   assertCourseCanBePurged,
 } from "../../../server/course-trash.js";
-import { sortDailyAnswerSubmissions } from "../../../server/daily-answer-reviews.js";
+import {
+  mapDailyAnswerSubmissionRow,
+  sortDailyAnswerSubmissions,
+} from "../../../server/daily-answer-reviews.js";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -7798,8 +7801,15 @@ async function listTeacherDailyAnswers(
        LEFT JOIN tgf_module_weeks week
          ON week.module_id = submission.module_id
         AND week.week_number = submission.week_number
-       WHERE submission.review_status IN ('submitted', 'changes_requested', 'approved')
+       WHERE submission.review_status IN ('submitted', 'changes_requested', 'approved', 'superseded')
          AND ($2::uuid IS NULL OR programme.id = $2)
+         AND EXISTS (
+           SELECT 1
+           FROM tgf_enrollments enrollment
+           WHERE enrollment.programme_id = programme.id
+             AND enrollment.user_id = submission.user_id
+             AND enrollment.approval_status = 'approved'
+         )
        ORDER BY CASE submission.review_status
                   WHEN 'submitted' THEN 0
                   WHEN 'changes_requested' THEN 1
@@ -7808,22 +7818,9 @@ async function listTeacherDailyAnswers(
                 submission.submitted_at DESC`,
       [teacherId, programmeId],
     );
-    const submissions = sortDailyAnswerSubmissions(result.rows.map((row) => ({
-      id: row.id,
-      moduleId: row.module_id,
-      programmeId: row.programme_id,
-      moduleTitle: row.module_title,
-      modulePosition: row.position,
-      programmeTitle: row.programme_title,
-      learnerName: row.learner_name,
-      weekNumber: row.week_number,
-      dayNumber: row.day_number,
-      submissionNumber: row.submission_number,
-      responseText: row.response_text,
-      reviewStatus: row.review_status,
-      teacherFeedback: row.teacher_feedback,
-      submittedAt: row.submitted_at,
-    })));
+    const submissions = sortDailyAnswerSubmissions(
+      result.rows.map(mapDailyAnswerSubmissionRow),
+    );
     return jsonResponse(200, submissions);
   } catch (error) {
     safeLogFailure("Teacher daily answer lookup", error);
@@ -8007,6 +8004,13 @@ async function reviewTeacherDailyAnswer(
          JOIN tgf_programme_teachers assigned
            ON assigned.programme_id = module.programme_id AND assigned.teacher_id = $2
          WHERE submission.id = $1
+           AND EXISTS (
+             SELECT 1
+             FROM tgf_enrollments enrollment
+             WHERE enrollment.programme_id = module.programme_id
+               AND enrollment.user_id = submission.user_id
+               AND enrollment.approval_status = 'approved'
+           )
          FOR UPDATE OF submission`,
         [submissionId, teacherId],
       );
