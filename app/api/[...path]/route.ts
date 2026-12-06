@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { after } from "next/server";
 import { Pool } from "pg";
@@ -12,9 +13,8 @@ import {
   validateAccountPassword,
   validateFreezeReason,
   validateAccountReview,
+  verifyPassword,
 } from "../../../server/account-security.js";
-import { evaluateSignIn, signInServerError } from "../../../server/authentication.js";
-import { sanitizeApiError } from "../../../server/api-errors.js";
 import { normalizeWhatsAppNumber } from "../../../server/whatsapp-number.js";
 import {
   DEFAULT_MESSAGE_ATTACHMENT_MAX_BYTES,
@@ -25,7 +25,6 @@ import {
   SITE_SETTING_DEFAULTS,
   validateSiteSettings,
 } from "../../../server/site-settings.js";
-import { settleAdminOverviewQueries } from "../../../server/admin-overview.js";
 import {
   getEnrollmentDueDate,
   getBoardGroups,
@@ -323,17 +322,14 @@ const expectedPasswordHash = loginPassword
 const loginAttempts = new Map<string, LoginAttempt>();
 const registrationAttempts = new Map<string, LoginAttempt>();
 const publicSubmissionAttempts = new Map<string, LoginAttempt>();
+let schemaReady: Promise<void> | null = null;
 
 function jsonResponse(
   status: number,
   value: object,
   additionalHeaders: HeadersInit = {},
 ): Response {
-  const errorValue = value as { error?: unknown };
-  const message = typeof errorValue.error === "string" ? errorValue.error : "";
-  const safeMessage = sanitizeApiError(status, message);
-  const responseValue = message && safeMessage !== message ? { ...value, error: safeMessage } : value;
-  return Response.json(responseValue, {
+  return Response.json(value, {
     status,
     headers: {
       "Cache-Control": "no-store",
@@ -355,17 +351,6 @@ function safeLogFailure(operation: string, error: unknown, referenceCode?: strin
   console.error(`${operation} failed (error code: ${code}).`);
 }
 
-function signInFailureResponse(operation: string, error: unknown): Response {
-  const referenceCode = randomUUID().replace(/-/g, "").slice(0, 8).toUpperCase();
-  const failure = signInServerError(referenceCode, error);
-  console.error(`${operation} failed.`, {
-    referenceCode,
-    errorCode: failure.errorCode,
-    errorMessage: failure.errorMessage,
-  });
-  return jsonResponse(failure.status, { error: failure.error, referenceCode });
-}
-
 const PAYMENT_PROOF_UPLOAD_ERROR =
   "We couldn't save your payment proof. Please try again, or upload a smaller image.";
 
@@ -385,6 +370,55 @@ function privateUploadFailure(operation: string, error: unknown): Error & {
     status: 503,
     referenceCode,
   });
+}
+
+async function ensureSchema(): Promise<void> {
+  if (!schemaReady) {
+    schemaReady = import("node:fs/promises")
+      .then(async ({ readdir }) => {
+        const migrationDirectory = path.join(process.cwd(), "db", "migrations");
+        const migrations = (await readdir(migrationDirectory))
+          .filter((name) => /^\d+_.+\.sql$/.test(name))
+          .sort((left, right) => left.localeCompare(right));
+        if (migrations.length === 0) throw new Error("No database migrations were found.");
+        await pool.query(
+          `CREATE TABLE IF NOT EXISTS tgf_schema_migrations (
+             migration_name TEXT PRIMARY KEY,
+             applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+           )`,
+        );
+        for (const migrationName of migrations) {
+          const migration = await readFile(path.join(migrationDirectory, migrationName), "utf8");
+          const client = await pool.connect();
+          try {
+            await client.query("BEGIN");
+            await client.query("SELECT pg_advisory_xact_lock(917321, 2)");
+            const applied = await client.query(
+              "SELECT 1 FROM tgf_schema_migrations WHERE migration_name = $1",
+              [migrationName],
+            );
+            if (!applied.rowCount) {
+              await client.query(migration);
+              await client.query(
+                "INSERT INTO tgf_schema_migrations (migration_name) VALUES ($1)",
+                [migrationName],
+              );
+            }
+            await client.query("COMMIT");
+          } catch (error) {
+            await client.query("ROLLBACK");
+            throw error;
+          } finally {
+            client.release();
+          }
+        }
+      })
+      .catch((error: unknown) => {
+        schemaReady = null;
+        throw error;
+      });
+  }
+  await schemaReady;
 }
 
 function sessionSignature(payload: string): string {
@@ -1232,45 +1266,44 @@ async function listAdminActivity(request: Request): Promise<Response> {
 
 async function getAdminOverview(): Promise<Response> {
   try {
-    const countQuery = (sql: string) => () => pool.query<{ count: string }>(sql);
-    const results = await settleAdminOverviewQueries({
-      students: countQuery(
-        `SELECT count(*)::text AS count FROM tgf_users
-         WHERE role = 'learner' AND account_status <> 'rejected' AND deleted_at IS NULL`,
+    const [counts, activities] = await Promise.all([
+      pool.query<{
+        student_count: string;
+        pending_account_count: string;
+        programme_count: string;
+        team_count: string;
+        pending_enrollment_count: string;
+        active_location_count: string;
+        incomplete_programme_count: string;
+        pending_timetable_count: string;
+        pending_payment_count: string;
+      }>(
+        `SELECT
+           (SELECT count(*) FROM tgf_users
+            WHERE role = 'learner' AND account_status <> 'rejected' AND deleted_at IS NULL)::text AS student_count,
+           (SELECT count(*) FROM tgf_users
+            WHERE role IN ('learner', 'teacher') AND account_status = 'pending'
+              AND deleted_at IS NULL)::text AS pending_account_count,
+           (SELECT count(*) FROM tgf_programmes)::text AS programme_count,
+           (SELECT count(*) FROM tgf_users
+            WHERE role <> 'learner' AND account_status = 'active' AND is_frozen = FALSE
+              AND deleted_at IS NULL)::text AS team_count,
+           (SELECT count(*) FROM tgf_enrollments e
+            JOIN tgf_users u ON u.id = e.user_id
+            WHERE e.approval_status = 'pending' AND u.is_frozen = FALSE
+              AND u.deleted_at IS NULL)::text AS pending_enrollment_count,
+           (SELECT count(*) FROM tgf_locations WHERE is_active = TRUE)::text AS active_location_count,
+           (SELECT count(*) FROM tgf_programmes p
+            WHERE p.is_active = TRUE
+              AND NOT EXISTS (SELECT 1 FROM tgf_modules m WHERE m.programme_id = p.id))::text
+             AS incomplete_programme_count,
+           (SELECT count(*) FROM tgf_live_classes
+            WHERE approval_status = 'pending' AND is_active = TRUE AND deleted_at IS NULL)::text
+             AS pending_timetable_count,
+           (SELECT count(*) FROM tgf_payment_submissions
+            WHERE status = 'pending')::text AS pending_payment_count`,
       ),
-      pendingAccounts: countQuery(
-        `SELECT count(*)::text AS count FROM tgf_users
-         WHERE role IN ('learner', 'teacher') AND account_status = 'pending'
-           AND deleted_at IS NULL`,
-      ),
-      programmes: countQuery("SELECT count(*)::text AS count FROM tgf_programmes"),
-      teamMembers: countQuery(
-        `SELECT count(*)::text AS count FROM tgf_users
-         WHERE role <> 'learner' AND account_status = 'active' AND is_frozen = FALSE
-           AND deleted_at IS NULL`,
-      ),
-      pendingEnrollments: countQuery(
-        `SELECT count(*)::text AS count FROM tgf_enrollments e
-         JOIN tgf_users u ON u.id = e.user_id
-         WHERE e.approval_status = 'pending' AND u.is_frozen = FALSE
-           AND u.deleted_at IS NULL`,
-      ),
-      activeLocations: countQuery(
-        "SELECT count(*)::text AS count FROM tgf_locations WHERE is_active = TRUE",
-      ),
-      incompleteProgrammes: countQuery(
-        `SELECT count(*)::text AS count FROM tgf_programmes p
-         WHERE p.is_active = TRUE
-           AND NOT EXISTS (SELECT 1 FROM tgf_modules m WHERE m.programme_id = p.id)`,
-      ),
-      pendingTimetables: countQuery(
-        `SELECT count(*)::text AS count FROM tgf_live_classes
-         WHERE approval_status = 'pending' AND is_active = TRUE AND deleted_at IS NULL`,
-      ),
-      pendingPayments: countQuery(
-        "SELECT count(*)::text AS count FROM tgf_payment_submissions WHERE status = 'pending'",
-      ),
-      activities: () => pool.query<{
+      pool.query<{
         id: string;
         kind: string;
         label: string;
@@ -1322,44 +1355,31 @@ async function getAdminOverview(): Promise<Response> {
          ORDER BY occurred_at DESC, id DESC
          LIMIT 8`,
       ),
-    });
-    const failures = Object.entries(results).filter(([, result]) => result.status === "rejected");
-    for (const [name, result] of failures) {
-      if (result.status === "rejected") safeLogFailure(`Administrator overview ${name}`, result.reason);
-    }
-    if (failures.length === Object.keys(results).length) {
-      return jsonResponse(503, { error: "We couldn't load the overview. Try again." });
-    }
-    const count = (
-      result: PromiseSettledResult<{ rows: Array<{ count: string }> }>,
-    ): number | null => {
-      return result.status === "fulfilled" ? Number(result.value.rows[0]?.count || 0) : null;
-    };
-    const activityResult = results.activities;
+    ]);
+    const totals = counts.rows[0];
     return jsonResponse(200, {
       stats: {
-        students: count(results.students),
-        pendingAccounts: count(results.pendingAccounts),
-        programmes: count(results.programmes),
-        teamMembers: count(results.teamMembers),
-        pendingEnrollments: count(results.pendingEnrollments),
-        activeLocations: count(results.activeLocations),
+        students: Number(totals?.student_count || 0),
+        pendingAccounts: Number(totals?.pending_account_count || 0),
+        programmes: Number(totals?.programme_count || 0),
+        teamMembers: Number(totals?.team_count || 0),
+        pendingEnrollments: Number(totals?.pending_enrollment_count || 0),
+        activeLocations: Number(totals?.active_location_count || 0),
       },
       tasks: {
-        pendingAccounts: count(results.pendingAccounts),
-        pendingEnrollments: count(results.pendingEnrollments),
-        incompleteProgrammes: count(results.incompleteProgrammes),
-        pendingTimetables: count(results.pendingTimetables),
-        pendingPayments: count(results.pendingPayments),
+        pendingAccounts: Number(totals?.pending_account_count || 0),
+        pendingEnrollments: Number(totals?.pending_enrollment_count || 0),
+        incompleteProgrammes: Number(totals?.incomplete_programme_count || 0),
+        pendingTimetables: Number(totals?.pending_timetable_count || 0),
+        pendingPayments: Number(totals?.pending_payment_count || 0),
       },
-      activitiesAvailable: activityResult.status === "fulfilled",
-      activities: activityResult.status === "fulfilled" ? activityResult.value.rows.map((activity) => ({
+      activities: activities.rows.map((activity) => ({
         id: activity.id,
         kind: activity.kind,
         label: activity.label,
         subject: activity.subject,
         occurredAt: activity.occurred_at,
-      })) : [],
+      })),
       integrations: {
         browserRecording: {
           configured: recordingStorage.getMissingConfiguration().length === 0,
@@ -1368,7 +1388,7 @@ async function getAdminOverview(): Promise<Response> {
     });
   } catch (error) {
     safeLogFailure("Administrator dashboard overview", error);
-    return jsonResponse(503, { error: "We couldn't load the overview. Try again." });
+    return jsonResponse(503, { error: "The dashboard overview is temporarily unavailable." });
   }
 }
 
@@ -9496,27 +9516,6 @@ async function serveMessageAttachment(request: Request, attachmentId: string): P
 async function handleRequest(request: Request): Promise<Response> {
   const { pathname } = new URL(request.url);
   const segments = pathname.split("/").filter(Boolean);
-  if (pathname === "/api/health") {
-    if (request.method !== "GET") {
-      return new Response("unavailable", {
-        status: 405,
-        headers: { "Cache-Control": "no-store", "Content-Type": "text/plain; charset=utf-8" },
-      });
-    }
-    try {
-      await pool.query("SELECT 1");
-      return new Response("ok", {
-        status: 200,
-        headers: { "Cache-Control": "no-store", "Content-Type": "text/plain; charset=utf-8" },
-      });
-    } catch (error) {
-      safeLogFailure("Health check", error);
-      return new Response("unavailable", {
-        status: 503,
-        headers: { "Cache-Control": "no-store", "Content-Type": "text/plain; charset=utf-8" },
-      });
-    }
-  }
   if (segments.length === 4 &&
       segments.slice(0, 3).join("/") === "api/public/media" &&
       request.method === "GET") {
@@ -9529,6 +9528,7 @@ async function handleRequest(request: Request): Promise<Response> {
   }
   const collaborationResponse = await handleCollaborationRequest(request, {
     pool,
+    ensureSchema,
     scheduleBackgroundTask: (task) => after(task),
     getAccountForSession,
     hasSameOrigin,
@@ -10374,10 +10374,7 @@ async function handleRequest(request: Request): Promise<Response> {
         return jsonResponse(403, { error: "This request must come from the TGFVP website." });
       }
       if (!loginPassword || !sessionSecret) {
-        return signInFailureResponse(
-          "Admin sign-in",
-          new Error("Administrator sign-in configuration is unavailable."),
-        );
+        return jsonResponse(503, { error: "Admin access is not configured on the server." });
       }
       if (isRateLimited(request)) {
         return jsonResponse(429, {
@@ -10408,15 +10405,10 @@ async function handleRequest(request: Request): Promise<Response> {
         const status =
           error && typeof error === "object" && "status" in error
             ? Number((error as { status: unknown }).status)
-            : 0;
-        if (status >= 400 && status < 500) {
-          return jsonResponse(status, {
-            error: status === 401
-              ? "Incorrect email or password."
-              : "Please check your sign-in details and try again.",
-          });
-        }
-        return signInFailureResponse("Admin sign-in", error);
+            : 400;
+        return jsonResponse(status, {
+          error: error instanceof Error ? error.message : "The sign-in request could not be completed.",
+        });
       }
     }
 
@@ -10437,10 +10429,7 @@ async function handleRequest(request: Request): Promise<Response> {
       return jsonResponse(403, { error: "This request must come from the TGFVP website." });
     }
     if (!sessionSecret) {
-      return signInFailureResponse(
-        "Account sign-in",
-        new Error("Session signing configuration is unavailable."),
-      );
+      return jsonResponse(503, { error: "Secure sign-in is not configured on the server." });
     }
     if (isRateLimited(request)) {
       return jsonResponse(429, { error: "Too many sign-in attempts. Try again in 15 minutes." });
@@ -10455,7 +10444,7 @@ async function handleRequest(request: Request): Promise<Response> {
         !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)
       ) {
         recordFailedLogin(request);
-        return jsonResponse(401, { error: "Incorrect email or password." });
+        return jsonResponse(401, { error: "The email or password was not recognised." });
       }
       const result = await pool.query<UserRow>(
         `SELECT id, full_name, email, password_hash, role, subsidiary,
@@ -10468,14 +10457,17 @@ async function handleRequest(request: Request): Promise<Response> {
         [email],
       );
       const user = result.rows[0];
-      if (!user) {
+      if (!user || !verifyPassword(password, user.password_hash)) {
         recordFailedLogin(request);
-        return jsonResponse(401, { error: "Incorrect email or password." });
+        return jsonResponse(401, { error: "The email or password was not recognised." });
       }
-      const decision = evaluateSignIn(user, password);
-      if (decision.status !== 200) {
+      if (user.is_frozen) {
         recordFailedLogin(request);
-        return jsonResponse(decision.status, { error: decision.error });
+        return jsonResponse(403, {
+          error: user.freeze_reason
+            ? `This account is suspended. Reason: ${user.freeze_reason}`
+            : "This account is currently suspended. Contact your TGF Group administrator.",
+        });
       }
       const address = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
       loginAttempts.delete(address);
@@ -10493,15 +10485,14 @@ async function handleRequest(request: Request): Promise<Response> {
       const status =
         error && typeof error === "object" && "status" in error
           ? Number((error as { status: unknown }).status)
-          : 0;
-      if (status >= 400 && status < 500) {
+          : 400;
+      if (status) {
         return jsonResponse(status, {
-          error: status === 401
-            ? "Incorrect email or password."
-            : "Please check your sign-in details and try again.",
+          error: error instanceof Error ? error.message : "The sign-in request could not be completed.",
         });
       }
-      return signInFailureResponse("Account sign-in", error);
+      safeLogFailure("Account sign-in", error);
+      return jsonResponse(503, { error: "Sign-in is temporarily unavailable." });
     }
   }
 
@@ -10540,7 +10531,7 @@ async function handleRequest(request: Request): Promise<Response> {
       });
     } catch (error) {
       safeLogFailure("Dashboard session lookup", error);
-      return jsonResponse(503, { error: "We couldn't load your session. Please try again." });
+      return jsonResponse(503, { error: "Your account could not be checked." });
     }
   }
 

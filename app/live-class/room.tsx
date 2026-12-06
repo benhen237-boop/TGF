@@ -1540,9 +1540,7 @@ export default function LiveClassRoom() {
           <div className={`${styles.stage} livekit-main-view`} aria-label="Live classroom stage">
             <LiveMediaRoom
               sessionId={info.sessionId}
-              role={info.sessionKind === "board"
-                ? isHost ? "teacher" : "learner"
-                : info.role === "teacher" ? "teacher" : "learner"}
+              role={isHost ? "teacher" : "learner"}
               microphoneAllowed={info.microphoneAllowed}
               classStatus={info.classStatus === "live" ? "live" : "scheduled"}
               teacherName={info.teacherName}
@@ -1841,7 +1839,7 @@ export default function LiveClassRoom() {
           </aside>
         </div>
       )}
-      {isHost && (info.classStatus === "ended" || info.classStatus === "cancelled") &&
+      {isTeacher && (info.classStatus === "ended" || info.classStatus === "cancelled") &&
         ["saved", "uploading", "processing", "ready"].includes(recordingState) && (
         <div className={`${styles.recovery} livekit-recording-recovery`}>
           <p role="status">

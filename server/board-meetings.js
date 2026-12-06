@@ -14,14 +14,14 @@ export function normalizeBoardMeetingInvitees(value) {
 
 export function canJoinBoardMeeting({ role, userId, hostUserId, isInvitee }) {
   if (role === "administrator") {
-    return hostUserId === userId || (hostUserId === null && userId === "super-admin");
+    return hostUserId === null || hostUserId === userId;
   }
   return role === "teacher" && isInvitee;
 }
 
 export function canManageBoardMeeting({ role, userId, hostUserId }) {
   return role === "administrator" &&
-    (hostUserId === userId || (hostUserId === null && userId === "super-admin"));
+    (hostUserId === null || hostUserId === userId);
 }
 
 export function getGroupDeletionAction({ liveSessionCount, upcomingSessionCount, action }) {

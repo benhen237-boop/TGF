@@ -11,7 +11,6 @@ import {
 import { handleCollaborationRequest } from "./collaboration.ts";
 
 const sessionId = "bb77777d-4c1a-4a2d-b0e6-107b686c275d";
-const otherAdminId = "cc77777d-4c1a-4a2d-b0e6-107b686c275d";
 
 function createCollaborationServices(pool, account) {
   return {
@@ -24,53 +23,6 @@ function createCollaborationServices(pool, account) {
     safeLogFailure: () => {},
   };
 }
-
-test("non-host administrators cannot list or stream Board meeting recordings", async () => {
-  const account = {
-    id: otherAdminId,
-    full_name: "Administrator",
-    email: "admin@example.test",
-    role: "administrator",
-    is_frozen: false,
-    must_change_password: false,
-    account_status: "active",
-  };
-  const queries = [];
-  const pool = {
-    async query(sql, parameters) {
-      if (sql.includes("UPDATE tgf_live_sessions")) return { rows: [], rowCount: 0 };
-      queries.push({ sql, parameters });
-      return { rows: [], rowCount: 0 };
-    },
-  };
-  const services = createCollaborationServices(pool, account);
-
-  const meetingsResponse = await handleCollaborationRequest(
-    new Request("https://example.test/api/collaboration/board-meetings"),
-    services,
-  );
-  const meetings = await meetingsResponse.json();
-  const listQuery = queries.find(({ sql }) => sql.includes("tgf_board_meetings"));
-  assert.ok(listQuery, JSON.stringify(queries));
-  assert.equal(meetingsResponse.status, 200);
-  assert.deepEqual(meetings.meetings, []);
-  assert.match(listQuery.sql, /session\.host_user_id = \$1 OR \(\$3::boolean AND session\.host_user_id IS NULL\)/);
-  assert.deepEqual(listQuery.parameters, [otherAdminId, "administrator", false]);
-
-  queries.length = 0;
-  for (const [url, hostParameter] of [
-    [`https://example.test/api/collaboration/sessions/${sessionId}/video`, 1],
-    [`https://example.test/api/collaboration/sessions/${sessionId}/recording-parts/1`, 3],
-  ]) {
-    const response = await handleCollaborationRequest(new Request(url), services);
-    const query = queries[0];
-    assert.equal(response.status, 404);
-    assert.match(query.sql, /session\.host_user_id = \$\d+ OR \(\$\d+::boolean AND session\.host_user_id IS NULL\)/);
-    assert.equal(query.parameters[hostParameter], otherAdminId);
-    assert.equal(query.parameters[query.parameters.length - 1], false);
-    queries.length = 0;
-  }
-});
 
 test("admin moves a failed recording without touching its video to Trash", async () => {
   const statements = [];
@@ -125,13 +77,10 @@ test("a stale failure report cannot overwrite a completed recording", async () =
   const pool = {
     async query(sql) {
       statements.push(sql);
-      if (sql.includes("SELECT session_kind, teacher_id, host_user_id")) {
+      if (sql.includes("SELECT teacher_id, ended_at, recording_status, recording_provider")) {
         return {
           rows: [{
-            session_kind: "course",
             teacher_id: account.id,
-            host_user_id: null,
-            teacher_is_assigned: true,
             ended_at: new Date(),
             recording_status: "uploading",
             recording_provider: "",

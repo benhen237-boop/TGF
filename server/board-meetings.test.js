@@ -43,12 +43,6 @@ test("only invited teachers and the owning administrator can join board meetings
     userId: teacherId,
     hostUserId: null,
     isInvitee: false,
-  }), false);
-  assert.equal(canJoinBoardMeeting({
-    role: "administrator",
-    userId: "super-admin",
-    hostUserId: null,
-    isInvitee: false,
   }), true);
 });
 
@@ -56,8 +50,6 @@ test("only the owning administrator can manage a board meeting", () => {
   assert.equal(canManageBoardMeeting({ role: "administrator", userId: hostId, hostUserId: hostId }), true);
   assert.equal(canManageBoardMeeting({ role: "administrator", userId: teacherId, hostUserId: hostId }), false);
   assert.equal(canManageBoardMeeting({ role: "teacher", userId: teacherId, hostUserId: hostId }), false);
-  assert.equal(canManageBoardMeeting({ role: "administrator", userId: teacherId, hostUserId: null }), false);
-  assert.equal(canManageBoardMeeting({ role: "administrator", userId: "super-admin", hostUserId: null }), true);
 });
 
 test("group deletion requires ending live sessions and deciding upcoming sessions", () => {

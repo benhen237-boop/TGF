@@ -234,33 +234,23 @@ adminThemeToggle.addEventListener("click", () => {
 });
 
 async function requestJson(url, options = {}) {
-  let response;
-  try {
-    response = await fetch(url, {
-      credentials: "same-origin",
-      ...options,
-      headers: {
-        ...(options.body && !(options.body instanceof FormData)
-          ? { "Content-Type": "application/json" }
-          : {}),
-        ...options.headers,
-      },
-    });
-  } catch {
-    throw new Error("We couldn't complete your request. Please try again.");
-  }
+  const response = await fetch(url, {
+    credentials: "same-origin",
+    ...options,
+    headers: {
+      ...(options.body && !(options.body instanceof FormData)
+        ? { "Content-Type": "application/json" }
+        : {}),
+      ...options.headers,
+    },
+  });
   let result;
   try {
     result = await response.json();
   } catch {
-    throw new Error("We couldn't complete your request. Please try again.");
+    throw new Error("The server returned an unreadable response. Please try again.");
   }
-  if (!response.ok) {
-    const message = result && typeof result.error === "string"
-      ? result.error
-      : "We couldn't complete your request. Please try again.";
-    throw new Error(message);
-  }
+  if (!response.ok) throw new Error(result.error || "The request could not be completed.");
   return result;
 }
 
@@ -274,10 +264,7 @@ function showDashboard() {
   loginPanel.hidden = true;
   dashboardPanel.hidden = false;
   signOutButton.hidden = false;
-  const requestedView = window.location.hash.slice(1);
-  const hasRequestedView = [...dashboardPanel.querySelectorAll("[data-admin-view-panel]")]
-    .some((panel) => panel.dataset.adminViewPanel === requestedView);
-  setDashboardView(hasRequestedView ? requestedView : "overview");
+  setDashboardView("overview");
   window.dispatchEvent(new Event("tgf-account-authenticated"));
 }
 
@@ -389,8 +376,7 @@ window.addEventListener("tgf:refresh-after-idle", refreshVisibleAdminView);
 
 function renderAdminOverview(overview) {
   for (const [key, element] of Object.entries(overviewStats)) {
-    const count = overview.stats[key];
-    element.textContent = Number.isFinite(count) ? String(count) : "Unavailable";
+    element.textContent = String(overview.stats[key]);
   }
   const recordingConfigured = overview.integrations?.browserRecording?.configured === true;
   recordingStatus.textContent = recordingConfigured ? "Configured" : "Needs setup";
@@ -400,13 +386,10 @@ function renderAdminOverview(overview) {
     : "Recording storage needs to be configured on the server.";
 
   const pendingPayments = overview.tasks.pendingPayments;
-  paymentNavCount.textContent = Number.isFinite(pendingPayments) ? String(pendingPayments) : "—";
+  paymentNavCount.textContent = String(pendingPayments);
   paymentNavCount.hidden = pendingPayments === 0;
-  const pendingEnrollments = overview.tasks.pendingEnrollments;
-  enrollmentNavCount.textContent = Number.isFinite(pendingEnrollments)
-    ? String(pendingEnrollments)
-    : "—";
-  enrollmentNavCount.hidden = pendingEnrollments === 0;
+  enrollmentNavCount.textContent = String(overview.tasks.pendingEnrollments);
+  enrollmentNavCount.hidden = overview.tasks.pendingEnrollments === 0;
 
   const taskItems = [
     {
@@ -444,7 +427,7 @@ function renderAdminOverview(overview) {
       view: "timetables",
       action: "Review timetables",
     },
-  ].filter((task) => Number.isFinite(task.count) && task.count > 0);
+  ].filter((task) => task.count > 0);
 
   overviewTasks.replaceChildren();
   if (!taskItems.length) {
@@ -464,10 +447,6 @@ function renderAdminOverview(overview) {
   }
 
   overviewActivity.replaceChildren();
-  if (overview.activitiesAvailable === false) {
-    overviewActivity.append(makeTag("p", "admin-empty", "Recent activity is currently unavailable."));
-    return;
-  }
   if (!overview.activities.length) {
     overviewActivity.append(makeTag("p", "admin-empty", "No recent activity has been recorded."));
     return;
@@ -495,8 +474,6 @@ function renderAdminOverview(overview) {
 async function loadAdminOverview() {
   const requestId = ++adminOverviewRequest;
   const statsContainer = document.querySelector(".admin-overview-stats");
-  const refreshButton = document.querySelector("#refresh-overview");
-  setButtonLoading(refreshButton, true, "Refreshing overview…");
   statsContainer.setAttribute("aria-busy", "true");
   document.querySelector("#overview-tasks").setAttribute("aria-busy", "true");
   document.querySelector("#overview-activity").setAttribute("aria-busy", "true");
@@ -505,34 +482,20 @@ async function loadAdminOverview() {
     const overview = await requestJson("/api/admin/overview");
     if (requestId !== adminOverviewRequest) return;
     renderAdminOverview(overview);
-    const unavailable =
-      Object.values(overview.stats).some((count) => !Number.isFinite(count)) ||
-      Object.values(overview.tasks).some((count) => !Number.isFinite(count)) ||
-      overview.activitiesAvailable === false;
-    setMessage(
-      overviewMessage,
-      unavailable
-        ? "Some overview information is currently unavailable."
-        : `Overview refreshed at ${new Intl.DateTimeFormat("en-CM", {
-            timeStyle: "short",
-          }).format(new Date())}.`,
-      unavailable,
-    );
-    refreshButton.dataset.retry = "false";
-  } catch {
+    setMessage(overviewMessage, `Updated ${new Intl.DateTimeFormat("en-CM", {
+      timeStyle: "short",
+    }).format(new Date())}.`);
+  } catch (error) {
     if (requestId !== adminOverviewRequest) return;
-    for (const element of Object.values(overviewStats)) element.textContent = "Unavailable";
+    for (const element of Object.values(overviewStats)) element.textContent = "—";
     recordingStatus.textContent = "Status unavailable";
     recordingStatus.className = "admin-integration-status";
     recordingDetails.textContent = "The browser-recording configuration status could not be loaded.";
     overviewTasks.replaceChildren(makeTag("p", "admin-empty", "Overview data is unavailable."));
     overviewActivity.replaceChildren(makeTag("p", "admin-empty", "Recent activity is unavailable."));
-    setMessage(overviewMessage, "We couldn't load the overview. Try again.", true);
-    refreshButton.dataset.retry = "true";
+    setMessage(overviewMessage, error.message, true);
   } finally {
     if (requestId === adminOverviewRequest) {
-      setButtonLoading(refreshButton, false);
-      refreshButton.textContent = refreshButton.dataset.retry === "true" ? "Retry" : "Refresh overview";
       statsContainer.setAttribute("aria-busy", "false");
       document.querySelector("#overview-tasks").setAttribute("aria-busy", "false");
       document.querySelector("#overview-activity").setAttribute("aria-busy", "false");

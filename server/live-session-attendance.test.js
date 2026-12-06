@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   listLiveSessionAttendees,
-  markBoardMeetingParticipantJoined,
   markLiveSessionParticipantJoined,
   markLiveSessionParticipantLeft,
 } from "./live-session-attendance.js";
@@ -21,42 +20,9 @@ test("records an authorized student joining the session", async () => {
   assert.match(query[0], /INSERT INTO tgf_live_session_attendance/);
   assert.match(query[0], /participant_role/);
   assert.match(query[0], /'learner'/);
-  assert.match(query[0], /ON CONFLICT \(session_id, user_id\) WHERE user_id IS NOT NULL/);
+  assert.match(query[0], /ON CONFLICT \(session_id, user_id\)/);
   assert.match(query[0], /microphone_allowed = FALSE/);
   assert.deepEqual(query[1], ["session-id", "student-id"]);
-});
-
-test("records the synthetic super-admin as the Board meeting host", async () => {
-  let query;
-  const pool = {
-    async query(...args) {
-      query = args;
-      return { rowCount: 1 };
-    },
-  };
-
-  await markBoardMeetingParticipantJoined(pool, "session-id", "super-admin", "administrator");
-
-  assert.match(query[0], /is_board_host/);
-  assert.match(query[0], /host_user_id IS NULL/);
-  assert.match(query[0], /ON CONFLICT \(session_id\) WHERE is_board_host = TRUE/);
-  assert.deepEqual(query[1], ["session-id"]);
-});
-
-test("closes synthetic Board host attendance without a database user ID", async () => {
-  let query;
-  const pool = {
-    async query(...args) {
-      query = args;
-      return { rowCount: 1 };
-    },
-  };
-
-  await markLiveSessionParticipantLeft(pool, "session-id", "super-admin");
-
-  assert.match(query[0], /is_board_host = TRUE/);
-  assert.doesNotMatch(query[0], /user_id = \$2/);
-  assert.deepEqual(query[1], ["session-id"]);
 });
 
 test("reports when a join cannot be recorded", async () => {

@@ -119,13 +119,14 @@ CLOUDINARY_API_SECRET=<api-secret>
 CLOUDINARY_UPLOAD_PRESET=<upload-preset>
 ```
 
-The application connects to PostgreSQL through `DATABASE_URL`. Requests and
-Vercel builds do not run schema changes. For local development, run
-`npm run db:migrate` only against a local or isolated test database. A
-production migration must be a separate, explicitly approved release step:
-take a backup, test against a restored copy, confirm the target database, and
-review the migration output first. Do not run migrations against production
-as part of routine troubleshooting.
+The application connects to PostgreSQL through `DATABASE_URL` using the `pg`
+driver. The configured database in this checkout is Neon; Vercel is the
+deployment host, not the database provider. In production, verify the
+`DATABASE_URL` value under **Vercel Project Settings > Environment Variables**
+and confirm it points to the intended Neon production project/branch before
+running migrations. To apply migrations, run `npm run db:migrate` with
+`DATABASE_URL` set to that production database connection string. To run SQL
+manually, use the intended Neon project/branch's **SQL Editor**.
 
 The recording chunks are sent directly from the browser to the configured
 recording provider; the application does not receive the chunk bodies.

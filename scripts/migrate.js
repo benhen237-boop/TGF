@@ -3,7 +3,6 @@ import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { normalizePostgresConnectionString } from "../server/database-connection.js";
 
 const { Pool } = pg;
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -12,11 +11,7 @@ if (!process.env.DATABASE_URL) {
   throw new Error("DATABASE_URL is required in .env before running database migrations.");
 }
 
-const pool = new Pool({
-  connectionString: normalizePostgresConnectionString(process.env.DATABASE_URL),
-  max: 1,
-});
-let activeMigration = "migration ledger setup";
+const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 1 });
 
 try {
   const migrationDirectory = path.join(root, "db", "migrations");
@@ -31,7 +26,6 @@ try {
      )`,
   );
   for (const migrationName of migrations) {
-    activeMigration = migrationName;
     const migration = await readFile(path.join(migrationDirectory, migrationName), "utf8");
     const client = await pool.connect();
     try {
@@ -63,15 +57,7 @@ try {
 } catch (error) {
   const code =
     error && typeof error === "object" && "code" in error ? String(error.code) : "unexpected";
-  const message =
-    error instanceof Error
-      ? error.message
-          .replace(/\b(password|token|secret|authorization)\b[^,\r\n]*/gi, "[redacted]")
-          .slice(0, 500)
-      : "Unknown migration error.";
-  console.error(`TGFVP database migration ${activeMigration} failed (error code: ${code}).`, {
-    message,
-  });
+  console.error(`TGFVP database migrations failed (error code: ${code}).`);
   process.exitCode = 1;
 } finally {
   await pool.end();

@@ -59,6 +59,7 @@ interface CollaborationAccount {
 
 interface CollaborationServices {
   pool: Pool;
+  ensureSchema: () => Promise<void>;
   scheduleBackgroundTask: (task: () => Promise<void>) => void;
   getAccountForSession: (request: Request) => Promise<CollaborationAccount | null>;
   hasSameOrigin: (request: Request) => boolean;
@@ -131,71 +132,12 @@ async function isBoardMeetingInvitee(
   return Boolean(result.rowCount);
 }
 
-async function expireBoardMeetings(
-  services: CollaborationServices,
-  sessionId?: string,
-): Promise<void> {
-  const expired = await services.pool.query<{
-    id: string;
-    host_user_id: string | null;
-  }>(
-    `UPDATE tgf_live_sessions
-     SET class_status = 'ended',
-         ended_at = COALESCE(ended_at, NOW()),
-         recording_status = CASE
-           WHEN recording_status = 'recording' THEN 'uploading'
-           ELSE recording_status
-         END,
-         updated_at = NOW()
-     WHERE session_kind = 'board' AND class_status = 'live'
-       AND ended_at IS NULL AND max_end_at IS NOT NULL
-       AND max_end_at <= NOW()
-       AND ($1::uuid IS NULL OR id = $1)
-     RETURNING id, host_user_id`,
-    [sessionId && isUuid(sessionId) ? sessionId : null],
-  );
-  for (const meeting of expired.rows) {
-    await services.pool.query(
-      `UPDATE tgf_live_session_attendance
-       SET total_seconds = total_seconds +
-             GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - current_joined_at)))::integer),
-           current_joined_at = NULL, last_left_at = NOW()
-       WHERE session_id = $1 AND current_joined_at IS NOT NULL`,
-      [meeting.id],
-    );
-    await services.pool.query(
-      "DELETE FROM tgf_live_class_media_signals WHERE session_id = $1",
-      [meeting.id],
-    );
-    await services.pool.query(
-      "DELETE FROM tgf_live_class_media_participants WHERE session_id = $1",
-      [meeting.id],
-    );
-    await services.pool.query(
-      `DELETE FROM tgf_notifications
-       WHERE notification_type = 'live-class-invitation'
-         AND data ->> 'liveSessionId' = $1`,
-      [meeting.id],
-    );
-    const invitees = await services.pool.query<{ user_id: string }>(
-      "SELECT user_id FROM tgf_live_session_invites WHERE session_id = $1",
-      [meeting.id],
-    );
-    const recipients = invitees.rows.map((invitee) => invitee.user_id);
-    if (meeting.host_user_id) recipients.push(meeting.host_user_id);
-    recipients.push("administrator");
-    await Promise.all(recipients.map((recipient) =>
-      publishCollaborationEvent(services.pool, recipient, "live-session-ended", meeting.id)));
-  }
-}
-
 interface LiveClassChatSession extends QueryResultRow {
   id: string;
   room_name: string;
   session_kind: "course" | "board";
   programme_id: string | null;
   teacher_id: string | null;
-  teacher_is_assigned: boolean;
   host_user_id: string | null;
   started_at: Date | null;
   ended_at: Date | null;
@@ -223,14 +165,8 @@ async function getLiveClassChatSession(
 ): Promise<LiveClassChatSession> {
   await expireBoardMeetings(services, sessionId);
   const result = await services.pool.query<LiveClassChatSession>(
-    `SELECT session.id, session.room_name, session.session_kind, session.programme_id,
-            session.teacher_id,
-            EXISTS (
-              SELECT 1 FROM tgf_programme_teachers assigned
-              WHERE assigned.teacher_id = session.teacher_id
-                AND assigned.programme_id = session.programme_id
-            ) AS teacher_is_assigned,
-            session.host_user_id, session.started_at, session.ended_at
+    `SELECT session.id, session.room_name, session.session_kind,     session.programme_id,
+            session.teacher_id, session.host_user_id, session.started_at, session.ended_at
      FROM tgf_live_sessions session
      WHERE session.id = $1 AND (
        session.session_kind = 'course' OR EXISTS (
@@ -254,8 +190,7 @@ async function getLiveClassChatSession(
     throw Object.assign(new Error("Only the meeting administrator and invited teachers can access this chat."), { status: 403 });
   }
   if (account.role === "administrator" ||
-      (account.role === "teacher" && account.id === session.teacher_id &&
-        session.teacher_is_assigned)) {
+      (account.role === "teacher" && account.id === session.teacher_id)) {
     return session;
   }
   if (account.role === "learner") {
@@ -284,7 +219,7 @@ function liveClassChatMessageForViewer(
     senderId: row.sender_user_id || "board-host",
     name: row.full_name || row.sender_name || "Administrator",
     email: canShowLiveClassChatEmail({
-      viewerId: account.id === "super-admin" ? "board-host" : account.id,
+      viewerId: account.id,
       viewerRole: account.role,
       senderId: row.sender_user_id,
       showAllEmails,
@@ -367,35 +302,18 @@ async function sendLiveClassChatMessage(
     return services.jsonResponse(409, { error: "Chat is available while the class is live." });
   }
 
-  const syntheticBoardHost = session.session_kind === "board" &&
-    account.role === "administrator" && !isUuid(account.id);
-  const inserted = syntheticBoardHost
-    ? await services.pool.query<{ id: string }>(
-      `INSERT INTO tgf_live_session_chat_messages
-         (session_id, sender_user_id, is_board_host, sender_name, client_message_id, body)
-       VALUES ($1, NULL, TRUE, $2, $3, $4)
-       ON CONFLICT (session_id, client_message_id) WHERE is_board_host = TRUE
-       DO NOTHING
-       RETURNING id`,
-      [sessionId, account.full_name, rawMessageId, body],
-    )
-    : await services.pool.query<{ id: string }>(
-      `INSERT INTO tgf_live_session_chat_messages
-         (session_id, sender_user_id, is_board_host, sender_name, client_message_id, body)
-       VALUES ($1, $2, FALSE, $3, $4, $5)
-       ON CONFLICT (session_id, sender_user_id, client_message_id) DO NOTHING
-       RETURNING id`,
-      [sessionId, account.id, account.full_name, rawMessageId, body],
-    );
+  const inserted = await services.pool.query<{ id: string }>(
+    `INSERT INTO tgf_live_session_chat_messages
+       (session_id, sender_user_id, client_message_id, body)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (session_id, sender_user_id, client_message_id) DO NOTHING
+     RETURNING id`,
+    [sessionId, account.id, rawMessageId, body],
+  );
   const messageId = inserted.rows[0]?.id || (await services.pool.query<{ id: string }>(
-    syntheticBoardHost
-      ? `SELECT id FROM tgf_live_session_chat_messages
-         WHERE session_id = $1 AND is_board_host = TRUE AND client_message_id = $2`
-      : `SELECT id FROM tgf_live_session_chat_messages
-         WHERE session_id = $1 AND sender_user_id = $2 AND client_message_id = $3`,
-    syntheticBoardHost
-      ? [sessionId, rawMessageId]
-      : [sessionId, account.id, rawMessageId],
+    `SELECT id FROM tgf_live_session_chat_messages
+     WHERE session_id = $1 AND sender_user_id = $2 AND client_message_id = $3`,
+    [sessionId, account.id, rawMessageId],
   )).rows[0]?.id;
   if (!messageId) {
     return services.jsonResponse(409, { error: "The class chat is no longer available." });
@@ -1618,7 +1536,7 @@ async function listScheduleOccurrences(
   }
   const programmeAccessError = await validateTeacherProgrammeAccess(account, programmeId, services);
   if (programmeAccessError) return programmeAccessError;
-  const userId = isUuid(account.id) ? account.id : null;
+  const userId = account.role === "administrator" ? null : account.id;
   const result = await services.pool.query(
     `SELECT timetable.id AS timetable_id, slot.id AS slot_id,
             programme.id AS programme_id, programme.title AS programme_title,
@@ -3041,9 +2959,8 @@ async function listBoardMeetings(
             ), '[]'::json) AS invitees,
             COALESCE((
               SELECT json_agg(json_build_object(
-                'id', CASE WHEN attendance.is_board_host THEN 'board-host'
-                           ELSE attendee.id::text END,
-                'name', COALESCE(attendee.full_name, 'Administrator'),
+                'id', attendee.id::text,
+                'name', attendee.full_name,
                 'photoUrl', COALESCE(
                   NULLIF(to_jsonb(attendee)->>'profile_photo_url', ''),
                   NULLIF(to_jsonb(attendee)->>'teacher_profile_photo_url', ''),
@@ -3060,7 +2977,7 @@ async function listBoardMeetings(
                 'isPresent', attendance.current_joined_at IS NOT NULL
               ) ORDER BY attendance.first_joined_at, lower(attendee.full_name))
               FROM tgf_live_session_attendance attendance
-              LEFT JOIN tgf_users attendee ON attendee.id = attendance.user_id
+              JOIN tgf_users attendee ON attendee.id = attendance.user_id
               WHERE attendance.session_id = session.id
             ), '[]'::json) AS attendees,
             COALESCE((
@@ -3078,8 +2995,7 @@ async function listBoardMeetings(
      LEFT JOIN tgf_live_recordings recording ON recording.session_id = session.id
      WHERE session.session_kind = 'board'
        AND (
-         ($2 = 'administrator' AND
-           (session.host_user_id = $1 OR ($3::boolean AND session.host_user_id IS NULL))) OR
+         $2 = 'administrator' OR
          EXISTS (
            SELECT 1 FROM tgf_live_session_invites invite
            WHERE invite.session_id = session.id AND invite.user_id = $1
@@ -3087,19 +3003,13 @@ async function listBoardMeetings(
        )
      ORDER BY session.created_at DESC
      LIMIT 200`,
-    [viewerId, account.role, account.id === "super-admin"],
+    [viewerId, account.role],
   );
   return services.jsonResponse(200, {
     meetings: result.rows.map((row) => {
       const parts = Array.isArray(row.recording_parts) ? row.recording_parts : [];
       const partsReady = row.recording_upload_status === "ready" && parts.length > 0;
       const recordingTitle = row.recording_title || row.title;
-      const canManage = canManageBoardMeeting({
-        role: account.role,
-        userId: account.id,
-        hostUserId: row.host_user_id,
-      });
-      const canViewRecording = canManage || row.recording_shared;
       return {
         sessionId: row.session_id,
         title: row.title,
@@ -3117,16 +3027,21 @@ async function listBoardMeetings(
         recordingShared: row.recording_shared,
         durationSeconds: Number(row.recording_duration_seconds || 0),
         playbackUrl: row.recording_status === "ready" &&
-          canViewRecording
+          (account.role === "administrator" || row.recording_shared)
           ? `/api/collaboration/sessions/${encodeURIComponent(row.session_id)}/video`
           : "",
-        recordingParts: partsReady && canViewRecording
+        recordingParts: partsReady &&
+          (account.role === "administrator" || row.recording_shared)
           ? parts.map((part) => ({
             ...part,
             playbackUrl: `/api/collaboration/sessions/${encodeURIComponent(row.session_id)}/recording-parts/${part.partNumber}`,
           }))
           : [],
-        canManage,
+        canManage: canManageBoardMeeting({
+          role: account.role,
+          userId: account.id,
+          hostUserId: row.host_user_id,
+        }),
       };
     }),
   }, { "Cache-Control": "no-store" });
@@ -3658,7 +3573,6 @@ async function joinInstantSession(
     programme_id: string | null;
     programme_title: string;
     teacher_id: string | null;
-    teacher_is_assigned: boolean;
     host_user_id: string | null;
     teacher_name: string;
     started_at: Date | null;
@@ -3671,13 +3585,7 @@ async function joinInstantSession(
   }>(
     `SELECT session.room_name, session.session_kind, session.programme_id,
             COALESCE(board.title, programme.title, 'Live class') AS programme_title,
-            session.teacher_id,
-            EXISTS (
-              SELECT 1 FROM tgf_programme_teachers assigned
-              WHERE assigned.teacher_id = session.teacher_id
-                AND assigned.programme_id = session.programme_id
-            ) AS teacher_is_assigned,
-            session.host_user_id,
+            session.teacher_id, session.host_user_id,
             COALESCE(host.full_name, teacher.full_name, 'Administrator') AS teacher_name,
             session.started_at, session.ended_at, session.class_status, session.recording_status,
             session.max_end_at,
@@ -3738,7 +3646,7 @@ async function joinInstantSession(
       recordingStatus: session.recording_status,
       programmeTitle: session.programme_title,
       teacherName: session.teacher_name,
-      teacherId: session.host_user_id || "board-host",
+      teacherId: session.host_user_id || account.id,
       started: session.class_status === "live",
       startsAt: session.started_at?.toISOString() || session.server_now.toISOString(),
       maxEndAt: session.max_end_at?.toISOString() || null,
@@ -3759,9 +3667,7 @@ async function joinInstantSession(
   }
   const authorization = authorizeLiveSessionJoin({
     role: account.role,
-    userId: account.role === "teacher" && !session.teacher_is_assigned
-      ? ""
-      : account.id,
+    userId: account.id,
     teacherId: session.teacher_id,
     enrolled,
   });
@@ -4205,8 +4111,8 @@ async function cancelLiveSession(
     const result = await client.query<{
       session_kind: "course" | "board";
       teacher_id: string | null;
-      teacher_is_assigned: boolean;
       host_user_id: string | null;
+      teacher_is_assigned: boolean;
       programme_id: string | null;
       class_status: "scheduled" | "live" | "ended" | "cancelled";
       recording_status: string;
@@ -4326,7 +4232,6 @@ async function getSessionForAttendance(
     session_kind: "course" | "board";
     room_name: string;
     teacher_id: string | null;
-    teacher_is_assigned: boolean;
     host_user_id: string | null;
     programme_id: string | null;
     started_at: Date | null;
@@ -4338,41 +4243,25 @@ async function getSessionForAttendance(
     session_kind: "course" | "board";
     room_name: string;
     teacher_id: string | null;
-    teacher_is_assigned: boolean;
     host_user_id: string | null;
     programme_id: string | null;
     started_at: Date | null;
     ended_at: Date | null;
   }>(
-    `SELECT session_kind, room_name, teacher_id,
-            EXISTS (
-              SELECT 1 FROM tgf_programme_teachers assigned
-              WHERE assigned.teacher_id = tgf_live_sessions.teacher_id
-                AND assigned.programme_id = tgf_live_sessions.programme_id
-            ) AS teacher_is_assigned,
-            host_user_id, programme_id, started_at, ended_at
+    `SELECT session_kind, room_name, teacher_id, host_user_id, programme_id, started_at, ended_at
      FROM tgf_live_sessions
      WHERE id = $1`,
     [sessionId],
   );
   const session = result.rows[0];
   if (!session) return { response: services.jsonResponse(404, { error: "This live class is unavailable." }) };
-  if (session.session_kind === "board") {
-    const isInvitee = account.role === "teacher"
-      ? await isBoardMeetingInvitee(sessionId, account.id, services)
-      : false;
-    return canJoinBoardMeeting({
-      role: account.role,
-      userId: account.id,
-      hostUserId: session.host_user_id,
-      isInvitee,
-    })
-      ? { session }
-      : { response: services.jsonResponse(403, { error: "Only the meeting administrator and invited teachers can access attendance." }) };
-  }
   if (account.role === "administrator") return { session };
   if (account.role === "teacher") {
-    return account.id === session.teacher_id && session.teacher_is_assigned
+    if (session.session_kind === "board" &&
+        await isBoardMeetingInvitee(sessionId, account.id, services)) {
+      return { session };
+    }
+    return account.id === session.teacher_id
       ? { session }
       : { response: services.jsonResponse(403, { error: "Only the assigned tutor can view this class attendance." }) };
   }
@@ -4415,8 +4304,10 @@ async function updateSessionAttendance(
     if (action === "join") {
       if (access.session.ended_at) return services.jsonResponse(410, { error: "This meeting has ended." });
       if (!access.session.started_at) return services.jsonResponse(409, { error: "This meeting has not started yet." });
-      await markBoardMeetingParticipantJoined(services.pool, sessionId, account.id, account.role);
-    } else {
+      if (isUuid(account.id)) {
+        await markBoardMeetingParticipantJoined(services.pool, sessionId, account.id, account.role);
+      }
+    } else if (isUuid(account.id)) {
       await markLiveSessionParticipantLeft(services.pool, sessionId, account.id);
     }
     const invitees = await services.pool.query<{ user_id: string }>(
@@ -4547,7 +4438,6 @@ async function getPeerMediaAccess(
     session_kind: "course" | "board";
     programme_id: string | null;
     teacher_id: string | null;
-    teacher_is_assigned: boolean;
     host_user_id: string | null;
     class_status: string;
     ended_at: Date | null;
@@ -4565,17 +4455,11 @@ async function getPeerMediaAccess(
     session_kind: "course" | "board";
     programme_id: string | null;
     teacher_id: string | null;
-    teacher_is_assigned: boolean;
     host_user_id: string | null;
     class_status: string;
     ended_at: Date | null;
   }>(
     `SELECT session.session_kind, session.programme_id, session.teacher_id,
-            EXISTS (
-              SELECT 1 FROM tgf_programme_teachers assigned
-              WHERE assigned.teacher_id = session.teacher_id
-                AND assigned.programme_id = session.programme_id
-            ) AS teacher_is_assigned,
             session.host_user_id, session.class_status, session.ended_at
      FROM tgf_live_sessions session
      WHERE session.id = $1 AND (
@@ -4611,7 +4495,7 @@ async function getPeerMediaAccess(
     return { response: services.jsonResponse(403, { error: "Only the assigned tutor and enrolled students can join this class." }) };
   }
   if (account.role === "teacher") {
-    if (account.id !== session.teacher_id || !session.teacher_is_assigned) {
+    if (account.id !== session.teacher_id) {
       return { response: services.jsonResponse(403, { error: "Only the assigned tutor can join this class." }) };
     }
   } else {
@@ -4651,7 +4535,6 @@ async function handlePeerMediaRequest(
     : account.role === "teacher";
   const mediaUserId = isUuid(account.id) ? account.id : null;
   const isSyntheticBoardHost = mediaHost && mediaUserId === null;
-  const canPublishBoardAudio = access.session?.session_kind === "board" || mediaHost;
   if (sessionEnded) {
     if (request.method === "GET") {
       const url = new URL(request.url);
@@ -4828,7 +4711,7 @@ async function handlePeerMediaRequest(
              AND tgf_live_class_media_participants.is_board_host = EXCLUDED.is_board_host
            RETURNING participant_id`,
           [sessionId, participantId, mediaUserId, isSyntheticBoardHost,
-            body.cameraOn, body.microphoneOn, canPublishBoardAudio, body.screenOn],
+            body.cameraOn, body.microphoneOn, mediaHost, body.screenOn],
         );
         if (!presence.rowCount) {
           await client.query("ROLLBACK");
@@ -4872,7 +4755,7 @@ async function handlePeerMediaRequest(
            )
          RETURNING participant_id`,
         [sessionId, participantId, mediaUserId, isSyntheticBoardHost,
-          body.cameraOn, body.microphoneOn, canPublishBoardAudio, body.screenOn],
+          body.cameraOn, body.microphoneOn, mediaHost, body.screenOn],
       );
       if (!presence.rowCount) {
         return services.jsonResponse(409, {
@@ -6027,7 +5910,7 @@ async function serveRecording(
   services: CollaborationServices,
 ): Promise<Response> {
   if (!isUuid(sessionId)) return services.jsonResponse(404, { error: "This recording was not found." });
-  const userId = isUuid(account.id) ? account.id : null;
+  const userId = account.role === "administrator" ? null : account.id;
   const access = await services.pool.query<{
     public_id: string;
     format: string;
@@ -6049,11 +5932,7 @@ async function serveRecording(
      WHERE session.id = $1
        AND session.recording_deleted_at IS NULL
        AND (
-         ($3 = 'administrator' AND (
-           session.session_kind = 'course' OR
-           (session.session_kind = 'board' AND
-             (session.host_user_id = $2 OR ($4::boolean AND session.host_user_id IS NULL)))
-         )) OR
+         $3 = 'administrator' OR
          ($3 = 'teacher' AND session.session_kind = 'course'
            AND session.teacher_id = $2 AND EXISTS (
            SELECT 1 FROM tgf_programme_teachers assigned
@@ -6072,7 +5951,7 @@ async function serveRecording(
              AND enrollment.approval_status = 'approved'
          ))
        )`,
-    [sessionId, userId, account.role, account.id === "super-admin"],
+    [sessionId, userId, account.role],
   );
   const recording = access.rows[0];
   if (!recording) return services.jsonResponse(404, { error: "Video unavailable." });
@@ -6107,7 +5986,7 @@ async function serveRecordingPart(
   if (!isUuid(sessionId) || !Number.isInteger(partNumber) || partNumber < 1 || partNumber > 100) {
     return services.jsonResponse(404, { error: "This recording part was not found." });
   }
-  const userId = isUuid(account.id) ? account.id : null;
+  const userId = account.role === "administrator" ? null : account.id;
   const access = await services.pool.query<{ public_id: string }>(
     `SELECT part.cloudinary_public_id AS public_id
      FROM tgf_live_sessions session
@@ -6120,11 +5999,7 @@ async function serveRecordingPart(
        AND part.upload_status = 'ready'
        AND part.cloudinary_public_id <> ''
        AND (
-         ($3 = 'administrator' AND (
-           session.session_kind = 'course' OR
-           (session.session_kind = 'board' AND
-             (session.host_user_id = $4 OR ($5::boolean AND session.host_user_id IS NULL)))
-         )) OR
+         $3 = 'administrator' OR
          ($3 = 'teacher' AND session.session_kind = 'course'
            AND session.teacher_id = $4 AND EXISTS (
            SELECT 1 FROM tgf_programme_teachers assigned
@@ -6143,7 +6018,7 @@ async function serveRecordingPart(
              AND enrollment.approval_status = 'approved'
          ))
        )`,
-    [sessionId, partNumber, account.role, userId, account.id === "super-admin"],
+    [sessionId, partNumber, account.role, userId],
   );
   const recordingPart = access.rows[0];
   if (!recordingPart) {
@@ -6264,6 +6139,7 @@ export async function handleCollaborationRequest(
   }
 
   try {
+    await services.ensureSchema();
     const account = await services.getAccountForSession(request);
     if (!isActiveAccount(account)) {
       return services.jsonResponse(401, { error: "Sign in with an active account to continue." });
