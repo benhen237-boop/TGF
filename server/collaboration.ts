@@ -511,8 +511,25 @@ function errorResponse(
       });
     }
   }
-  services.safeLogFailure(operation, error);
-  return services.jsonResponse(503, { error: fallback });
+  const referenceCode = randomUUID().replace(/-/g, "").slice(0, 8).toUpperCase();
+  const message = error instanceof Error
+    ? error.message
+    : error && typeof error === "object" && "message" in error &&
+        typeof (error as { message: unknown }).message === "string"
+      ? (error as { message: string }).message
+      : String(error);
+  const stack = error instanceof Error ? error.stack || "" : "";
+  const redactSensitiveText = (value: string) => value
+    .replace(/\b((?:postgres(?:ql)?|https?):\/\/)[^/@\s]+@/gi, "$1[REDACTED]@")
+    .replace(/\b(password|passphrase|secret|token|api[_-]?key)\b(\s*[:=]\s*)[^\s,;]+/gi, "$1$2[REDACTED]");
+  console.error(`${operation} failed (reference ${referenceCode}).`, {
+    message: redactSensitiveText(message),
+    stack: redactSensitiveText(stack),
+  });
+  return services.jsonResponse(503, {
+    error: `${fallback} Reference: ${referenceCode}.`,
+    referenceCode,
+  });
 }
 
 function getRecordingDeleteErrorDetails(error: unknown) {

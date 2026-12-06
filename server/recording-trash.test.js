@@ -24,6 +24,36 @@ function createCollaborationServices(pool, account) {
   };
 }
 
+test("unexpected collaboration failures return a reference and log server-side details", async () => {
+  const originalConsoleError = console.error;
+  const logEntries = [];
+  console.error = (...args) => logEntries.push(args);
+  try {
+    const services = createCollaborationServices({}, null);
+    services.ensureSchema = async () => {
+      const error = new Error("Database unavailable at postgresql://admin:secret@db.example");
+      error.code = "ECONNREFUSED";
+      throw error;
+    };
+    const response = await handleCollaborationRequest(
+      new Request("https://example.test/api/collaboration/board-meetings"),
+      services,
+    );
+    const body = await response.json();
+
+    assert.equal(response.status, 503);
+    assert.match(body.referenceCode, /^[A-F0-9]{8}$/);
+    assert.match(body.error, new RegExp(body.referenceCode));
+    assert.doesNotMatch(body.error, /Database unavailable|secret|db\.example/);
+    assert.match(logEntries[0][0], new RegExp(body.referenceCode));
+    assert.match(logEntries[0][1].message, /Database unavailable/);
+    assert.match(logEntries[0][1].message, /\[REDACTED\]@db\.example/);
+    assert.match(logEntries[0][1].stack, /Error: Database unavailable/);
+  } finally {
+    console.error = originalConsoleError;
+  }
+});
+
 test("admin moves a failed recording without touching its video to Trash", async () => {
   const statements = [];
   const account = {
