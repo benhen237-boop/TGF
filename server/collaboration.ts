@@ -381,7 +381,7 @@ async function sendLiveClassChatMessage(
   if (!body) return services.jsonResponse(400, { error: "Enter a message of 1–2000 characters." });
 
   const session = await getLiveClassChatSession(sessionId, account, services);
-  if (!session.started_at || session.ended_at) {
+  if ((session.session_kind === "course" && !session.started_at) || session.ended_at) {
     return services.jsonResponse(409, { error: "Chat is available while the class is live." });
   }
 

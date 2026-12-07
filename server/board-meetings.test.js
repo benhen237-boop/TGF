@@ -118,6 +118,86 @@ test("the super administrator can open a board meeting without binding a non-UUI
   assert.equal(body.isHost, true);
 });
 
+test("an invited teacher can send Board meeting chat before the administrator joins", async () => {
+  const sessionId = "bb77777d-4c1a-4a2d-b0e6-107b686c275d";
+  const serverNow = new Date();
+  const messageId = "cd77777d-4c1a-4a2d-b0e6-107b686c275d";
+  const session = {
+    id: sessionId,
+    room_name: `board-${sessionId}`,
+    session_kind: "board",
+    programme_id: null,
+    teacher_id: null,
+    host_user_id: null,
+    started_at: null,
+    ended_at: null,
+    class_status: "scheduled",
+    scheduled_start_at: new Date(serverNow.getTime() - 60_000),
+    duration_minutes: 60,
+    server_now: serverNow,
+  };
+  const account = {
+    id: teacherId,
+    full_name: "Invited teacher",
+    email: "",
+    role: "teacher",
+    is_frozen: false,
+    must_change_password: false,
+    account_status: "active",
+  };
+  const pool = {
+    async query(sql) {
+      if (sql.includes("FROM tgf_live_sessions session")) return { rows: [session] };
+      if (sql.includes("FROM tgf_live_session_invites invite")) {
+        return { rows: [{ "?column?": 1 }], rowCount: 1 };
+      }
+      if (sql.includes("INSERT INTO tgf_live_session_chat_messages")) {
+        return { rows: [{ id: messageId }] };
+      }
+      if (sql.includes("FROM tgf_live_session_chat_messages message")) {
+        return {
+          rows: [{
+            id: messageId,
+            sender_user_id: teacherId,
+            sender_name: null,
+            is_board_host: false,
+            body: "Ready to begin",
+            created_at: serverNow,
+            full_name: "Invited teacher",
+            email: "",
+            gender: "unspecified",
+            teacher_profile_visible: true,
+            role: "teacher",
+          }],
+        };
+      }
+      if (sql === "SELECT user_id FROM tgf_live_session_invites WHERE session_id = $1") {
+        return { rows: [{ user_id: teacherId }] };
+      }
+      return { rows: [] };
+    },
+  };
+  const services = {
+    pool,
+    getAccountForSession: async () => account,
+    hasSameOrigin: () => true,
+    jsonResponse: (status, value) => Response.json(value, { status }),
+    safeLogFailure: () => {},
+  };
+  const response = await handleCollaborationRequest(
+    new Request(`https://example.test/api/collaboration/sessions/${sessionId}/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clientMessageId: messageId, body: "Ready to begin" }),
+    }),
+    services,
+  );
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.message.body, "Ready to begin");
+});
+
 test("normalizes schedule input as Cameroon time and validates future times", () => {
   assert.deepEqual(normalizeBoardMeetingSchedule({
     mode: "schedule",
