@@ -121,11 +121,20 @@ interface JoinResponse {
   classStatus: ClassStatus;
   recordingStatus: string;
   maxEndAt?: string | null;
+  scheduledAt?: string | null;
+  joinOpensAt?: string | null;
+  durationMinutes?: number;
+  serverNow?: string;
 }
 
 function isSessionHost(info: JoinResponse | null): boolean {
   return Boolean(info && (info.isHost === true ||
     (info.sessionKind !== "board" && info.role === "teacher")));
+}
+
+function canUseRoomChat(info: JoinResponse): boolean {
+  return info.classStatus === "live" ||
+    (info.sessionKind === "board" && info.classStatus === "scheduled");
 }
 
 interface Attendee {
@@ -428,6 +437,7 @@ export default function LiveClassRoom() {
   const chunkWritesRef = useRef<Promise<void>>(Promise.resolve());
   const nextChunkNumberRef = useRef(1);
   const recordingStartedAtRef = useRef(0);
+  const autoStartBoardSessionRef = useRef<string | null>(null);
 
   const setRecordingAudioResume = useCallback((resume: (() => Promise<void>) | null) => {
     recordingAudioResumeRef.current = resume;
@@ -558,7 +568,7 @@ export default function LiveClassRoom() {
       try {
         await Promise.all([
           (info.role === "teacher" || info.isHost) ? refreshAttendance(info.sessionId) : Promise.resolve(),
-          info.classStatus === "live" ? refreshChat(info.sessionId) : Promise.resolve(),
+          canUseRoomChat(info) ? refreshChat(info.sessionId) : Promise.resolve(),
         ]);
       } catch (error) {
         if (active) setNotice(error instanceof Error ? error.message : "Class details could not be refreshed.");
@@ -569,7 +579,7 @@ export default function LiveClassRoom() {
         void Promise.all([
           refreshJoin(true),
           (info.role === "teacher" || info.isHost) ? refreshAttendance(info.sessionId) : Promise.resolve(),
-          info.classStatus === "live" ? refreshChat(info.sessionId) : Promise.resolve(),
+          canUseRoomChat(info) ? refreshChat(info.sessionId) : Promise.resolve(),
         ]).catch((error: unknown) => {
           if (active) setNotice(error instanceof Error ? error.message : "Class details could not be refreshed.");
         });
@@ -605,7 +615,7 @@ export default function LiveClassRoom() {
           if (active) logLiveClass("status poll failed", { error: String(error) });
         });
         if (info.role === "teacher") void refreshAttendance(info.sessionId);
-        if (info.classStatus === "live") {
+        if (canUseRoomChat(info)) {
           void refreshChat(info.sessionId).catch((error: unknown) => {
             if (active) setChatError(error instanceof Error ? error.message : "Chat could not be refreshed.");
           });
@@ -621,7 +631,9 @@ export default function LiveClassRoom() {
   }, [info?.classStatus, info?.role, info?.sessionId, refreshAttendance, refreshChat, refreshJoin]);
 
   useEffect(() => {
-    if (!info || info.classStatus !== "live" ||
+    if (!info ||
+        (info.classStatus !== "live" &&
+          !(info.sessionKind === "board" && info.classStatus === "scheduled")) ||
         (info.sessionKind === "board"
           ? !(info.role === "teacher" || (info.role === "administrator" && info.isHost))
           : info.role !== "learner")) return;
@@ -1288,6 +1300,14 @@ export default function LiveClassRoom() {
     }
   };
 
+  useEffect(() => {
+    if (!info || info.sessionKind !== "board" || !info.isHost ||
+        info.classStatus !== "scheduled" ||
+        autoStartBoardSessionRef.current === info.sessionId) return;
+    autoStartBoardSessionRef.current = info.sessionId;
+    void startClass();
+  }, [info?.classStatus, info?.isHost, info?.sessionId, info?.sessionKind]);
+
   const finalizeAndUploadRecording = async (sessionId: string, action: "end" | "cancel") => {
     await ensureRecordingQueueSession(sessionId);
     const classWasLive = info?.classStatus === "live";
@@ -1476,6 +1496,7 @@ export default function LiveClassRoom() {
       : statusLabel;
   const activeStudents = attendees.filter((attendee) => attendee.isPresent).length;
   const classroomOpen = info.classStatus === "scheduled" || info.classStatus === "live";
+  const roomChatAvailable = canUseRoomChat(info);
   const currentChatSenderId = isHost
     ? info.teacherId
     : info.viewerId || chatSenderIdRef.current;
@@ -1522,6 +1543,12 @@ export default function LiveClassRoom() {
           Your camera preview is on. Recording starts automatically after camera and microphone access are granted; no screen-sharing picker is needed.
         </p>
       )}
+      {info.sessionKind === "board" && info.classStatus === "live" &&
+        info.recordingStatus === "recording" && (
+          <p className={`${styles.notice} livekit-recording-notice`} role="status">
+            This Board meeting is being recorded automatically.
+          </p>
+        )}
       {info.classStatus === "cancelled" && (
         <div className={`${styles.terminalCard} livekit-waiting-room`}>
           <span className={styles.terminalIcon} aria-hidden="true">×</span>
@@ -1684,7 +1711,9 @@ export default function LiveClassRoom() {
                 >
                   {messages.length === 0
                     ? <p className={`${styles.chatEmpty} livekit-chat-empty`}>
-                      {info.classStatus === "scheduled" ? "Chat opens when the class starts." : "No messages yet. Say hello!"}
+                      {info.classStatus === "scheduled" && info.sessionKind !== "board"
+                        ? "Chat opens when the class starts."
+                        : "No messages yet. Say hello!"}
                     </p>
                     : messages.map((message, index) => {
                       const previousMessage = messages[index - 1];
@@ -1741,7 +1770,7 @@ export default function LiveClassRoom() {
                       aria-label="Choose emoji"
                       aria-expanded={emojiPickerOpen}
                       aria-controls={emojiPickerOpen ? "live-class-chat-emoji-picker" : undefined}
-                      disabled={info.classStatus !== "live"}
+                      disabled={!roomChatAvailable}
                       onClick={() => setEmojiPickerOpen((open) => !open)}
                     >
                       🙂
@@ -1814,7 +1843,7 @@ export default function LiveClassRoom() {
                       maxLength={MAX_CHAT_MESSAGE_LENGTH}
                       rows={1}
                       placeholder="Write a message…"
-                      disabled={info.classStatus !== "live"}
+                      disabled={!roomChatAvailable}
                     />
                     {messageBody.length >= CHAT_COUNTER_THRESHOLD && (
                       <span className={styles.chatCounter} aria-hidden="true">
@@ -1826,7 +1855,7 @@ export default function LiveClassRoom() {
                     className={styles.sendButton}
                     type="submit"
                     aria-label="Send message"
-                    disabled={!messageBody.trim() || isSendingChatMessage || info.classStatus !== "live"}
+                    disabled={!messageBody.trim() || isSendingChatMessage || !roomChatAvailable}
                   >
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                       <path d="m22 2-7 20-4-9-9-4Z" />

@@ -1,5 +1,4 @@
 import { createHash, createHmac, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { after } from "next/server";
 import { Pool } from "pg";
@@ -322,8 +321,6 @@ const expectedPasswordHash = loginPassword
 const loginAttempts = new Map<string, LoginAttempt>();
 const registrationAttempts = new Map<string, LoginAttempt>();
 const publicSubmissionAttempts = new Map<string, LoginAttempt>();
-let schemaReady: Promise<void> | null = null;
-
 function jsonResponse(
   status: number,
   value: object,
@@ -370,55 +367,6 @@ function privateUploadFailure(operation: string, error: unknown): Error & {
     status: 503,
     referenceCode,
   });
-}
-
-async function ensureSchema(): Promise<void> {
-  if (!schemaReady) {
-    schemaReady = import("node:fs/promises")
-      .then(async ({ readdir }) => {
-        const migrationDirectory = path.join(process.cwd(), "db", "migrations");
-        const migrations = (await readdir(migrationDirectory))
-          .filter((name) => /^\d+_.+\.sql$/.test(name))
-          .sort((left, right) => left.localeCompare(right));
-        if (migrations.length === 0) throw new Error("No database migrations were found.");
-        await pool.query(
-          `CREATE TABLE IF NOT EXISTS tgf_schema_migrations (
-             migration_name TEXT PRIMARY KEY,
-             applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-           )`,
-        );
-        for (const migrationName of migrations) {
-          const migration = await readFile(path.join(migrationDirectory, migrationName), "utf8");
-          const client = await pool.connect();
-          try {
-            await client.query("BEGIN");
-            await client.query("SELECT pg_advisory_xact_lock(917321, 2)");
-            const applied = await client.query(
-              "SELECT 1 FROM tgf_schema_migrations WHERE migration_name = $1",
-              [migrationName],
-            );
-            if (!applied.rowCount) {
-              await client.query(migration);
-              await client.query(
-                "INSERT INTO tgf_schema_migrations (migration_name) VALUES ($1)",
-                [migrationName],
-              );
-            }
-            await client.query("COMMIT");
-          } catch (error) {
-            await client.query("ROLLBACK");
-            throw error;
-          } finally {
-            client.release();
-          }
-        }
-      })
-      .catch((error: unknown) => {
-        schemaReady = null;
-        throw error;
-      });
-  }
-  await schemaReady;
 }
 
 function sessionSignature(payload: string): string {
@@ -9528,7 +9476,6 @@ async function handleRequest(request: Request): Promise<Response> {
   }
   const collaborationResponse = await handleCollaborationRequest(request, {
     pool,
-    ensureSchema,
     scheduleBackgroundTask: (task) => after(task),
     getAccountForSession,
     hasSameOrigin,

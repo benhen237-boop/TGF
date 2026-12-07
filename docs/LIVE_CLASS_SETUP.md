@@ -2,9 +2,10 @@
 
 Live classes use browser-to-browser WebRTC for real-time video and audio.
 Authenticated API endpoints exchange WebRTC signaling through the application's
-database. The tutor's browser automatically records the composed class media,
-stores five-second chunks in IndexedDB, and uploads the completed recording to
-Cloudinary after the class ends. Uploads resume from the last confirmed byte.
+database. The class host's browser automatically records the composed class
+media, stores five-second chunks in IndexedDB, and uploads the completed
+recording to Cloudinary after the class ends. Uploads resume from the last
+confirmed byte.
 
 ## Local setup
 
@@ -21,6 +22,19 @@ can stop or restart their video independently of audio. Students start muted and
 the tutor can control individual microphones or mute/unmute the class. Only the
 tutor can share a screen. Peer-to-peer media sends streams to connected
 participants, so network and device load increase with class size.
+
+## Board meetings
+
+Administrators can start a Board meeting immediately or schedule it in Cameroon
+time (Africa/Douala, WAT). Invitees see the meeting in the teacher dashboard;
+scheduled meetings open to the host and invitees 15 minutes before the start and
+close 15 minutes after the scheduled duration. The server checks invitation
+status and the join window for room, media, chat, attendance, and start requests.
+Invited teachers can connect and chat before the administrator starts. When the
+administrator opens the room during the join window, the meeting and browser
+recording start automatically. Once recording processing finishes, the private
+recording is shared with invitees and the administrator; playback still requires
+an authenticated, authorized account.
 
 Set `STUN_URL` to a public STUN service to help peers discover reachable
 addresses. For mobile, cellular, and restrictive networks, configure a TURN
@@ -50,7 +64,7 @@ load, but is not part of this fix. No SFU or other media service is introduced.
 
 ## Browser recording
 
-Recording starts automatically when the tutor starts the class; it does not
+Recording starts automatically when the class host starts the class; it does not
 open a screen-sharing picker. The recording includes participant video tiles
 and available microphone/remote audio. Five-second chunks are written to
 IndexedDB as they are recorded. Ending or cancelling the class uses the same
@@ -123,10 +137,13 @@ The application connects to PostgreSQL through `DATABASE_URL` using the `pg`
 driver. The configured database in this checkout is Neon; Vercel is the
 deployment host, not the database provider. In production, verify the
 `DATABASE_URL` value under **Vercel Project Settings > Environment Variables**
-and confirm it points to the intended Neon production project/branch before
-running migrations. To apply migrations, run `npm run db:migrate` with
-`DATABASE_URL` set to that production database connection string. To run SQL
-manually, use the intended Neon project/branch's **SQL Editor**.
+and confirm each deployment environment points to its intended Neon
+project/branch. Vercel's `vercel-build` runs `npm run db:migrate` before
+building; the migration command must be available to the build environment,
+and any migration failure stops deployment. Collaboration API requests do not
+run schema migrations. For local development, run `npm run db:migrate` against
+the intended local database before starting the server. Do not point a Preview
+deployment at the production database unless that is explicitly intended.
 
 The recording chunks are sent directly from the browser to the configured
 recording provider; the application does not receive the chunk bodies.

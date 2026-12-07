@@ -7,9 +7,12 @@ import {
   validateWeeklyTimetable,
 } from "./collaboration-validation.js";
 import {
+  BOARD_MEETING_JOIN_EARLY_MINUTES,
+  canJoinBoardMeetingAt,
   canJoinBoardMeeting,
   canManageBoardMeeting,
   getGroupDeletionAction,
+  normalizeBoardMeetingSchedule,
   normalizeBoardMeetingInvitees,
 } from "./board-meetings.js";
 import {
@@ -59,7 +62,6 @@ interface CollaborationAccount {
 
 interface CollaborationServices {
   pool: Pool;
-  ensureSchema: () => Promise<void>;
   scheduleBackgroundTask: (task: () => Promise<void>) => void;
   getAccountForSession: (request: Request) => Promise<CollaborationAccount | null>;
   hasSameOrigin: (request: Request) => boolean;
@@ -148,9 +150,17 @@ async function expireBoardMeetings(
            ELSE recording_status
          END,
          updated_at = NOW()
-     WHERE session_kind = 'board' AND class_status = 'live'
-       AND ended_at IS NULL AND max_end_at IS NOT NULL
-       AND max_end_at <= NOW()
+     WHERE session_kind = 'board'
+       AND (
+         (class_status = 'live' AND ended_at IS NULL
+           AND max_end_at IS NOT NULL AND max_end_at <= NOW()) OR
+         (class_status = 'scheduled' AND EXISTS (
+           SELECT 1 FROM tgf_board_meeting_schedule schedule
+           WHERE schedule.session_id = tgf_live_sessions.id
+             AND schedule.scheduled_start_at +
+               ((schedule.duration_minutes + 15) * INTERVAL '1 minute') <= NOW()
+         ))
+       )
        AND ($1::uuid IS NULL OR id = $1)
      RETURNING id, host_user_id`,
     [sessionId && isUuid(sessionId) ? sessionId : null],
@@ -199,6 +209,10 @@ interface LiveClassChatSession extends QueryResultRow {
   host_user_id: string | null;
   started_at: Date | null;
   ended_at: Date | null;
+  class_status: "scheduled" | "live" | "ended" | "cancelled";
+  scheduled_start_at: Date | null;
+  duration_minutes: number | null;
+  server_now: Date;
 }
 
 interface LiveClassChatMessageRow extends QueryResultRow {
@@ -223,9 +237,12 @@ async function getLiveClassChatSession(
 ): Promise<LiveClassChatSession> {
   await expireBoardMeetings(services, sessionId);
   const result = await services.pool.query<LiveClassChatSession>(
-    `SELECT session.id, session.room_name, session.session_kind,     session.programme_id,
-            session.teacher_id, session.host_user_id, session.started_at, session.ended_at
+    `SELECT session.id, session.room_name, session.session_kind, session.programme_id,
+            session.teacher_id, session.host_user_id, session.started_at, session.ended_at,
+            session.class_status, schedule.scheduled_start_at, schedule.duration_minutes,
+            NOW() AS server_now
      FROM tgf_live_sessions session
+     LEFT JOIN tgf_board_meeting_schedule schedule ON schedule.session_id = session.id
      WHERE session.id = $1 AND (
        session.session_kind = 'course' OR EXISTS (
          SELECT 1 FROM tgf_board_meetings meeting WHERE meeting.session_id = session.id
@@ -244,7 +261,15 @@ async function getLiveClassChatSession(
       userId: account.id,
       hostUserId: session.host_user_id,
       isInvitee,
-    })) return session;
+    })) {
+      if (canJoinBoardMeetingAt({
+        classStatus: session.class_status,
+        scheduledAt: session.scheduled_start_at?.toISOString(),
+        durationMinutes: Number(session.duration_minutes),
+        now: session.server_now.getTime(),
+      })) return session;
+      throw Object.assign(new Error("This meeting chat is available 15 minutes before the scheduled start."), { status: 409 });
+    }
     throw Object.assign(new Error("Only the meeting administrator and invited teachers can access this chat."), { status: 403 });
   }
   if (account.role === "administrator" ||
@@ -1188,7 +1213,7 @@ async function listTimetables(
        AND programme.deleted_at IS NULL
        AND ($3::uuid IS NULL OR timetable.programme_id = $3)
        AND (
-       $2 = 'administrator' OR
+       $2::text = 'administrator' OR
        ($2 = 'teacher' AND timetable.teacher_id = $1 AND EXISTS (
          SELECT 1 FROM tgf_programme_teachers assigned
          WHERE assigned.teacher_id = $1 AND assigned.programme_id = timetable.programme_id
@@ -2974,6 +2999,9 @@ async function listBoardMeetings(
     title: string;
     class_status: "scheduled" | "live" | "ended" | "cancelled";
     class_date: string | Date;
+    scheduled_start_at: Date | null;
+    duration_minutes: number | null;
+    server_now: Date;
     started_at: Date | null;
     ended_at: Date | null;
     max_end_at: Date | null;
@@ -3008,11 +3036,13 @@ async function listBoardMeetings(
   }>(
     `SELECT session.id AS session_id, session.host_user_id, meeting.title, session.class_status,
             session.class_date, session.started_at, session.ended_at, session.max_end_at,
+            schedule.scheduled_start_at, schedule.duration_minutes, NOW() AS server_now,
             session.recording_status, session.recording_title,
-            EXISTS (
+            (EXISTS (
               SELECT 1 FROM tgf_board_meeting_audit shared
               WHERE shared.session_id = session.id AND shared.action = 'recording_shared'
-            ) AS recording_shared,
+            ) OR (session.ended_at IS NOT NULL AND session.recording_status = 'ready'))
+              AS recording_shared,
             COALESCE(host.full_name, 'Administrator') AS host_name,
             session.created_at,
             COALESCE(recording.duration_seconds, 0) AS recording_duration_seconds,
@@ -3066,17 +3096,22 @@ async function listBoardMeetings(
             ), '[]'::json) AS recording_parts
      FROM tgf_live_sessions session
      JOIN tgf_board_meetings meeting ON meeting.session_id = session.id
+     LEFT JOIN tgf_board_meeting_schedule schedule ON schedule.session_id = session.id
      LEFT JOIN tgf_users host ON host.id = session.host_user_id
      LEFT JOIN tgf_live_recordings recording ON recording.session_id = session.id
      WHERE session.session_kind = 'board'
        AND (
-         $2 = 'administrator' OR
+         $2::text = 'administrator' OR
          EXISTS (
            SELECT 1 FROM tgf_live_session_invites invite
            WHERE invite.session_id = session.id AND invite.user_id = $1
          )
        )
-     ORDER BY session.created_at DESC
+     ORDER BY
+       CASE WHEN session.class_status IN ('scheduled', 'live') THEN 0 ELSE 1 END,
+       CASE WHEN session.class_status IN ('scheduled', 'live')
+         THEN schedule.scheduled_start_at END ASC NULLS LAST,
+       session.created_at DESC
      LIMIT 200`,
     [viewerId, account.role],
   );
@@ -3085,10 +3120,31 @@ async function listBoardMeetings(
       const parts = Array.isArray(row.recording_parts) ? row.recording_parts : [];
       const partsReady = row.recording_upload_status === "ready" && parts.length > 0;
       const recordingTitle = row.recording_title || row.title;
+      const canManage = canManageBoardMeeting({
+        role: account.role,
+        userId: account.id,
+        hostUserId: row.host_user_id,
+      });
+      const scheduledAt = row.scheduled_start_at?.toISOString() || null;
       return {
         sessionId: row.session_id,
         title: row.title,
         classDate: String(row.class_date).slice(0, 10),
+        scheduledAt,
+        durationMinutes: Number(row.duration_minutes || 60),
+        joinOpensAt: scheduledAt
+          ? new Date(new Date(scheduledAt).getTime() -
+            BOARD_MEETING_JOIN_EARLY_MINUTES * 60_000).toISOString()
+          : null,
+        serverNow: row.server_now.toISOString(),
+        timeZone: CAMEROON_TIMEZONE,
+        joinAvailable: (account.role !== "administrator" || canManage) &&
+          canJoinBoardMeetingAt({
+            classStatus: row.class_status,
+            scheduledAt,
+            durationMinutes: Number(row.duration_minutes || 60),
+            now: row.server_now.getTime(),
+          }),
         classStatus: row.class_status,
         startedAt: row.started_at?.toISOString() || null,
         endedAt: row.ended_at?.toISOString() || null,
@@ -3112,11 +3168,7 @@ async function listBoardMeetings(
             playbackUrl: `/api/collaboration/sessions/${encodeURIComponent(row.session_id)}/recording-parts/${part.partNumber}`,
           }))
           : [],
-        canManage: canManageBoardMeeting({
-          role: account.role,
-          userId: account.id,
-          hostUserId: row.host_user_id,
-        }),
+        canManage,
       };
     }),
   }, { "Cache-Control": "no-store" });
@@ -3169,15 +3221,34 @@ async function createBoardMeeting(
   if (validation.error || !validation.inviteeIds) {
     return services.jsonResponse(400, { error: validation.error || "Select active teachers to invite." });
   }
-  const defaultDate = new Intl.DateTimeFormat("en-CA", {
+  const startNow = body.mode === undefined || body.mode === "startNow";
+  const scheduleValidation = normalizeBoardMeetingSchedule({
+    mode: startNow ? "startNow" : body.mode,
+    scheduledAt: body.scheduledAt,
+    durationMinutes: body.durationMinutes,
+  });
+  if (scheduleValidation.error || !scheduleValidation.schedule) {
+    return services.jsonResponse(400, {
+      error: scheduleValidation.error || "Choose a meeting time.",
+    });
+  }
+  const schedule = scheduleValidation.schedule;
+  const dateFormatter = new Intl.DateTimeFormat("en-CA", {
     timeZone: CAMEROON_TIMEZONE,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
-  }).format(new Date());
+  });
+  const meetingDate = dateFormatter.format(new Date(schedule.scheduledAt));
+  const meetingTime = new Intl.DateTimeFormat("en-GB", {
+    timeZone: CAMEROON_TIMEZONE,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(new Date(schedule.scheduledAt));
   const title = typeof body.title === "string" && body.title.trim()
     ? body.title.trim()
-    : `Board meeting · ${defaultDate}`;
+    : `Board meeting · ${meetingDate}`;
   if (title.length < 2 || title.length > 120) {
     return services.jsonResponse(400, { error: "Enter a meeting title between 2 and 120 characters." });
   }
@@ -3208,13 +3279,19 @@ async function createBoardMeeting(
          (id, timetable_slot_id, programme_id, teacher_id, host_user_id,
           group_id, session_kind, class_date, room_name, recording_status)
        VALUES ($1, NULL, NULL, NULL, $2, NULL, 'board',
-               (NOW() AT TIME ZONE 'Africa/Douala')::date, $3, 'pending')`,
-      [sessionId, hostUserId, roomName],
+               (($4::timestamptz AT TIME ZONE 'Africa/Douala')::date), $3, 'pending')`,
+      [sessionId, hostUserId, roomName, schedule.scheduledAt],
     );
     await client.query(
       `INSERT INTO tgf_board_meetings (session_id, title, created_by)
        VALUES ($1, $2, $3)`,
       [sessionId, title, hostUserId],
+    );
+    await client.query(
+      `INSERT INTO tgf_board_meeting_schedule
+         (session_id, scheduled_start_at, duration_minutes, updated_at)
+       VALUES ($1, $2::timestamptz, $3, NOW())`,
+      [sessionId, schedule.scheduledAt, schedule.durationMinutes],
     );
     await client.query(
       `INSERT INTO tgf_live_session_invites (session_id, user_id)
@@ -3226,16 +3303,31 @@ async function createBoardMeeting(
       `INSERT INTO tgf_notifications
          (user_id, notification_type, title, body, data)
        SELECT invite.user_id, 'board-meeting-invitation',
-              'Board meeting invitation', $2,
-              jsonb_build_object('liveSessionId', $3::text, 'boardMeeting', TRUE, 'title', $4)
+              'Board meeting invitation', $2::text,
+              jsonb_build_object(
+                'liveSessionId', $3::text, 'boardMeeting', TRUE, 'title', $4::text,
+                'scheduledAt', $5::text, 'durationMinutes', $6::integer
+              )
        FROM tgf_live_session_invites invite
        WHERE invite.session_id = $1`,
-      [sessionId, `You are invited to ${title}. Open the meeting from your teacher dashboard.`, sessionId, title],
+      [
+        sessionId,
+        startNow
+          ? `You are invited to ${title}. The meeting is ready to join.`
+          : `You are invited to ${title}, scheduled for ${meetingDate} at ${meetingTime} Cameroon time.`,
+        sessionId,
+        title,
+        schedule.scheduledAt,
+        schedule.durationMinutes,
+      ],
     );
     await client.query(
       `INSERT INTO tgf_board_meeting_audit (session_id, actor_id, action, details)
-       VALUES ($1, $2, 'created', jsonb_build_object('title', $3, 'inviteeCount', $4))`,
-      [sessionId, hostUserId, title, inviteeIds.length],
+       VALUES ($1, $2, 'created', jsonb_build_object(
+         'title', $3::text, 'inviteeCount', $4::integer,
+         'scheduledAt', $5::text, 'durationMinutes', $6::integer
+       ))`,
+      [sessionId, hostUserId, title, inviteeIds.length, schedule.scheduledAt, schedule.durationMinutes],
     );
     await client.query("COMMIT");
   } catch (error) {
@@ -3251,6 +3343,212 @@ async function createBoardMeeting(
     sessionId,
     title,
     invitedCount: inviteeIds.length,
+    scheduledAt: schedule.scheduledAt,
+    durationMinutes: schedule.durationMinutes,
+    timeZone: CAMEROON_TIMEZONE,
+  });
+}
+
+async function updateBoardMeeting(
+  request: Request,
+  sessionId: string,
+  account: CollaborationAccount,
+  services: CollaborationServices,
+): Promise<Response> {
+  if (account.role !== "administrator") {
+    return services.jsonResponse(403, { error: "Administrator access is required to reschedule a Board meeting." });
+  }
+  const body = await readJson(request);
+  const title = typeof body.title === "string" ? body.title.trim() : "";
+  if (title.length < 2 || title.length > 120) {
+    return services.jsonResponse(400, { error: "Enter a meeting title between 2 and 120 characters." });
+  }
+  const validation = normalizeBoardMeetingInvitees(body.inviteeIds);
+  if (validation.error || !validation.inviteeIds) {
+    return services.jsonResponse(400, { error: validation.error || "Select active teachers to invite." });
+  }
+  const scheduleValidation = normalizeBoardMeetingSchedule({
+    mode: "schedule",
+    scheduledAt: body.scheduledAt,
+    durationMinutes: body.durationMinutes,
+  });
+  if (scheduleValidation.error || !scheduleValidation.schedule) {
+    return services.jsonResponse(400, {
+      error: scheduleValidation.error || "Choose a future meeting time.",
+    });
+  }
+  const schedule = scheduleValidation.schedule;
+  const scheduledDate = new Intl.DateTimeFormat("en-CA", {
+    timeZone: CAMEROON_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date(schedule.scheduledAt));
+  const scheduledTime = new Intl.DateTimeFormat("en-GB", {
+    timeZone: CAMEROON_TIMEZONE,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(new Date(schedule.scheduledAt));
+
+  const client = await services.pool.connect();
+  let affectedTeachers: string[] = [];
+  try {
+    await client.query("BEGIN");
+    const meeting = await client.query<{
+      host_user_id: string | null;
+      class_status: string;
+      ended_at: Date | null;
+    }>(
+      `SELECT session.host_user_id, session.class_status, session.ended_at
+       FROM tgf_live_sessions session
+       JOIN tgf_board_meetings board ON board.session_id = session.id
+       WHERE session.id = $1 AND session.session_kind = 'board'
+       FOR UPDATE OF session, board`,
+      [sessionId],
+    );
+    const row = meeting.rows[0];
+    if (!row) {
+      await client.query("ROLLBACK");
+      return services.jsonResponse(404, { error: "This Board meeting could not be found." });
+    }
+    if (!canManageBoardMeeting({
+      role: account.role,
+      userId: account.id,
+      hostUserId: row.host_user_id,
+    })) {
+      await client.query("ROLLBACK");
+      return services.jsonResponse(403, { error: "Only the meeting administrator can reschedule this meeting." });
+    }
+    if (row.class_status !== "scheduled" || row.ended_at) {
+      await client.query("ROLLBACK");
+      return services.jsonResponse(409, { error: "Only a meeting that has not started can be edited." });
+    }
+
+    const eligible = await client.query<{ id: string }>(
+      `SELECT id FROM tgf_users
+       WHERE id = ANY($1::uuid[]) AND role = 'teacher'
+         AND account_status = 'active' AND is_frozen = FALSE
+         AND must_change_password = FALSE
+       ORDER BY id
+       FOR SHARE`,
+      [validation.inviteeIds],
+    );
+    if (eligible.rowCount !== validation.inviteeIds.length) {
+      await client.query("ROLLBACK");
+      return services.jsonResponse(400, { error: "Choose only active, approved teacher accounts." });
+    }
+    const existing = await client.query<{ user_id: string }>(
+      "SELECT user_id FROM tgf_live_session_invites WHERE session_id = $1",
+      [sessionId],
+    );
+    const selected = new Set(validation.inviteeIds);
+    const removed = existing.rows
+      .map(({ user_id }) => user_id)
+      .filter((userId) => !selected.has(userId));
+    if (removed.length) {
+      await client.query(
+        `DELETE FROM tgf_live_session_invites
+         WHERE session_id = $1 AND user_id = ANY($2::uuid[])`,
+        [sessionId, removed],
+      );
+    }
+    await client.query(
+      `INSERT INTO tgf_live_session_invites (session_id, user_id)
+       SELECT $1, invitee.user_id
+       FROM unnest($2::uuid[]) AS invitee(user_id)
+       ON CONFLICT (session_id, user_id) DO NOTHING`,
+      [sessionId, validation.inviteeIds],
+    );
+    await client.query(
+      `UPDATE tgf_board_meetings
+       SET title = $2, updated_at = NOW()
+       WHERE session_id = $1`,
+      [sessionId, title],
+    );
+    await client.query(
+      `INSERT INTO tgf_board_meeting_schedule
+         (session_id, scheduled_start_at, duration_minutes, updated_at)
+       VALUES ($1, $2::timestamptz, $3, NOW())
+       ON CONFLICT (session_id) DO UPDATE SET
+         scheduled_start_at = EXCLUDED.scheduled_start_at,
+         duration_minutes = EXCLUDED.duration_minutes,
+         updated_at = NOW()`,
+      [sessionId, schedule.scheduledAt, schedule.durationMinutes],
+    );
+    await client.query(
+      `UPDATE tgf_live_sessions
+       SET class_date = ($2::timestamptz AT TIME ZONE 'Africa/Douala')::date,
+           updated_at = NOW()
+       WHERE id = $1 AND session_kind = 'board'`,
+      [sessionId, schedule.scheduledAt],
+    );
+    await client.query(
+      `INSERT INTO tgf_board_meeting_audit (session_id, actor_id, action, details)
+       VALUES ($1, $2, 'rescheduled', jsonb_build_object(
+         'title', $3::text, 'scheduledAt', $4::text,
+         'durationMinutes', $5::integer,
+         'inviteeIds', $6::jsonb, 'removedInviteeIds', $7::jsonb
+       ))`,
+      [
+        sessionId,
+        isUuid(account.id) ? account.id : null,
+        title,
+        schedule.scheduledAt,
+        schedule.durationMinutes,
+        JSON.stringify(validation.inviteeIds),
+        JSON.stringify(removed),
+      ],
+    );
+    await client.query(
+      `INSERT INTO tgf_notifications
+         (user_id, notification_type, title, body, data)
+       SELECT invite.user_id, 'board-meeting-updated',
+              'Board meeting updated', $2::text,
+              jsonb_build_object(
+                'liveSessionId', $3::text, 'boardMeeting', TRUE, 'title', $4::text,
+                'scheduledAt', $5::text, 'durationMinutes', $6::integer
+              )
+       FROM tgf_live_session_invites invite
+       WHERE invite.session_id = $1`,
+      [
+        sessionId,
+        `${title} has been updated and is scheduled for ${scheduledDate} at ${scheduledTime} Cameroon time.`,
+        sessionId,
+        title,
+        schedule.scheduledAt,
+        schedule.durationMinutes,
+      ],
+    );
+    if (removed.length) {
+      await client.query(
+        `INSERT INTO tgf_notifications
+           (user_id, notification_type, title, body, data)
+         SELECT removed.user_id, 'board-meeting-cancelled',
+                'Board meeting invitation updated',
+                'You are no longer invited to this Board meeting.',
+                jsonb_build_object(
+                  'liveSessionId', $1::text, 'boardMeeting', TRUE, 'meetingCancelled', TRUE
+                )
+         FROM unnest($2::uuid[]) AS removed(user_id)`,
+        [sessionId, removed],
+      );
+    }
+    affectedTeachers = [...new Set([...validation.inviteeIds, ...removed])];
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  await Promise.all(affectedTeachers.map((teacherId) =>
+    publishCollaborationEvent(services.pool, teacherId, "notification", sessionId)));
+  return services.jsonResponse(200, {
+    updated: true,
+    scheduledAt: schedule.scheduledAt,
+    durationMinutes: schedule.durationMinutes,
+    timeZone: CAMEROON_TIMEZONE,
   });
 }
 
@@ -3272,6 +3570,8 @@ async function addBoardMeetingInvitees(
   let newInvitees: string[] = [];
   let recordingShared = false;
   let title = "";
+  let scheduledAt: Date | null = null;
+  let durationMinutes = 60;
   try {
     await client.query("BEGIN");
     const meeting = await client.query<{
@@ -3280,15 +3580,20 @@ async function addBoardMeetingInvitees(
       class_status: string;
       recording_status: string;
       recording_shared: boolean;
+      scheduled_start_at: Date | null;
+      duration_minutes: number | null;
     }>(
       `SELECT session.host_user_id, meeting.title, session.class_status,
-              session.recording_status,
-              EXISTS (
+              session.recording_status, schedule.scheduled_start_at,
+              schedule.duration_minutes,
+              (EXISTS (
                 SELECT 1 FROM tgf_board_meeting_audit shared
                 WHERE shared.session_id = session.id AND shared.action = 'recording_shared'
-              ) AS recording_shared
+              ) OR (session.ended_at IS NOT NULL AND session.recording_status = 'ready'))
+                AS recording_shared
        FROM tgf_live_sessions session
        JOIN tgf_board_meetings meeting ON meeting.session_id = session.id
+       LEFT JOIN tgf_board_meeting_schedule schedule ON schedule.session_id = session.id
        WHERE session.id = $1 AND session.session_kind = 'board'
        FOR UPDATE OF session, meeting`,
       [sessionId],
@@ -3306,7 +3611,13 @@ async function addBoardMeetingInvitees(
       await client.query("ROLLBACK");
       return services.jsonResponse(403, { error: "Only the meeting administrator can add invitees." });
     }
+    if (row.class_status !== "scheduled") {
+      await client.query("ROLLBACK");
+      return services.jsonResponse(409, { error: "Teachers can only be added before the meeting starts." });
+    }
     title = row.title;
+    scheduledAt = row.scheduled_start_at;
+    durationMinutes = Number(row.duration_minutes || 60);
     recordingShared = row.recording_status === "ready" && row.recording_shared;
     const eligible = await client.query<{ id: string }>(
       `SELECT id FROM tgf_users
@@ -3335,11 +3646,32 @@ async function addBoardMeetingInvitees(
         `INSERT INTO tgf_notifications
            (user_id, notification_type, title, body, data)
          SELECT invite.user_id, 'board-meeting-invitation',
-                'Board meeting invitation', $2,
-                jsonb_build_object('liveSessionId', $3::text, 'boardMeeting', TRUE, 'title', $4)
+                'Board meeting invitation', $2::text,
+                jsonb_build_object(
+                  'liveSessionId', $3::text, 'boardMeeting', TRUE, 'title', $4::text,
+                  'scheduledAt', $6::text, 'durationMinutes', $7::integer
+                )
          FROM tgf_live_session_invites invite
          WHERE invite.session_id = $1 AND invite.user_id = ANY($5::uuid[])`,
-        [sessionId, `You are invited to ${title}. Open the meeting from your teacher dashboard.`, sessionId, title, newInvitees],
+        [
+          sessionId,
+          scheduledAt
+            ? `You are invited to ${title}, scheduled for ${new Intl.DateTimeFormat("en-CA", {
+              timeZone: CAMEROON_TIMEZONE,
+              dateStyle: "medium",
+            }).format(scheduledAt)} at ${new Intl.DateTimeFormat("en-GB", {
+              timeZone: CAMEROON_TIMEZONE,
+              hour: "2-digit",
+              minute: "2-digit",
+              hourCycle: "h23",
+            }).format(scheduledAt)} Cameroon time.`
+            : `You are invited to ${title}. Open the meeting from your teacher dashboard.`,
+          sessionId,
+          title,
+          newInvitees,
+          scheduledAt?.toISOString() || "",
+          durationMinutes,
+        ],
       );
       await client.query(
         `INSERT INTO tgf_board_meeting_audit (session_id, actor_id, action, details)
@@ -3428,7 +3760,7 @@ async function shareBoardMeetingRecording(
     invitees = inviteResult.rows.map((invitee) => invitee.user_id);
     await client.query(
       `INSERT INTO tgf_board_meeting_audit (session_id, actor_id, action, details)
-       VALUES ($1, $2, 'recording_shared', jsonb_build_object('recipientCount', $3))`,
+       VALUES ($1, $2, 'recording_shared', jsonb_build_object('recipientCount', $3::integer))`,
       [sessionId, isUuid(account.id) ? account.id : null, invitees.length],
     );
     await client.query(
@@ -3656,6 +3988,8 @@ async function joinInstantSession(
     recording_status: string;
     microphone_allowed: boolean;
     max_end_at: Date | null;
+    scheduled_start_at: Date | null;
+    duration_minutes: number | null;
     server_now: Date;
   }>(
     `SELECT session.room_name, session.session_kind, session.programme_id,
@@ -3663,7 +3997,7 @@ async function joinInstantSession(
             session.teacher_id, session.host_user_id,
             COALESCE(host.full_name, teacher.full_name, 'Administrator') AS teacher_name,
             session.started_at, session.ended_at, session.class_status, session.recording_status,
-            session.max_end_at,
+            session.max_end_at, schedule.scheduled_start_at, schedule.duration_minutes,
             COALESCE((
               SELECT attendance.microphone_allowed
               FROM tgf_live_session_attendance attendance
@@ -3671,6 +4005,7 @@ async function joinInstantSession(
             ), FALSE) AS microphone_allowed,
             NOW() AS server_now
      FROM tgf_live_sessions session
+     LEFT JOIN tgf_board_meeting_schedule schedule ON schedule.session_id = session.id
      LEFT JOIN tgf_programmes programme ON programme.id = session.programme_id
        AND programme.is_active = TRUE AND programme.deleted_at IS NULL
      LEFT JOIN tgf_users teacher ON teacher.id = session.teacher_id
@@ -3706,6 +4041,23 @@ async function joinInstantSession(
       userId: account.id,
       hostUserId: session.host_user_id,
     });
+    const meetingEnded = session.class_status === "ended" ||
+      session.class_status === "cancelled" || Boolean(session.ended_at);
+    if (!meetingEnded && !canJoinBoardMeetingAt({
+      classStatus: session.class_status,
+      scheduledAt: session.scheduled_start_at?.toISOString(),
+      durationMinutes: Number(session.duration_minutes),
+      now: session.server_now.getTime(),
+    })) {
+      return services.jsonResponse(409, {
+        error: "You can join this meeting starting 15 minutes before its scheduled time.",
+        joinOpensAt: session.scheduled_start_at
+          ? new Date(session.scheduled_start_at.getTime() -
+            BOARD_MEETING_JOIN_EARLY_MINUTES * 60_000).toISOString()
+          : null,
+        serverNow: session.server_now.toISOString(),
+      });
+    }
     return services.jsonResponse(200, {
       transport: "browser-recording",
       sessionKind: "board",
@@ -3723,7 +4075,14 @@ async function joinInstantSession(
       teacherName: session.teacher_name,
       teacherId: session.host_user_id || account.id,
       started: session.class_status === "live",
-      startsAt: session.started_at?.toISOString() || session.server_now.toISOString(),
+      startsAt: session.started_at?.toISOString() ||
+        session.scheduled_start_at?.toISOString() || session.server_now.toISOString(),
+      scheduledAt: session.scheduled_start_at?.toISOString() || null,
+      durationMinutes: Number(session.duration_minutes || 60),
+      joinOpensAt: session.scheduled_start_at
+        ? new Date(session.scheduled_start_at.getTime() -
+          BOARD_MEETING_JOIN_EARLY_MINUTES * 60_000).toISOString()
+        : null,
       maxEndAt: session.max_end_at?.toISOString() || null,
       serverNow: session.server_now.toISOString(),
     });
@@ -3823,6 +4182,9 @@ async function startLiveSession(
     class_status: "scheduled" | "live" | "ended" | "cancelled";
     recording_status: string;
     egress_id: string;
+    scheduled_start_at: Date | null;
+    duration_minutes: number | null;
+    server_now: Date;
   }>(
     `SELECT session.session_kind, session.programme_id, session.teacher_id,
             EXISTS (
@@ -3832,8 +4194,10 @@ async function startLiveSession(
             ) AS teacher_is_assigned,
             session.host_user_id, session.max_end_at,
             session.started_at, session.ended_at, session.class_status,
-            session.recording_status, session.egress_id
+            session.recording_status, session.egress_id,
+            schedule.scheduled_start_at, schedule.duration_minutes, NOW() AS server_now
      FROM tgf_live_sessions session
+     LEFT JOIN tgf_board_meeting_schedule schedule ON schedule.session_id = session.id
      LEFT JOIN tgf_course_timetable_slots slot ON slot.id = session.timetable_slot_id
      LEFT JOIN tgf_course_timetables timetable ON timetable.id = slot.timetable_id
      WHERE session.id = $1 AND
@@ -3859,14 +4223,22 @@ async function startLiveSession(
   if (session.class_status === "ended" || session.ended_at) {
     return services.jsonResponse(409, { error: "This class has already ended." });
   }
+  if (session.session_kind === "board" && !canJoinBoardMeetingAt({
+    classStatus: session.class_status,
+    scheduledAt: session.scheduled_start_at?.toISOString(),
+    durationMinutes: Number(session.duration_minutes),
+    now: session.server_now.getTime(),
+  })) {
+    return services.jsonResponse(409, { error: "This Board meeting is outside its scheduled join window." });
+  }
   if (session.session_kind === "board" && session.max_end_at &&
-      session.max_end_at.getTime() <= Date.now()) {
-    return services.jsonResponse(409, { error: "This meeting reached its three-hour limit." });
+      session.max_end_at.getTime() <= session.server_now.getTime()) {
+    return services.jsonResponse(409, { error: "This meeting's scheduled duration has ended." });
   }
   const ownerId = isUuid(account.id) ? account.id : null;
-  const ownerPredicate = `((session_kind = 'board' AND $2 = 'administrator'
+  const ownerPredicate = `((session_kind = 'board' AND $2::text = 'administrator'
       AND (host_user_id = $3 OR host_user_id IS NULL))
-    OR (session_kind = 'course' AND $2 = 'teacher' AND teacher_id = $3
+    OR (session_kind = 'course' AND $2::text = 'teacher' AND teacher_id = $3
       AND EXISTS (
         SELECT 1 FROM tgf_programme_teachers assigned
         WHERE assigned.teacher_id = $3
@@ -3953,7 +4325,14 @@ async function startLiveSession(
     `UPDATE tgf_live_sessions
      SET started_at = NOW(), class_status = 'live',
          max_end_at = CASE WHEN session_kind = 'board'
-           THEN NOW() + INTERVAL '3 hours' ELSE NULL END,
+           THEN COALESCE(
+             (SELECT schedule.scheduled_start_at +
+                ((schedule.duration_minutes + 15) * INTERVAL '1 minute')
+              FROM tgf_board_meeting_schedule schedule
+              WHERE schedule.session_id = tgf_live_sessions.id),
+             NOW() + INTERVAL '3 hours'
+           )
+           ELSE NULL END,
          recording_status = CASE WHEN $2 THEN 'recording' ELSE 'pending' END,
          recording_provider = $3,
          recording_storage_key = '',
@@ -3963,9 +4342,9 @@ async function startLiveSession(
      WHERE id = $1 AND class_status = 'scheduled'
        AND ended_at IS NULL AND started_at IS NULL AND egress_id = ''
        AND (
-         (session_kind = 'board' AND $4 = 'administrator'
+         (session_kind = 'board' AND $4::text = 'administrator'
            AND (host_user_id = $5 OR host_user_id IS NULL))
-         OR (session_kind = 'course' AND $4 = 'teacher' AND teacher_id = $5
+         OR (session_kind = 'course' AND $4::text = 'teacher' AND teacher_id = $5
            AND EXISTS (
              SELECT 1 FROM tgf_programme_teachers assigned
              WHERE assigned.teacher_id = $5
@@ -4123,9 +4502,9 @@ async function endLiveSession(
            updated_at = NOW()
        WHERE id = $1 AND class_status = 'live'
          AND (
-           (session_kind = 'board' AND $2 = 'administrator'
+           (session_kind = 'board' AND $2::text = 'administrator'
              AND (host_user_id = $3 OR host_user_id IS NULL))
-           OR (session_kind = 'course' AND $2 = 'teacher' AND teacher_id = $3
+           OR (session_kind = 'course' AND $2::text = 'teacher' AND teacher_id = $3
              AND EXISTS (
                SELECT 1 FROM tgf_programme_teachers assigned
                WHERE assigned.teacher_id = $3
@@ -4191,17 +4570,20 @@ async function cancelLiveSession(
       programme_id: string | null;
       class_status: "scheduled" | "live" | "ended" | "cancelled";
       recording_status: string;
+      meeting_title: string | null;
     }>(
       `SELECT session_kind, teacher_id, host_user_id, programme_id,
+              board.title AS meeting_title,
               EXISTS (
                 SELECT 1 FROM tgf_programme_teachers assigned
                 WHERE assigned.teacher_id = tgf_live_sessions.teacher_id
                   AND assigned.programme_id = tgf_live_sessions.programme_id
               ) AS teacher_is_assigned,
               class_status, recording_status
-       FROM tgf_live_sessions
-       WHERE id = $1
-       FOR UPDATE`,
+       FROM tgf_live_sessions session
+       LEFT JOIN tgf_board_meetings board ON board.session_id = session.id
+       WHERE session.id = $1
+       FOR UPDATE OF session`,
       [sessionId],
     );
     const session = result.rows[0];
@@ -4260,10 +4642,10 @@ async function cancelLiveSession(
            END,
            updated_at = NOW()
        WHERE id = $1 AND (
-         (session_kind = 'board' AND $2 = 'administrator'
+         (session_kind = 'board' AND $2::text = 'administrator'
            AND (host_user_id = $3 OR host_user_id IS NULL)) OR
-         (session_kind = 'course' AND $2 = 'administrator') OR
-         (session_kind = 'course' AND $2 = 'teacher' AND teacher_id = $3
+         (session_kind = 'course' AND $2::text = 'administrator') OR
+         (session_kind = 'course' AND $2::text = 'teacher' AND teacher_id = $3
            AND EXISTS (
              SELECT 1 FROM tgf_programme_teachers assigned
              WHERE assigned.teacher_id = $3
@@ -4282,10 +4664,35 @@ async function cancelLiveSession(
     );
     await client.query(
       `DELETE FROM tgf_notifications
-       WHERE notification_type = 'live-class-invitation'
+       WHERE notification_type IN ('live-class-invitation', 'board-meeting-invitation')
          AND data ->> 'liveSessionId' = $1`,
       [sessionId],
     );
+    if (session.session_kind === "board") {
+      await client.query(
+        `INSERT INTO tgf_notifications
+           (user_id, notification_type, title, body, data)
+         SELECT invite.user_id, 'board-meeting-cancelled',
+                'Board meeting cancelled', $2::text,
+                jsonb_build_object(
+                  'liveSessionId', $3::text, 'boardMeeting', TRUE,
+                  'meetingCancelled', TRUE, 'title', $4::text
+                )
+         FROM tgf_live_session_invites invite
+         WHERE invite.session_id = $1`,
+        [
+          sessionId,
+          `${session.meeting_title || "The Board meeting"} has been cancelled.`,
+          sessionId,
+          session.meeting_title || "Board meeting",
+        ],
+      );
+      await client.query(
+        `INSERT INTO tgf_board_meeting_audit (session_id, actor_id, action, details)
+         VALUES ($1, $2, 'cancelled', jsonb_build_object('title', $3::text))`,
+        [sessionId, isUuid(account.id) ? account.id : null, session.meeting_title || "Board meeting"],
+      );
+    }
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");
@@ -4311,6 +4718,10 @@ async function getSessionForAttendance(
     programme_id: string | null;
     started_at: Date | null;
     ended_at: Date | null;
+    class_status: "scheduled" | "live" | "ended" | "cancelled";
+    scheduled_start_at: Date | null;
+    duration_minutes: number | null;
+    server_now: Date;
   };
   response?: Response;
 }> {
@@ -4322,14 +4733,31 @@ async function getSessionForAttendance(
     programme_id: string | null;
     started_at: Date | null;
     ended_at: Date | null;
+    class_status: "scheduled" | "live" | "ended" | "cancelled";
+    scheduled_start_at: Date | null;
+    duration_minutes: number | null;
+    server_now: Date;
   }>(
-    `SELECT session_kind, room_name, teacher_id, host_user_id, programme_id, started_at, ended_at
-     FROM tgf_live_sessions
-     WHERE id = $1`,
+    `SELECT session.session_kind, session.room_name, session.teacher_id,
+            session.host_user_id, session.programme_id, session.started_at, session.ended_at,
+            session.class_status, schedule.scheduled_start_at, schedule.duration_minutes,
+            NOW() AS server_now
+     FROM tgf_live_sessions session
+     LEFT JOIN tgf_board_meeting_schedule schedule ON schedule.session_id = session.id
+     WHERE session.id = $1`,
     [sessionId],
   );
   const session = result.rows[0];
   if (!session) return { response: services.jsonResponse(404, { error: "This live class is unavailable." }) };
+  if (session.session_kind === "board" && session.class_status === "scheduled" &&
+      !canJoinBoardMeetingAt({
+        classStatus: session.class_status,
+        scheduledAt: session.scheduled_start_at?.toISOString(),
+        durationMinutes: Number(session.duration_minutes),
+        now: session.server_now.getTime(),
+      })) {
+    return { response: services.jsonResponse(409, { error: "Board meeting attendance opens 15 minutes before its scheduled start." }) };
+  }
   if (account.role === "administrator") return { session };
   if (account.role === "teacher") {
     if (session.session_kind === "board" &&
@@ -4377,8 +4805,23 @@ async function updateSessionAttendance(
       return services.jsonResponse(403, { error: "Only invited teachers and the meeting administrator can join." });
     }
     if (action === "join") {
-      if (access.session.ended_at) return services.jsonResponse(410, { error: "This meeting has ended." });
-      if (!access.session.started_at) return services.jsonResponse(409, { error: "This meeting has not started yet." });
+      if (access.session.ended_at || access.session.class_status === "ended" ||
+          access.session.class_status === "cancelled") {
+        return services.jsonResponse(410, { error: "This meeting has ended." });
+      }
+      const isHost = canManageBoardMeeting({
+        role: account.role,
+        userId: account.id,
+        hostUserId: access.session.host_user_id,
+      });
+      if (!canJoinBoardMeetingAt({
+        classStatus: access.session.class_status,
+        scheduledAt: access.session.scheduled_start_at?.toISOString(),
+        durationMinutes: Number(access.session.duration_minutes),
+        now: access.session.server_now.getTime(),
+      })) {
+        return services.jsonResponse(409, { error: "This meeting is not open yet." });
+      }
       if (isUuid(account.id)) {
         await markBoardMeetingParticipantJoined(services.pool, sessionId, account.id, account.role);
       }
@@ -4516,6 +4959,9 @@ async function getPeerMediaAccess(
     host_user_id: string | null;
     class_status: string;
     ended_at: Date | null;
+    scheduled_start_at: Date | null;
+    duration_minutes: number | null;
+    server_now: Date;
   };
   response?: Response;
 }> {
@@ -4533,10 +4979,15 @@ async function getPeerMediaAccess(
     host_user_id: string | null;
     class_status: string;
     ended_at: Date | null;
+    scheduled_start_at: Date | null;
+    duration_minutes: number | null;
+    server_now: Date;
   }>(
     `SELECT session.session_kind, session.programme_id, session.teacher_id,
-            session.host_user_id, session.class_status, session.ended_at
+            session.host_user_id, session.class_status, session.ended_at,
+            schedule.scheduled_start_at, schedule.duration_minutes, NOW() AS server_now
      FROM tgf_live_sessions session
+     LEFT JOIN tgf_board_meeting_schedule schedule ON schedule.session_id = session.id
      WHERE session.id = $1 AND (
        session.session_kind = 'course' OR EXISTS (
          SELECT 1 FROM tgf_board_meetings meeting WHERE meeting.session_id = session.id
@@ -4560,9 +5011,17 @@ async function getPeerMediaAccess(
     })) {
       return { response: services.jsonResponse(403, { error: "Only the meeting administrator and invited teachers can join." }) };
     }
-    if (session.class_status !== "live" && !session.ended_at &&
-        session.class_status !== "ended" && session.class_status !== "cancelled") {
-      return { response: services.jsonResponse(409, { error: "This meeting is not live." }) };
+    if (session.class_status === "ended" || session.class_status === "cancelled" ||
+        session.ended_at) {
+      return { response: services.jsonResponse(410, { error: "This meeting has ended." }) };
+    }
+    if (!canJoinBoardMeetingAt({
+      classStatus: session.class_status,
+      scheduledAt: session.scheduled_start_at?.toISOString(),
+      durationMinutes: Number(session.duration_minutes),
+      now: session.server_now.getTime(),
+    })) {
+      return { response: services.jsonResponse(409, { error: "This meeting is not open yet." }) };
     }
     return { session };
   }
@@ -5195,25 +5654,16 @@ async function distributeCompletedRecording(
        WHERE role = 'administrator' AND account_status = 'active'
          AND is_frozen = FALSE`,
     );
-    const shared = await services.pool.query<{ recording_shared: boolean }>(
-      `SELECT EXISTS (
-         SELECT 1 FROM tgf_board_meeting_audit
-         WHERE session_id = $1 AND action = 'recording_shared'
-       ) AS recording_shared`,
+    const invitees = await services.pool.query<{ id: string; email: string; name: string }>(
+      `SELECT teacher.id, teacher.email, teacher.full_name AS name
+       FROM tgf_live_session_invites invite
+       JOIN tgf_users teacher ON teacher.id = invite.user_id
+         AND teacher.role = 'teacher' AND teacher.account_status = 'active'
+         AND teacher.is_frozen = FALSE
+       WHERE invite.session_id = $1
+       ORDER BY invite.invited_at, teacher.id`,
       [sessionId],
     );
-    const invitees = shared.rows[0]?.recording_shared
-      ? await services.pool.query<{ id: string; email: string; name: string }>(
-        `SELECT teacher.id, teacher.email, teacher.full_name AS name
-         FROM tgf_live_session_invites invite
-         JOIN tgf_users teacher ON teacher.id = invite.user_id
-           AND teacher.role = 'teacher' AND teacher.account_status = 'active'
-           AND teacher.is_frozen = FALSE
-         WHERE invite.session_id = $1
-         ORDER BY invite.invited_at, teacher.id`,
-        [sessionId],
-      )
-      : { rows: [] as Array<{ id: string; email: string; name: string }> };
     await mapWithConcurrency(invitees.rows, 5, (invitee) =>
       createRecordingReadyNotification(
         services,
@@ -5511,9 +5961,9 @@ async function createBrowserRecordingSignature(
     `UPDATE tgf_live_sessions
      SET cloudinary_public_id = $4, updated_at = NOW()
     WHERE id = $1 AND (
-      (session_kind = 'board' AND $2 = 'administrator'
+      (session_kind = 'board' AND $2::text = 'administrator'
         AND (host_user_id = $3 OR host_user_id IS NULL)) OR
-      (session_kind = 'course' AND $2 = 'teacher' AND teacher_id = $3
+      (session_kind = 'course' AND $2::text = 'teacher' AND teacher_id = $3
         AND EXISTS (
           SELECT 1 FROM tgf_programme_teachers assigned
           WHERE assigned.teacher_id = $3
@@ -5758,9 +6208,9 @@ async function completeBrowserRecording(
            recording_hidden_from_admin_at = NULL, recording_hidden_from_teacher_at = NULL,
            updated_at = NOW()
        WHERE id = $1 AND (
-         (session_kind = 'board' AND $5 = 'administrator'
+         (session_kind = 'board' AND $5::text = 'administrator'
            AND (host_user_id = $6 OR host_user_id IS NULL)) OR
-         (session_kind = 'course' AND $5 = 'teacher' AND teacher_id = $6
+         (session_kind = 'course' AND $5::text = 'teacher' AND teacher_id = $6
            AND EXISTS (
              SELECT 1 FROM tgf_programme_teachers assigned
              WHERE assigned.teacher_id = $6
@@ -6007,20 +6457,23 @@ async function serveRecording(
      WHERE session.id = $1
        AND session.recording_deleted_at IS NULL
        AND (
-         $3 = 'administrator' OR
-         ($3 = 'teacher' AND session.session_kind = 'course'
+         $3::text = 'administrator' OR
+         ($3::text = 'teacher' AND session.session_kind = 'course'
            AND session.teacher_id = $2 AND EXISTS (
            SELECT 1 FROM tgf_programme_teachers assigned
            WHERE assigned.teacher_id = $2 AND assigned.programme_id = session.programme_id
          )) OR
-         ($3 = 'teacher' AND session.session_kind = 'board' AND EXISTS (
+         ($3::text = 'teacher' AND session.session_kind = 'board' AND EXISTS (
            SELECT 1 FROM tgf_live_session_invites invite
            WHERE invite.session_id = session.id AND invite.user_id = $2
-         ) AND EXISTS (
-           SELECT 1 FROM tgf_board_meeting_audit shared
-           WHERE shared.session_id = session.id AND shared.action = 'recording_shared'
+         ) AND (
+           EXISTS (
+             SELECT 1 FROM tgf_board_meeting_audit shared
+             WHERE shared.session_id = session.id AND shared.action = 'recording_shared'
+           ) OR
+           (session.ended_at IS NOT NULL AND session.recording_status = 'ready')
          )) OR
-         ($3 = 'learner' AND session.session_kind = 'course' AND EXISTS (
+         ($3::text = 'learner' AND session.session_kind = 'course' AND EXISTS (
            SELECT 1 FROM tgf_enrollments enrollment
            WHERE enrollment.user_id = $2 AND enrollment.programme_id = session.programme_id
              AND enrollment.approval_status = 'approved'
@@ -6074,20 +6527,23 @@ async function serveRecordingPart(
        AND part.upload_status = 'ready'
        AND part.cloudinary_public_id <> ''
        AND (
-         $3 = 'administrator' OR
-         ($3 = 'teacher' AND session.session_kind = 'course'
+         $3::text = 'administrator' OR
+         ($3::text = 'teacher' AND session.session_kind = 'course'
            AND session.teacher_id = $4 AND EXISTS (
            SELECT 1 FROM tgf_programme_teachers assigned
            WHERE assigned.teacher_id = $4 AND assigned.programme_id = session.programme_id
          )) OR
-         ($3 = 'teacher' AND session.session_kind = 'board' AND EXISTS (
+         ($3::text = 'teacher' AND session.session_kind = 'board' AND EXISTS (
            SELECT 1 FROM tgf_live_session_invites invite
            WHERE invite.session_id = session.id AND invite.user_id = $4
-         ) AND EXISTS (
-           SELECT 1 FROM tgf_board_meeting_audit shared
-           WHERE shared.session_id = session.id AND shared.action = 'recording_shared'
+         ) AND (
+           EXISTS (
+             SELECT 1 FROM tgf_board_meeting_audit shared
+             WHERE shared.session_id = session.id AND shared.action = 'recording_shared'
+           ) OR
+           (session.ended_at IS NOT NULL AND session.recording_status = 'ready')
          )) OR
-         ($3 = 'learner' AND session.session_kind = 'course' AND EXISTS (
+         ($3::text = 'learner' AND session.session_kind = 'course' AND EXISTS (
            SELECT 1 FROM tgf_enrollments enrollment
            WHERE enrollment.user_id = $4 AND enrollment.programme_id = session.programme_id
              AND enrollment.approval_status = 'approved'
@@ -6112,7 +6568,7 @@ async function listNotifications(
             COUNT(*) FILTER (WHERE read_at IS NULL) OVER ()::text AS unread_count
      FROM tgf_notifications
      WHERE read_at IS NULL
-       AND (user_id = $1 OR (target_role = 'administrator' AND $2 = 'administrator'))
+       AND (user_id = $1 OR (target_role = 'administrator' AND $2::text = 'administrator'))
        AND NOT (
          notification_type = 'live-class-invitation'
          AND EXISTS (
@@ -6120,6 +6576,15 @@ async function listNotifications(
            FROM tgf_live_sessions ended_session
            WHERE ended_session.id::text = tgf_notifications.data ->> 'liveSessionId'
              AND ended_session.ended_at IS NOT NULL
+         )
+       )
+       AND NOT (
+         notification_type = 'board-meeting-invitation'
+         AND EXISTS (
+           SELECT 1 FROM tgf_live_sessions ended_board
+           WHERE ended_board.id::text = tgf_notifications.data ->> 'liveSessionId'
+             AND ended_board.session_kind = 'board'
+             AND ended_board.class_status IN ('ended', 'cancelled')
          )
        )
      ORDER BY created_at DESC
@@ -6153,7 +6618,7 @@ async function deleteNotification(
   const result = await services.pool.query(
     `DELETE FROM tgf_notifications
      WHERE id = $1 AND (
-       user_id = $2 OR (target_role = 'administrator' AND $3 = 'administrator')
+       user_id = $2 OR (target_role = 'administrator' AND $3::text = 'administrator')
      )
      RETURNING id`,
     [notificationId, userId, account.role],
@@ -6214,7 +6679,6 @@ export async function handleCollaborationRequest(
   }
 
   try {
-    await services.ensureSchema();
     const account = await services.getAccountForSession(request);
     if (!isActiveAccount(account)) {
       return services.jsonResponse(401, { error: "Sign in with an active account to continue." });
@@ -6346,6 +6810,12 @@ export async function handleCollaborationRequest(
     }
     if (pathname === "/api/collaboration/board-meetings" && request.method === "POST") {
       return await createBoardMeeting(request, account, services);
+    }
+    if (segments.length === 4 &&
+        segments.slice(0, 3).join("/") === "api/collaboration/board-meetings" &&
+        request.method === "PUT") {
+      if (!isUuid(segments[3])) return services.jsonResponse(404, { error: "This meeting was not found." });
+      return await updateBoardMeeting(request, segments[3], account, services);
     }
     if (pathname === "/api/collaboration/board-meeting-teachers" && request.method === "GET") {
       return await listBoardMeetingTeachers(account, services);

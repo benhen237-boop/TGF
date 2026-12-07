@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  canJoinBoardMeetingAt,
   canJoinBoardMeeting,
   canManageBoardMeeting,
   getGroupDeletionAction,
+  normalizeBoardMeetingSchedule,
   normalizeBoardMeetingInvitees,
 } from "./board-meetings.js";
 
@@ -50,6 +52,65 @@ test("only the owning administrator can manage a board meeting", () => {
   assert.equal(canManageBoardMeeting({ role: "administrator", userId: hostId, hostUserId: hostId }), true);
   assert.equal(canManageBoardMeeting({ role: "administrator", userId: teacherId, hostUserId: hostId }), false);
   assert.equal(canManageBoardMeeting({ role: "teacher", userId: teacherId, hostUserId: hostId }), false);
+});
+
+test("normalizes schedule input as Cameroon time and validates future times", () => {
+  assert.deepEqual(normalizeBoardMeetingSchedule({
+    mode: "schedule",
+    scheduledAt: "2030-07-14T12:30",
+    durationMinutes: "90",
+    now: Date.parse("2030-07-14T08:00:00.000Z"),
+  }), {
+    schedule: {
+      scheduledAt: "2030-07-14T11:30:00.000Z",
+      durationMinutes: 90,
+    },
+    error: "",
+  });
+  assert.match(normalizeBoardMeetingSchedule({
+    mode: "schedule",
+    scheduledAt: "2030-02-30T12:30",
+    now: Date.parse("2030-02-01T00:00:00.000Z"),
+  }).error, /valid meeting date and time/);
+  assert.match(normalizeBoardMeetingSchedule({
+    mode: "schedule",
+    scheduledAt: "2030-07-14T07:00",
+    now: Date.parse("2030-07-14T06:00:00.000Z"),
+  }).error, /future meeting time/);
+});
+
+test("allows scheduled invitees to join only from 15 minutes early through 15 minutes after duration", () => {
+  const scheduledAt = "2030-07-14T11:30:00.000Z";
+  assert.equal(canJoinBoardMeetingAt({
+    classStatus: "scheduled",
+    scheduledAt,
+    durationMinutes: 60,
+    now: Date.parse("2030-07-14T11:14:59.999Z"),
+  }), false);
+  assert.equal(canJoinBoardMeetingAt({
+    classStatus: "scheduled",
+    scheduledAt,
+    durationMinutes: 60,
+    now: Date.parse("2030-07-14T11:15:00.000Z"),
+  }), true);
+  assert.equal(canJoinBoardMeetingAt({
+    classStatus: "scheduled",
+    scheduledAt,
+    durationMinutes: 60,
+    now: Date.parse("2030-07-14T12:45:00.000Z"),
+  }), true);
+  assert.equal(canJoinBoardMeetingAt({
+    classStatus: "scheduled",
+    scheduledAt,
+    durationMinutes: 60,
+    now: Date.parse("2030-07-14T12:45:00.001Z"),
+  }), false);
+  assert.equal(canJoinBoardMeetingAt({
+    classStatus: "ended",
+    scheduledAt,
+    durationMinutes: 60,
+    now: Date.parse("2030-07-14T11:30:00.000Z"),
+  }), false);
 });
 
 test("group deletion requires ending live sessions and deciding upcoming sessions", () => {

@@ -15,7 +15,6 @@ const sessionId = "bb77777d-4c1a-4a2d-b0e6-107b686c275d";
 function createCollaborationServices(pool, account) {
   return {
     pool,
-    ensureSchema: async () => {},
     scheduleBackgroundTask: () => {},
     getAccountForSession: async () => account,
     hasSameOrigin: () => true,
@@ -27,14 +26,24 @@ function createCollaborationServices(pool, account) {
 test("unexpected collaboration failures return a reference and log server-side details", async () => {
   const originalConsoleError = console.error;
   const logEntries = [];
+  const account = {
+    id: "admin-id",
+    full_name: "Admin",
+    email: "admin@example.test",
+    role: "administrator",
+    is_frozen: false,
+    must_change_password: false,
+    account_status: "active",
+  };
   console.error = (...args) => logEntries.push(args);
   try {
-    const services = createCollaborationServices({}, null);
-    services.ensureSchema = async () => {
-      const error = new Error("Database unavailable at postgresql://admin:secret@db.example");
-      error.code = "ECONNREFUSED";
-      throw error;
-    };
+    const services = createCollaborationServices({
+      async query() {
+        const error = new Error("Database unavailable at postgresql://admin:secret@db.example");
+        error.code = "ECONNREFUSED";
+        throw error;
+      },
+    }, account);
     const response = await handleCollaborationRequest(
       new Request("https://example.test/api/collaboration/board-meetings"),
       services,
@@ -107,10 +116,13 @@ test("a stale failure report cannot overwrite a completed recording", async () =
   const pool = {
     async query(sql) {
       statements.push(sql);
-      if (sql.includes("SELECT teacher_id, ended_at, recording_status, recording_provider")) {
+      if (sql.includes("SELECT session_kind, teacher_id, host_user_id")) {
         return {
           rows: [{
+            session_kind: "course",
             teacher_id: account.id,
+            host_user_id: null,
+            teacher_is_assigned: true,
             ended_at: new Date(),
             recording_status: "uploading",
             recording_provider: "",

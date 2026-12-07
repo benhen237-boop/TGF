@@ -36,7 +36,24 @@ export async function markBoardMeetingParticipantJoined(pool, sessionId, partici
        AND attendee.role = $3 AND attendee.account_status = 'active'
        AND attendee.is_frozen = FALSE AND attendee.must_change_password = FALSE
      WHERE session.id = $1 AND session.session_kind = 'board'
-       AND session.class_status = 'live' AND session.ended_at IS NULL
+       AND session.ended_at IS NULL
+       AND (
+         session.class_status = 'live' OR
+         ($3 = 'administrator' AND session.class_status = 'scheduled' AND EXISTS (
+           SELECT 1 FROM tgf_board_meeting_schedule schedule
+           WHERE schedule.session_id = session.id
+             AND NOW() >= schedule.scheduled_start_at - INTERVAL '15 minutes'
+             AND NOW() <= schedule.scheduled_start_at +
+               ((schedule.duration_minutes + 15) * INTERVAL '1 minute')
+         )) OR
+         ($3 = 'teacher' AND session.class_status = 'scheduled' AND EXISTS (
+           SELECT 1 FROM tgf_board_meeting_schedule schedule
+           WHERE schedule.session_id = session.id
+             AND NOW() >= schedule.scheduled_start_at - INTERVAL '15 minutes'
+             AND NOW() <= schedule.scheduled_start_at +
+               ((schedule.duration_minutes + 15) * INTERVAL '1 minute')
+         ))
+       )
        AND (
          ($3 = 'administrator' AND
            (session.host_user_id = attendee.id OR session.host_user_id IS NULL))

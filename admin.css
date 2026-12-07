@@ -8821,11 +8821,20 @@
   }
 }
 
+:root {
+  --board-meeting-accent: #6d28d9;
+}
+
 .board-meeting-create-form,
 .board-meeting-card {
   display: grid;
   gap: 12px;
   min-width: 0;
+}
+
+.board-meeting-create-form [data-board-meeting-step][hidden],
+.board-meeting-schedule-fields[hidden] {
+  display: none;
 }
 
 .board-meeting-create-form fieldset {
@@ -8838,6 +8847,26 @@
 .board-meeting-create-form legend {
   padding: 0 6px;
   font-weight: 700;
+}
+
+.board-meeting-teacher-toolbar,
+.board-meeting-schedule-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  align-items: end;
+  gap: 8px;
+}
+
+.board-meeting-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+}
+
+.board-meeting-choice input {
+  width: 18px;
+  height: 18px;
 }
 
 .board-meeting-teacher-list {
@@ -8859,6 +8888,10 @@
   overflow-wrap: anywhere;
 }
 
+.board-meeting-teacher[hidden] {
+  display: none;
+}
+
 .board-meeting-teacher input {
   width: 18px;
   height: 18px;
@@ -8874,11 +8907,42 @@
 
 .board-meeting-card {
   border: 1px solid var(--admin-border);
+  border-inline-start: 4px solid var(--board-meeting-accent);
   border-radius: 14px;
   padding: clamp(12px, 2vw, 18px);
   background: var(--admin-surface);
   color: var(--admin-ink);
   overflow-wrap: anywhere;
+}
+
+.board-meeting-calendar-legend {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--admin-ink);
+}
+
+.board-meeting-calendar-legend span {
+  color: var(--board-meeting-accent);
+  font-size: 1.15em;
+}
+
+.board-meeting-join {
+  min-height: 42px;
+  border-color: var(--board-meeting-accent);
+  background: var(--board-meeting-accent);
+  color: #fff;
+  font-weight: 700;
+}
+
+.board-meeting-join:focus-visible {
+  outline: 3px solid var(--board-meeting-accent);
+  outline-offset: 3px;
+}
+
+.board-meeting-join:disabled {
+  cursor: wait;
+  opacity: 0.8;
 }
 
 .board-meeting-card-heading,

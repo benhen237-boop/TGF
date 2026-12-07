@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   listLiveSessionAttendees,
+  markBoardMeetingParticipantJoined,
   markLiveSessionParticipantJoined,
   markLiveSessionParticipantLeft,
 } from "./live-session-attendance.js";
@@ -32,6 +33,25 @@ test("reports when a join cannot be recorded", async () => {
     markLiveSessionParticipantJoined(pool, "session-id", "student-id"),
     /Student attendance could not be recorded/,
   );
+});
+
+test("records an invited teacher joining a scheduled board meeting during its server-side window", async () => {
+  let query;
+  const pool = {
+    async query(...args) {
+      query = args;
+      return { rowCount: 1 };
+    },
+  };
+
+  await markBoardMeetingParticipantJoined(pool, "session-id", "teacher-id", "teacher");
+
+  assert.match(query[0], /session\.class_status = 'scheduled'/);
+  assert.match(query[0], /tgf_board_meeting_schedule/);
+  assert.match(query[0], /NOW\(\) >= schedule\.scheduled_start_at - INTERVAL '15 minutes'/);
+  assert.match(query[0], /ON CONFLICT \(session_id, user_id\)/);
+  assert.match(query[0], /\$3 = 'administrator' AND session\.class_status = 'scheduled' AND EXISTS/);
+  assert.deepEqual(query[1], ["session-id", "teacher-id", "teacher"]);
 });
 
 test("closes a student's attendance interval on disconnect", async () => {

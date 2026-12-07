@@ -319,16 +319,47 @@
                 <div><p class="micro-label">Leadership</p><h2 id="board-meetings-heading">Board meetings</h2></div>
                 <button class="small-action" type="button" data-collab-refresh="board-meetings">Refresh</button>
               </div>
-              <p class="admin-intro">Create administrator-hosted meetings, invite approved teachers, review attendance and explicitly share ready recordings.</p>
+              <p class="admin-intro">Invite approved teachers, schedule or start a meeting, review attendance, and share recordings automatically with invitees.</p>
               <form class="admin-form board-meeting-create-form" data-board-meeting-create>
-                <label for="board-meeting-title">Meeting title</label>
-                <input id="board-meeting-title" name="title" maxlength="120" placeholder="Board meeting">
-                <fieldset>
-                  <legend>Invite teachers</legend>
-                  <div class="board-meeting-teacher-list" data-board-meeting-teachers></div>
-                </fieldset>
+                <section data-board-meeting-step="teachers">
+                  <h3>Choose teachers to invite</h3>
+                  <div class="board-meeting-teacher-toolbar">
+                    <label for="board-meeting-teacher-search">Search active teachers</label>
+                    <input id="board-meeting-teacher-search" type="search" data-board-meeting-teacher-search autocomplete="off">
+                    <button class="small-action" type="button" data-board-meeting-select-all>Select all</button>
+                    <button class="small-action" type="button" data-board-meeting-clear-selection>Clear selection</button>
+                  </div>
+                  <fieldset>
+                    <legend>Teachers</legend>
+                    <div class="board-meeting-teacher-list" data-board-meeting-teachers></div>
+                  </fieldset>
+                  <button class="button button-orange" type="button" data-board-meeting-continue>Continue</button>
+                </section>
+                <section data-board-meeting-step="details" hidden>
+                  <button class="small-action" type="button" data-board-meeting-back>Back to teacher selection</button>
+                  <p class="admin-location-subtitle" data-board-meeting-selected-summary></p>
+                  <label for="board-meeting-title">Meeting title</label>
+                  <input id="board-meeting-title" name="title" maxlength="120" placeholder="Board meeting" required>
+                  <fieldset>
+                    <legend>When should it happen?</legend>
+                    <label class="board-meeting-choice">
+                      <input type="radio" name="meetingMode" value="startNow" checked>
+                      <span>Start now</span>
+                    </label>
+                    <label class="board-meeting-choice">
+                      <input type="radio" name="meetingMode" value="schedule">
+                      <span>Schedule for later</span>
+                    </label>
+                    <div class="board-meeting-schedule-fields" data-board-meeting-schedule-fields hidden>
+                      <label for="board-meeting-scheduled-at">Date and time (Cameroon time)</label>
+                      <input id="board-meeting-scheduled-at" name="scheduledAt" type="datetime-local">
+                      <label for="board-meeting-duration">Duration in minutes (maximum 480)</label>
+                      <input id="board-meeting-duration" name="durationMinutes" type="number" min="1" max="480" value="60">
+                    </div>
+                  </fieldset>
+                  <button class="button button-orange" type="submit" data-board-meeting-submit>Start now</button>
+                </section>
                 <p class="admin-message" data-board-meeting-create-status role="status" aria-live="polite"></p>
-                <button class="button button-orange" type="submit">Create meeting</button>
               </form>
               <h3>Meeting history</h3>
               <div class="board-meeting-list" data-collab-admin-board-meetings aria-live="polite"></div>

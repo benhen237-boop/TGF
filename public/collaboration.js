@@ -570,6 +570,32 @@
       : new Intl.DateTimeFormat("en-CM", options).format(date);
   }
 
+  function formatBoardMeetingTime(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "Time unavailable";
+    return `${new Intl.DateTimeFormat(undefined, {
+      timeZone: "Africa/Douala",
+      dateStyle: "medium",
+      timeStyle: "short",
+    }).format(date)} Cameroon time (WAT)`;
+  }
+
+  function toCameroonDateTimeLocal(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "";
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Africa/Douala",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(date);
+    const values = Object.fromEntries(parts.map(({ type, value: part }) => [type, part]));
+    return `${values.year}-${values.month}-${values.day}T${values.hour}:${values.minute}`;
+  }
+
   function setEmpty(target, message) {
     target.replaceChildren(element("p", "admin-empty", message));
   }
@@ -1962,7 +1988,12 @@
           const watch = element("a", "small-action", "Watch recording");
           watch.href = `/api/collaboration/sessions/${encodeURIComponent(recordingSessionId)}/video`;
           card.append(watch);
-        } else if (liveSessionId) {
+        } else if (liveSessionId && notification.data?.boardMeeting === true &&
+            notification.data?.meetingCancelled !== true) {
+          const join = element("a", "small-action board-meeting-join", "Open Board meeting");
+          join.href = `/live-class?sessionId=${encodeURIComponent(liveSessionId)}`;
+          card.append(join);
+        } else if (liveSessionId && notification.data?.meetingCancelled !== true) {
           const join = element("a", "small-action", "Join live class");
           join.href = `/live-class?sessionId=${encodeURIComponent(liveSessionId)}`;
           card.append(join);
@@ -1989,6 +2020,9 @@
 
   let boardMeetingTeachers = [];
   let boardMeetingTeachersLoaded = false;
+  let boardMeetingServerOffsetMs = 0;
+  let boardMeetingCountdownTimer = 0;
+  let teacherBoardRefreshTimer = 0;
 
   function renderBoardMeetingTeachers(target, selectedIds = []) {
     if (!target) return;
@@ -2000,6 +2034,7 @@
     }
     for (const teacher of boardMeetingTeachers) {
       const label = element("label", "board-meeting-teacher");
+      label.dataset.teacherName = teacher.name.toLowerCase();
       const checkbox = document.createElement("input");
       checkbox.type = "checkbox";
       checkbox.name = "inviteeIds";
@@ -2009,6 +2044,51 @@
       label.append(checkbox, name);
       target.append(label);
     }
+  }
+
+  function filterBoardMeetingTeachers(container, searchText) {
+    const query = searchText.trim().toLowerCase();
+    for (const label of container.querySelectorAll(".board-meeting-teacher")) {
+      label.hidden = query !== "" && !label.dataset.teacherName.includes(query);
+    }
+  }
+
+  function startBoardMeetingCountdown() {
+    if (boardMeetingCountdownTimer) return;
+    const update = () => {
+      if (document.visibilityState === "hidden") return;
+      const now = Date.now() + boardMeetingServerOffsetMs;
+      for (const button of document.querySelectorAll("[data-board-meeting-open-at]")) {
+        const opensAt = Date.parse(button.dataset.boardMeetingOpenAt);
+        if (!Number.isFinite(opensAt)) continue;
+        const remaining = opensAt - now;
+        if (remaining <= 0) {
+          const link = element("a", "small-action board-meeting-join", "Join meeting");
+          link.href = `/live-class?sessionId=${encodeURIComponent(button.dataset.sessionId)}`;
+          button.replaceWith(link);
+          continue;
+        }
+        const minutes = Math.max(1, Math.ceil(remaining / 60_000));
+        const hours = Math.floor(minutes / 60);
+        const remainder = minutes % 60;
+        button.textContent = hours
+          ? `Join opens in ${hours}h ${remainder}m`
+          : `Join opens in ${minutes} min`;
+      }
+    };
+    boardMeetingCountdownTimer = window.setInterval(update, 30_000);
+    document.addEventListener("visibilitychange", update);
+    update();
+  }
+
+  function startTeacherBoardRefresh() {
+    if (teacherBoardRefreshTimer || state.account?.role !== "teacher" ||
+        !document.querySelector("[data-collab-teacher-board-meetings]")) return;
+    teacherBoardRefreshTimer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      void loadBoardMeetings();
+      void loadNotifications();
+    }, 45_000);
   }
 
   async function loadBoardMeetingTeachers() {
@@ -2021,6 +2101,7 @@
 
   function renderBoardMeetingCard(meeting, administrator) {
     const card = element("article", "board-meeting-card");
+    const canManage = administrator && meeting.canManage;
     const heading = element("div", "board-meeting-card-heading");
     const title = element("h3", "", meeting.title);
     const status = element("span", "visibility-badge", meeting.classStatus === "live"
@@ -2029,14 +2110,28 @@
         ? "Ended"
         : meeting.classStatus === "cancelled" ? "Cancelled" : "Scheduled");
     heading.append(title, status);
-    card.append(heading, element("p", "admin-location-subtitle", `Hosted by ${meeting.hostName} · ${meeting.classDate}`));
+    const timeLabel = meeting.scheduledAt
+      ? formatBoardMeetingTime(meeting.scheduledAt)
+      : meeting.classDate;
+    card.append(heading, element("p", "admin-location-subtitle", `Hosted by ${meeting.hostName} · ${timeLabel}`));
 
-    if (meeting.classStatus === "scheduled" || meeting.classStatus === "live") {
-      const join = element("a", "small-action", meeting.classStatus === "live" ? "Join meeting" : "Open meeting");
-      join.href = `/live-class?sessionId=${encodeURIComponent(meeting.sessionId)}`;
-      card.append(join);
+    if ((!administrator || canManage) &&
+        (meeting.classStatus === "scheduled" || meeting.classStatus === "live")) {
+      if (meeting.joinAvailable) {
+        const join = element("a", "small-action board-meeting-join",
+          canManage && meeting.classStatus === "scheduled" ? "Open meeting" : "Join meeting");
+        join.href = `/live-class?sessionId=${encodeURIComponent(meeting.sessionId)}`;
+        card.append(join);
+      } else {
+        const join = element("button", "small-action board-meeting-join", "Join opens soon");
+        join.type = "button";
+        join.disabled = true;
+        join.dataset.boardMeetingOpenAt = meeting.joinOpensAt || "";
+        join.dataset.sessionId = meeting.sessionId;
+        card.append(join);
+      }
     }
-    if (administrator && meeting.classStatus !== "ended" && meeting.classStatus !== "cancelled") {
+    if (canManage && meeting.classStatus !== "ended" && meeting.classStatus !== "cancelled") {
       const cancel = element("button", "small-action small-action-danger", "Cancel meeting");
       cancel.type = "button";
       cancel.addEventListener("click", async () => {
@@ -2063,15 +2158,23 @@
     card.append(invitees);
     const attendance = element("details", "board-meeting-attendance");
     const attendanceSummary = element("summary", "",
-      `Attendance · ${meeting.attendees.length} ${meeting.attendees.length === 1 ? "person" : "people"}`);
+      `Attendance · ${meeting.attendees.length} joined · ${meeting.invitees.length} invited`);
     attendance.append(attendanceSummary);
-    if (!meeting.attendees.length) {
+    const joinedIds = new Set(meeting.attendees.map((attendee) => attendee.id));
+    if (!meeting.attendees.length && !meeting.invitees.length) {
       attendance.append(element("p", "admin-empty", "No attendance has been recorded yet."));
     } else {
       const attendeeList = element("ul", "board-meeting-attendee-list");
       for (const attendee of meeting.attendees) {
         const label = attendee.isPresent ? "Present now" : formatRecordingDuration(attendee.attendanceSeconds);
         attendeeList.append(element("li", "", `${attendee.name} · ${label}`));
+      }
+      for (const invitee of meeting.invitees) {
+        if (joinedIds.has(invitee.id)) continue;
+        const label = meeting.classStatus === "ended" || meeting.classStatus === "cancelled"
+          ? "Did not attend"
+          : "Not joined yet";
+        attendeeList.append(element("li", "", `${invitee.name} · ${label}`));
       }
       attendance.append(attendeeList);
     }
@@ -2086,22 +2189,6 @@
       watch.rel = "noopener noreferrer";
       recordingActions.append(watch);
       if (administrator) {
-        const share = element("button", "small-action", "Share recording with invitees");
-        share.type = "button";
-        share.addEventListener("click", async () => {
-          share.disabled = true;
-          try {
-            const result = await request(
-              `/api/collaboration/board-meetings/${encodeURIComponent(meeting.sessionId)}/share-recording`,
-              { method: "POST", body: JSON.stringify({}) },
-            );
-            setStatus(card.querySelector("[data-board-meeting-status]"), result.message || "Recording shared.");
-          } catch (error) {
-            setStatus(card.querySelector("[data-board-meeting-status]"), error.message, true);
-          } finally {
-            share.disabled = false;
-          }
-        });
         const rename = element("button", "small-action", "Rename recording");
         rename.type = "button";
         rename.addEventListener("click", async () => {
@@ -2135,16 +2222,86 @@
             moveToTrash.disabled = false;
           }
         });
-        recordingActions.append(share, rename, moveToTrash);
+        recordingActions.append(rename, moveToTrash);
       }
       card.append(recordingActions);
     } else if (meeting.recordingStatus === "ready") {
-      card.append(element("p", "admin-location-subtitle", "Recording ready. The administrator has not shared it with invitees yet."));
+      card.append(element("p", "admin-location-subtitle", "Recording ready and shared with meeting invitees."));
     } else if (meeting.classStatus === "ended") {
       card.append(element("p", "admin-location-subtitle", `Recording status: ${meeting.recordingStatus}`));
     }
 
-    if (administrator) {
+    if (canManage && meeting.classStatus === "scheduled") {
+      const editDetails = element("details", "board-meeting-edit");
+      editDetails.append(element("summary", "", "Edit title, time or invitees"));
+      const editForm = element("form", "board-meeting-edit-form");
+      const titleLabel = element("label", "", "Meeting title");
+      const titleInput = document.createElement("input");
+      titleInput.name = "title";
+      titleInput.maxLength = 120;
+      titleInput.required = true;
+      titleInput.value = meeting.title;
+      titleLabel.append(titleInput);
+      const timeLabel = element("label", "", "Date and time (Cameroon time)");
+      const timeInput = document.createElement("input");
+      timeInput.name = "scheduledAt";
+      timeInput.type = "datetime-local";
+      timeInput.required = true;
+      timeInput.value = toCameroonDateTimeLocal(meeting.scheduledAt);
+      timeLabel.append(timeInput);
+      const durationLabel = element("label", "", "Duration in minutes (maximum 480)");
+      const durationInput = document.createElement("input");
+      durationInput.name = "durationMinutes";
+      durationInput.type = "number";
+      durationInput.min = "1";
+      durationInput.max = "480";
+      durationInput.value = String(meeting.durationMinutes || 60);
+      durationInput.required = true;
+      durationLabel.append(durationInput);
+      const teacherList = element("div", "board-meeting-teacher-list");
+      renderBoardMeetingTeachers(teacherList, meeting.invitees.map((invitee) => invitee.id));
+      const save = element("button", "small-action", "Save changes and notify teachers");
+      save.type = "submit";
+      editForm.append(
+        titleLabel,
+        timeLabel,
+        durationLabel,
+        element("p", "admin-location-subtitle", "Select the teachers who should remain invited."),
+        teacherList,
+        save,
+      );
+      editForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const inviteeIds = Array.from(
+          teacherList.querySelectorAll("input:checked"),
+          (input) => input.value,
+        );
+        if (!inviteeIds.length) {
+          setStatus(card.querySelector("[data-board-meeting-status]"), "Select at least one invited teacher.", true);
+          return;
+        }
+        save.disabled = true;
+        try {
+          await request(`/api/collaboration/board-meetings/${encodeURIComponent(meeting.sessionId)}`, {
+            method: "PUT",
+            body: JSON.stringify({
+              title: titleInput.value,
+              scheduledAt: timeInput.value,
+              durationMinutes: durationInput.value,
+              inviteeIds,
+            }),
+          });
+          await loadBoardMeetings();
+        } catch (error) {
+          setStatus(card.querySelector("[data-board-meeting-status]"), error.message, true);
+          save.disabled = false;
+        }
+      });
+      editDetails.append(editForm);
+      card.append(editDetails);
+    }
+
+    if (canManage && meeting.classStatus === "scheduled") {
       const inviteDetails = element("details", "board-meeting-invitations");
       inviteDetails.append(element("summary", "", "Invite additional teachers"));
       const teacherList = element("div", "board-meeting-teacher-list");
@@ -2198,6 +2355,11 @@
       await loadBoardMeetingTeachers();
       const result = await request("/api/collaboration/board-meetings", { cache: "no-store" });
       const meetings = Array.isArray(result.meetings) ? result.meetings : [];
+      const serverNow = Date.parse(result.serverNow || meetings[0]?.serverNow);
+      if (Number.isFinite(serverNow)) {
+        boardMeetingServerOffsetMs = serverNow - Date.now();
+      }
+      startBoardMeetingCountdown();
       for (const list of lists) {
         list.replaceChildren();
         const administrator = list.hasAttribute("data-collab-admin-board-meetings");
@@ -2222,31 +2384,110 @@
     const form = document.querySelector("[data-board-meeting-create]");
     if (!form || form.dataset.initialized) return;
     form.dataset.initialized = "true";
+    const teacherList = form.querySelector("[data-board-meeting-teachers]");
+    const selectedIds = () => Array.from(
+      teacherList.querySelectorAll("input:checked"),
+      (input) => input.value,
+    );
+    const stepTeachers = form.querySelector('[data-board-meeting-step="teachers"]');
+    const stepDetails = form.querySelector('[data-board-meeting-step="details"]');
+    const status = form.querySelector("[data-board-meeting-create-status]");
+    const showStep = (step) => {
+      stepTeachers.hidden = step !== "teachers";
+      stepDetails.hidden = step !== "details";
+    };
+    showStep("teachers");
+    const updateSelectedSummary = () => {
+      const ids = new Set(selectedIds());
+      const names = boardMeetingTeachers.filter((teacher) => ids.has(teacher.id)).map((teacher) => teacher.name);
+      const summary = form.querySelector("[data-board-meeting-selected-summary]");
+      summary.textContent = names.length
+        ? `Inviting ${names.length}: ${names.join(", ")}`
+        : "No teachers selected.";
+    };
+    const search = form.querySelector("[data-board-meeting-teacher-search]");
+    search.addEventListener("input", () => filterBoardMeetingTeachers(teacherList, search.value));
+    teacherList.addEventListener("change", updateSelectedSummary);
+    form.querySelector("[data-board-meeting-select-all]").addEventListener("click", () => {
+      for (const label of teacherList.querySelectorAll(".board-meeting-teacher:not([hidden])")) {
+        label.querySelector("input").checked = true;
+      }
+      updateSelectedSummary();
+    });
+    form.querySelector("[data-board-meeting-clear-selection]").addEventListener("click", () => {
+      for (const checkbox of teacherList.querySelectorAll("input")) checkbox.checked = false;
+      updateSelectedSummary();
+    });
+    form.querySelector("[data-board-meeting-continue]").addEventListener("click", () => {
+      if (!selectedIds().length) {
+        setStatus(status, "Choose at least one teacher to invite.", true);
+        return;
+      }
+      updateSelectedSummary();
+      setStatus(status, "");
+      showStep("details");
+      form.querySelector('[name="title"]').focus();
+    });
+    form.querySelector("[data-board-meeting-back]").addEventListener("click", () => {
+      showStep("teachers");
+      form.querySelector("[data-board-meeting-continue]").focus();
+    });
+    const scheduleFields = form.querySelector("[data-board-meeting-schedule-fields]");
+    const scheduleInput = form.querySelector('[name="scheduledAt"]');
+    const submitButton = form.querySelector("[data-board-meeting-submit]");
+    for (const radio of form.querySelectorAll('[name="meetingMode"]')) {
+      radio.addEventListener("change", () => {
+        const isScheduled = form.querySelector('[name="meetingMode"]:checked').value === "schedule";
+        scheduleFields.hidden = !isScheduled;
+        scheduleInput.required = isScheduled;
+        submitButton.textContent = isScheduled ? "Schedule meeting" : "Start now";
+      });
+    }
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const button = form.querySelector('button[type="submit"]');
-      const inviteeIds = Array.from(
-        form.querySelectorAll("[data-board-meeting-teachers] input:checked"),
-        (input) => input.value,
-      );
+      const button = submitButton;
+      const inviteeIds = selectedIds();
       if (!inviteeIds.length) {
-        setStatus(form.querySelector("[data-board-meeting-create-status]"), "Choose at least one teacher to invite.", true);
+        setStatus(status, "Choose at least one teacher to invite.", true);
+        return;
+      }
+      const mode = form.querySelector('[name="meetingMode"]:checked').value;
+      if (mode === "schedule" && !scheduleInput.value) {
+        setStatus(status, "Choose a future meeting date and time in Cameroon time.", true);
+        scheduleInput.focus();
         return;
       }
       button.disabled = true;
-      setStatus(form.querySelector("[data-board-meeting-create-status]"), "Creating meeting…");
+      setStatus(status, mode === "schedule" ? "Scheduling meeting…" : "Starting meeting…");
       try {
         const title = form.querySelector('[name="title"]').value.trim();
-        await request("/api/collaboration/board-meetings", {
+        const result = await request("/api/collaboration/board-meetings", {
           method: "POST",
-          body: JSON.stringify({ title, inviteeIds }),
+          body: JSON.stringify({
+            title,
+            inviteeIds,
+            mode,
+            ...(mode === "schedule" ? {
+              scheduledAt: scheduleInput.value,
+              durationMinutes: form.querySelector('[name="durationMinutes"]').value,
+            } : {}),
+          }),
         });
+        if (mode === "startNow") {
+          window.location.href = `/live-class?sessionId=${encodeURIComponent(result.sessionId)}`;
+          return;
+        }
         form.reset();
-        renderBoardMeetingTeachers(form.querySelector("[data-board-meeting-teachers]"));
-        setStatus(form.querySelector("[data-board-meeting-create-status]"), "Meeting created and invitations sent.");
+        search.value = "";
+        filterBoardMeetingTeachers(teacherList, "");
+        scheduleFields.hidden = true;
+        scheduleInput.required = false;
+        submitButton.textContent = "Start now";
+        showStep("teachers");
+        setStatus(status, "Meeting scheduled and invitations sent.");
         await loadBoardMeetings();
       } catch (error) {
-        setStatus(form.querySelector("[data-board-meeting-create-status]"), error.message, true);
+        setStatus(status, error.message, true);
       } finally {
         button.disabled = false;
       }
@@ -2260,6 +2501,7 @@
     void loadRecordings();
     initializeBoardMeetingForm();
     void loadBoardMeetings();
+    startTeacherBoardRefresh();
     void loadNotifications();
     document.querySelectorAll("[data-collaboration-root]").forEach((root) => void loadChatContacts(root));
   }
