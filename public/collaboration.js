@@ -2025,6 +2025,46 @@
   let boardMeetingServerOffsetMs = 0;
   let boardMeetingCountdownTimer = 0;
   let teacherBoardRefreshTimer = 0;
+  let boardMeetingSelectedIds = new Set();
+  let boardMeetingCardsById = new Map();
+
+  async function clearDeletedBoardMeetingLocalRecording(sessionId) {
+    if (!("serviceWorker" in navigator)) return;
+    const registration = await navigator.serviceWorker.getRegistration();
+    const worker = navigator.serviceWorker.controller || registration?.active;
+    if (!worker) return;
+    worker.postMessage({
+      type: "clear-recording",
+      sessionId,
+    });
+  }
+
+  function updateBoardMeetingSelectionToolbar(list) {
+    if (!list) return;
+    const toolbar = list.querySelector("[data-board-meeting-selection-toolbar]");
+    if (!toolbar) return;
+    const count = boardMeetingSelectedIds.size;
+    toolbar.hidden = count === 0;
+    const countLabel = toolbar.querySelector("[data-board-meeting-selected-count]");
+    if (countLabel) countLabel.textContent = `${count} selected`;
+    const selectAll = list.querySelector("[data-board-meeting-select-all]");
+    if (selectAll) {
+      const selectable = [...list.querySelectorAll("[data-board-meeting-card][data-board-meeting-id]")]
+        .filter((card) => card.dataset.boardMeetingStatus !== "live");
+      selectAll.checked = selectable.length > 0 &&
+        selectable.every((card) => boardMeetingSelectedIds.has(card.dataset.boardMeetingId));
+    }
+  }
+
+  function clearBoardMeetingSelection(list) {
+    boardMeetingSelectedIds = new Set();
+    boardMeetingCardsById.forEach((card) => {
+      card.classList.remove("is-selected");
+      const checkbox = card.querySelector("[data-board-meeting-checkbox]");
+      if (checkbox) checkbox.checked = false;
+    });
+    updateBoardMeetingSelectionToolbar(list);
+  }
 
   function renderBoardMeetingTeachers(target, selectedIds = []) {
     if (!target) return;
@@ -2115,6 +2155,10 @@
 
   function renderBoardMeetingCard(meeting, administrator) {
     const card = element("article", "board-meeting-card");
+    card.dataset.boardMeetingCard = "";
+    card.dataset.boardMeetingId = meeting.sessionId;
+    card.dataset.boardMeetingStatus = meeting.classStatus;
+    boardMeetingCardsById.set(meeting.sessionId, card);
     const canManage = administrator && meeting.canManage;
     const heading = element("div", "board-meeting-card-heading");
     const title = element("h3", "", meeting.title);
@@ -2123,7 +2167,28 @@
       : meeting.classStatus === "ended"
         ? "Ended"
         : meeting.classStatus === "cancelled" ? "Cancelled" : "Scheduled");
-    heading.append(title, status);
+    if (administrator) {
+      const selection = element("label", "board-meeting-card-select");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.dataset.boardMeetingCheckbox = "";
+      checkbox.checked = boardMeetingSelectedIds.has(meeting.sessionId);
+      checkbox.disabled = meeting.classStatus === "live";
+      checkbox.title = meeting.classStatus === "live"
+        ? "Live meetings must be ended before deletion"
+        : `Select ${meeting.title}`;
+      selection.append(checkbox, document.createTextNode("Select"));
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) boardMeetingSelectedIds.add(meeting.sessionId);
+        else boardMeetingSelectedIds.delete(meeting.sessionId);
+        card.classList.toggle("is-selected", checkbox.checked);
+        updateBoardMeetingSelectionToolbar(card.closest("[data-collab-admin-board-meetings]"));
+      });
+      card.classList.toggle("is-selected", checkbox.checked);
+      heading.append(title, selection, status);
+    } else {
+      heading.append(title, status);
+    }
     const timeLabel = meeting.scheduledAt
       ? formatBoardMeetingTime(meeting.scheduledAt)
       : meeting.classDate;
@@ -2165,24 +2230,34 @@
       card.append(cancel);
     }
     if (administrator) {
-      const deleteMeeting = element("button", "small-action small-action-danger", "Move meeting to Trash");
+      const deleteMeeting = element("button", "small-action small-action-danger", "Delete");
       deleteMeeting.type = "button";
       deleteMeeting.addEventListener("click", async () => {
-        const effect = meeting.classStatus === "live"
-          ? " This will end the live meeting and keep its recording."
-          : meeting.classStatus === "scheduled"
-            ? " This will cancel the scheduled meeting and notify invitees."
+        if (meeting.classStatus === "live") {
+          setBoardMeetingCardStatus(card, "This meeting is still live. End the meeting before permanently deleting it.", true);
+          return;
+        }
+        const recordingNotice = meeting.recordingStatus === "uploading"
+          ? " Its recording is currently uploading."
+          : meeting.recordingStatus === "failed - retry"
+            ? " Its recording upload failed and may be retryable."
             : "";
         if (!(await window.tgfDialogs.confirm(
-          `Move "${meeting.title}" to Trash?${effect} You can restore it from Admin > Trash.`,
+          `Permanently delete "${meeting.title}" from ${meeting.classDate}? This cannot be undone.${recordingNotice}`,
         ))) return;
         deleteMeeting.disabled = true;
         try {
-          await request(`/api/collaboration/board-meetings/${encodeURIComponent(meeting.sessionId)}`, {
+          const result = await request(`/api/admin/board-meetings/${encodeURIComponent(meeting.sessionId)}`, {
             method: "DELETE",
             body: JSON.stringify({}),
           });
-          await loadBoardMeetings();
+          await clearDeletedBoardMeetingLocalRecording(meeting.sessionId);
+          boardMeetingSelectedIds.delete(meeting.sessionId);
+          boardMeetingCardsById.delete(meeting.sessionId);
+          card.remove();
+          const list = document.querySelector("[data-collab-admin-board-meetings]");
+          updateBoardMeetingSelectionToolbar(list);
+          setBoardMeetingCardStatus(list, result.message || "Deleted 1 meeting.");
         } catch (error) {
           setBoardMeetingCardStatus(card, error.message, true);
           deleteMeeting.disabled = false;
@@ -2384,6 +2459,88 @@
     return card;
   }
 
+  async function deleteSelectedBoardMeetings(list) {
+    if (!list || !boardMeetingSelectedIds.size) return;
+    const selected = [...boardMeetingCardsById.entries()]
+      .filter(([id]) => boardMeetingSelectedIds.has(id))
+      .map(([, card]) => ({
+        id: card.dataset.boardMeetingId,
+        title: card.querySelector("h3")?.textContent || "Board meeting",
+        date: card.querySelector(".admin-location-subtitle")?.textContent || "",
+        status: card.dataset.boardMeetingStatus,
+      }))
+      .filter((meeting) => meeting.status !== "live");
+    if (!selected.length) {
+      setBoardMeetingCardStatus(list, "Live meetings cannot be deleted. End the meeting first.", true);
+      return;
+    }
+    const details = selected.map((meeting) => `"${meeting.title}" (${meeting.date})`).join("; ");
+    const uploadingCount = selected.filter((meeting) =>
+      meeting.status === "ended" &&
+      [...boardMeetingCardsById.values()].some((card) =>
+        card.dataset.boardMeetingId === meeting.id &&
+        card.textContent.includes("Recording status: uploading"))
+    ).length;
+    const warning = uploadingCount
+      ? ` ${uploadingCount} meeting${uploadingCount === 1 ? "" : "s"} has a recording currently uploading.`
+      : "";
+    if (!(await window.tgfDialogs.confirm(
+      `Permanently delete ${selected.length} meeting${selected.length === 1 ? "" : "s"}: ${details}. ` +
+      `This cannot be undone.${warning}`,
+    ))) return;
+    if (selected.length > 10) {
+      const confirmation = await window.tgfDialogs.prompt(
+        `To permanently delete ${selected.length} meetings, type DELETE.`,
+      );
+      if (confirmation !== "DELETE") {
+        setBoardMeetingCardStatus(list, "Deletion cancelled. Type DELETE to confirm more than 10 meetings.", true);
+        return;
+      }
+    }
+
+    const toolbar = list.querySelector("[data-board-meeting-selection-toolbar]");
+    const deleteButton = toolbar?.querySelector("[data-board-meeting-delete-selected]");
+    if (deleteButton) deleteButton.disabled = true;
+    try {
+      const result = await request("/api/admin/board-meetings/bulk-delete", {
+        method: "POST",
+        body: JSON.stringify({ ids: selected.map((meeting) => meeting.id) }),
+      });
+      const failedIds = new Set(
+        (Array.isArray(result.results) ? result.results : [])
+          .filter((item) => item.deleted !== true)
+          .map((item) => item.sessionId),
+      );
+      for (const item of result.results || []) {
+        if (!item.deleted) {
+          const card = boardMeetingCardsById.get(item.sessionId);
+          if (card) setBoardMeetingCardStatus(card, item.reason || "The meeting could not be deleted.", true);
+          continue;
+        }
+        await clearDeletedBoardMeetingLocalRecording(item.sessionId);
+        boardMeetingSelectedIds.delete(item.sessionId);
+        const card = boardMeetingCardsById.get(item.sessionId);
+        card?.remove();
+        boardMeetingCardsById.delete(item.sessionId);
+      }
+      for (const id of [...boardMeetingSelectedIds]) {
+        if (!failedIds.has(id)) boardMeetingSelectedIds.delete(id);
+      }
+      const failureCount = failedIds.size;
+      const summary = result.message || `Deleted ${result.deletedCount || 0} meetings.`;
+      setBoardMeetingCardStatus(
+        list,
+        failureCount ? `${summary} ${failureCount} failed; see each selected meeting for its reason.` : summary,
+        failureCount > 0,
+      );
+      updateBoardMeetingSelectionToolbar(list);
+    } catch (error) {
+      setBoardMeetingCardStatus(list, error.message, true);
+    } finally {
+      if (deleteButton) deleteButton.disabled = false;
+    }
+  }
+
   async function loadBoardMeetings() {
     const lists = [
       ...document.querySelectorAll("[data-collab-admin-board-meetings], [data-collab-teacher-board-meetings]"),
@@ -2395,11 +2552,16 @@
       await loadBoardMeetingTeachers();
       const result = await request("/api/collaboration/board-meetings", { cache: "no-store" });
       const meetings = Array.isArray(result.meetings) ? result.meetings : [];
+      const currentMeetingIds = new Set(meetings.map((meeting) => meeting.sessionId));
+      boardMeetingSelectedIds = new Set(
+        [...boardMeetingSelectedIds].filter((id) => currentMeetingIds.has(id)),
+      );
       const serverNow = Date.parse(result.serverNow || meetings[0]?.serverNow);
       if (Number.isFinite(serverNow)) {
         boardMeetingServerOffsetMs = serverNow - Date.now();
       }
       startBoardMeetingCountdown();
+      boardMeetingCardsById = new Map();
       for (const list of lists) {
         list.replaceChildren();
         const administrator = list.hasAttribute("data-collab-admin-board-meetings");
@@ -2407,7 +2569,41 @@
           list.append(element("p", "admin-empty", "No Board meetings have been scheduled."));
           continue;
         }
+        if (administrator) {
+          const selectAllLabel = element("label", "board-meeting-select-all");
+          const selectAll = document.createElement("input");
+          selectAll.type = "checkbox";
+          selectAll.dataset.boardMeetingSelectAll = "";
+          selectAllLabel.append(selectAll, document.createTextNode("Select all"));
+          const toolbar = element("div", "board-meeting-selection-toolbar");
+          toolbar.dataset.boardMeetingSelectionToolbar = "";
+          toolbar.hidden = true;
+          const count = element("strong", "", "0 selected");
+          count.dataset.boardMeetingSelectedCount = "";
+          const clear = element("button", "small-action", "Clear selection");
+          clear.type = "button";
+          clear.addEventListener("click", () => clearBoardMeetingSelection(list));
+          const removeSelected = element("button", "small-action small-action-danger", "Delete selected");
+          removeSelected.type = "button";
+          removeSelected.dataset.boardMeetingDeleteSelected = "";
+          removeSelected.addEventListener("click", () => void deleteSelectedBoardMeetings(list));
+          toolbar.append(count, clear, removeSelected);
+          list.append(toolbar);
+          selectAll.addEventListener("change", () => {
+            for (const card of list.querySelectorAll("[data-board-meeting-card]")) {
+              if (card.dataset.boardMeetingStatus === "live") continue;
+              const checkbox = card.querySelector("[data-board-meeting-checkbox]");
+              if (!checkbox) continue;
+              checkbox.checked = selectAll.checked;
+              checkbox.dispatchEvent(new Event("change"));
+            }
+          });
+          const topSelect = element("div", "board-meeting-list-toolbar");
+          topSelect.append(selectAllLabel);
+          list.append(topSelect);
+        }
         for (const meeting of meetings) list.append(renderBoardMeetingCard(meeting, administrator));
+        if (administrator) updateBoardMeetingSelectionToolbar(list);
       }
     } catch (error) {
       for (const list of lists) {

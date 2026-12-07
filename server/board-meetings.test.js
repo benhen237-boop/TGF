@@ -376,6 +376,176 @@ test("allows scheduled invitees to join only from 15 minutes early through 15 mi
   }), false);
 });
 
+test("permanent Board meeting deletion blocks a live meeting", async () => {
+  const sessionId = "bb77777d-4c1a-4a2d-b0e6-107b686c275d";
+  const account = {
+    id: "super-admin",
+    full_name: "Main administrator",
+    email: "",
+    role: "administrator",
+    is_frozen: false,
+    must_change_password: false,
+    account_status: "active",
+  };
+  const pool = {
+    async connect() {
+      return {
+        async query(sql) {
+          if (sql.includes("FROM tgf_live_sessions session") &&
+              sql.includes("JOIN tgf_board_meetings meeting")) {
+            return {
+              rows: [{
+                title: "Live meeting",
+                class_status: "live",
+                recording_status: "recording",
+                recording_url: "",
+                cloudinary_public_id: "",
+              }],
+            };
+          }
+          return { rows: [] };
+        },
+        release() {},
+      };
+    },
+  };
+  const response = await handleCollaborationRequest(
+    new Request(`https://example.test/api/admin/board-meetings/${sessionId}`, {
+      method: "DELETE",
+    }),
+    {
+      pool,
+      getAccountForSession: async () => account,
+      hasSameOrigin: () => true,
+      jsonResponse: (status, value) => Response.json(value, { status }),
+      safeLogFailure: () => {},
+    },
+  );
+  const body = await response.json();
+
+  assert.equal(response.status, 409);
+  assert.match(body.error, /still live/);
+});
+
+test("permanent Board meeting deletion removes only the ended meeting and audits its IDs", async () => {
+  const sessionId = "bb77777d-4c1a-4a2d-b0e6-107b686c275d";
+  const queries = [];
+  const account = {
+    id: "super-admin",
+    full_name: "Main administrator",
+    email: "",
+    role: "administrator",
+    is_frozen: false,
+    must_change_password: false,
+    account_status: "active",
+  };
+  const client = {
+    async query(sql, values) {
+      queries.push({ sql, values });
+      if (sql.includes("SELECT meeting.title, session.class_status")) {
+        return {
+          rows: [{
+            title: "Ended meeting",
+            class_status: "ended",
+            cloudinary_public_id: "",
+          }],
+        };
+      }
+      if (sql.includes("SELECT part.cloudinary_public_id")) return { rows: [] };
+      if (sql.includes("SELECT user_id FROM tgf_live_session_invites")) {
+        return { rows: [{ user_id: teacherId }] };
+      }
+      return { rows: [], rowCount: 1 };
+    },
+    release() {},
+  };
+  const pool = {
+    async connect() {
+      return client;
+    },
+    async query() {
+      return { rows: [] };
+    },
+  };
+  const response = await handleCollaborationRequest(
+    new Request(`https://example.test/api/admin/board-meetings/${sessionId}`, {
+      method: "DELETE",
+    }),
+    {
+      pool,
+      getAccountForSession: async () => account,
+      hasSameOrigin: () => true,
+      jsonResponse: (status, value) => Response.json(value, { status }),
+      safeLogFailure: () => {},
+    },
+  );
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.deleted, true);
+  assert.equal(body.title, "Ended meeting");
+  assert.ok(queries.some(({ sql }) => sql.includes("DELETE FROM tgf_live_sessions")));
+  const audit = queries.find(({ sql }) => sql.includes("INSERT INTO tgf_board_meeting_deletion_audit"));
+  assert.ok(audit);
+  assert.equal(audit.values[0], sessionId);
+  assert.equal(audit.values[1], "super-admin");
+});
+
+test("bulk Board meeting deletion validates IDs and processes one live item as a failure", async () => {
+  const sessionId = "bb77777d-4c1a-4a2d-b0e6-107b686c275d";
+  const account = {
+    id: "super-admin",
+    full_name: "Main administrator",
+    email: "",
+    role: "administrator",
+    is_frozen: false,
+    must_change_password: false,
+    account_status: "active",
+  };
+  const pool = {
+    async connect() {
+      return {
+        async query(sql) {
+          if (sql.includes("FROM tgf_live_sessions session") &&
+              sql.includes("JOIN tgf_board_meetings meeting")) {
+            return {
+              rows: [{
+                title: "Live meeting",
+                class_status: "live",
+                recording_status: "recording",
+                recording_url: "",
+                cloudinary_public_id: "",
+              }],
+            };
+          }
+          return { rows: [] };
+        },
+        release() {},
+      };
+    },
+  };
+  const response = await handleCollaborationRequest(
+    new Request("https://example.test/api/admin/board-meetings/bulk-delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids: [sessionId] }),
+    }),
+    {
+      pool,
+      getAccountForSession: async () => account,
+      hasSameOrigin: () => true,
+      jsonResponse: (status, value) => Response.json(value, { status }),
+      safeLogFailure: () => {},
+    },
+  );
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.deletedCount, 0);
+  assert.equal(body.results[0].deleted, false);
+  assert.match(body.results[0].reason, /still live/);
+});
+
 test("group deletion requires ending live sessions and deciding upcoming sessions", () => {
   assert.deepEqual(getGroupDeletionAction({
     liveSessionCount: 1,

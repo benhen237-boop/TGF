@@ -8986,6 +8986,47 @@
   min-height: 42px;
 }
 
+.board-meeting-card.is-selected {
+  border-color: var(--board-meeting-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--board-meeting-accent) 24%, transparent);
+}
+
+.board-meeting-card-select,
+.board-meeting-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+}
+
+.board-meeting-card-select input,
+.board-meeting-select-all input {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+}
+
+.board-meeting-selection-toolbar {
+  position: sticky;
+  z-index: 20;
+  bottom: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 0 0 12px;
+  border: 1px solid var(--admin-border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: var(--admin-surface);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 18%);
+}
+
+.board-meeting-selection-toolbar[hidden] {
+  display: none;
+}
+
 @media (max-width: 520px) {
   .board-meeting-card-heading {
     align-items: flex-start;

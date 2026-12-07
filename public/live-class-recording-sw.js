@@ -440,6 +440,11 @@ self.addEventListener("sync", (event) => {
 
 self.addEventListener("message", (event) => {
   const message = event.data;
+  if (message?.type === "clear-recording" &&
+      typeof message.sessionId === "string") {
+    event.waitUntil(clearSession(message.sessionId));
+    return;
+  }
   if (message?.type !== "retry-recording" ||
       typeof message.sessionId !== "string" ||
       message.sessionId.length > 80) return;

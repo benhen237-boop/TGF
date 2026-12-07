@@ -1822,7 +1822,11 @@ async function listRecordings(
       return {
         sessionId: row.id,
         classDate: String(row.class_date).slice(0, 10),
-        recordingStatus: partsReady ? "ready" : row.recording_status,
+        recordingStatus: partsReady
+          ? "ready"
+          : row.recording_status === "failed"
+            ? "failed-retry"
+            : row.recording_status,
         title: row.recording_title || `${row.programme_title} · ${String(row.class_date).slice(0, 10)}`,
         recordingError: recordingError
           ? account.role === "administrator"
@@ -2993,6 +2997,17 @@ async function listBoardMeetings(
   if (account.role !== "administrator" && account.role !== "teacher") {
     return services.jsonResponse(403, { error: "Board meeting access is required." });
   }
+  await services.pool.query(
+    `UPDATE tgf_live_sessions
+     SET recording_status = 'failed',
+         recording_error = 'Recording upload timed out.',
+         updated_at = NOW()
+     WHERE session_kind = 'board'
+       AND class_status = 'ended'
+       AND recording_status = 'uploading'
+       AND ended_at IS NOT NULL
+       AND ended_at <= NOW() - INTERVAL '1 hour'`,
+  );
   await expireBoardMeetings(services);
   const viewerId = isUuid(account.id) ? account.id : null;
   const result = await services.pool.query<{
@@ -3155,7 +3170,13 @@ async function listBoardMeetings(
         createdAt: row.created_at.toISOString(),
         invitees: Array.isArray(row.invitees) ? row.invitees : [],
         attendees: Array.isArray(row.attendees) ? row.attendees : [],
-        recordingStatus: partsReady ? "ready" : row.recording_status,
+        recordingStatus: partsReady
+          ? "ready"
+          : row.class_status === "ended" && row.recording_status === "pending"
+            ? "no recording"
+            : row.recording_status === "failed"
+              ? "failed - retry"
+              : row.recording_status,
         recordingTitle,
         recordingShared: row.recording_shared,
         durationSeconds: Number(row.recording_duration_seconds || 0),
@@ -3597,6 +3618,171 @@ async function moveBoardMeetingToTrash(
     movedToTrash: true,
     alreadyInTrash: !result.rowCount,
     message: "Meeting moved to Trash. Class, attendance and recording history are kept.",
+  });
+}
+
+async function permanentlyDeleteBoardMeeting(
+  sessionId: string,
+  account: CollaborationAccount,
+  services: CollaborationServices,
+): Promise<Response> {
+  if (account.role !== "administrator") {
+    return services.jsonResponse(403, { error: "Administrator access is required to permanently delete a Board meeting." });
+  }
+  const client = await services.pool.connect();
+  let recipients: string[] = [];
+  let title = "";
+  let transactionOpen = false;
+  try {
+    await client.query("BEGIN");
+    transactionOpen = true;
+    const locked = await client.query<{
+      title: string;
+      class_status: "scheduled" | "live" | "ended" | "cancelled";
+      cloudinary_public_id: string;
+    }>(
+      `SELECT meeting.title, session.class_status, session.cloudinary_public_id
+       FROM tgf_live_sessions session
+       JOIN tgf_board_meetings meeting ON meeting.session_id = session.id
+       WHERE session.id = $1 AND session.session_kind = 'board'
+       FOR UPDATE OF session, meeting`,
+      [sessionId],
+    );
+    const meeting = locked.rows[0];
+    if (!meeting) {
+      await client.query("ROLLBACK");
+      transactionOpen = false;
+      return services.jsonResponse(404, { error: "This Board meeting could not be found." });
+    }
+    if (meeting.class_status === "live") {
+      await client.query("ROLLBACK");
+      transactionOpen = false;
+      return services.jsonResponse(409, {
+        error: "This meeting is still live. End the meeting before permanently deleting it.",
+      });
+    }
+    title = meeting.title;
+
+    const recordingResult = await client.query<{ cloudinary_public_id: string }>(
+      `SELECT part.cloudinary_public_id
+       FROM tgf_live_recordings recording
+       JOIN tgf_live_recording_parts part ON part.recording_id = recording.id
+       WHERE recording.session_id = $1
+         AND part.cloudinary_public_id <> ''`,
+      [sessionId],
+    );
+    const publicIds = new Set<string>();
+    if (meeting.cloudinary_public_id) publicIds.add(meeting.cloudinary_public_id);
+    for (const part of recordingResult.rows) {
+      if (part.cloudinary_public_id) publicIds.add(part.cloudinary_public_id);
+    }
+    if (publicIds.size) {
+      try {
+        const deleted = await recordingStorage.deleteAssets([...publicIds]);
+        if (deleted?.skippedPublicIds?.length) {
+          await client.query("ROLLBACK");
+          transactionOpen = false;
+          return services.jsonResponse(502, {
+            error: "The recording asset could not be verified and deleted. The meeting was kept.",
+          });
+        }
+      } catch (error) {
+        services.safeLogFailure("board-meeting-permanent-delete-cloudinary", error);
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        return services.jsonResponse(502, {
+          error: "The recording asset could not be deleted. The meeting was kept.",
+        });
+      }
+    }
+
+    const invitees = await client.query<{ user_id: string }>(
+      "SELECT user_id FROM tgf_live_session_invites WHERE session_id = $1",
+      [sessionId],
+    );
+    recipients = invitees.rows.map((row) => row.user_id);
+
+    await client.query(
+      `DELETE FROM tgf_notifications
+       WHERE data ->> 'liveSessionId' = $1
+          OR (notification_type IN ('board-meeting-invitation', 'recording-ready', 'recording-failed')
+              AND data ->> 'sessionId' = $1)`,
+      [sessionId],
+    );
+    await client.query(
+      `INSERT INTO tgf_board_meeting_deletion_audit (session_id, deleted_by_id)
+       VALUES ($1, $2)`,
+      [
+        sessionId,
+        isUuid(account.id) ? account.id : "super-admin",
+      ],
+    );
+    await client.query("DELETE FROM tgf_live_sessions WHERE id = $1", [sessionId]);
+    await client.query("COMMIT");
+    transactionOpen = false;
+  } catch (error) {
+    if (transactionOpen) await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+
+  const eventRecipients = new Set(recipients);
+  eventRecipients.add("administrator");
+  await Promise.all([...eventRecipients].map((recipient) =>
+    publishCollaborationEvent(services.pool, recipient, "notification", sessionId)));
+  return services.jsonResponse(200, {
+    deleted: true,
+    sessionId,
+    title,
+  });
+}
+
+async function bulkPermanentlyDeleteBoardMeetings(
+  request: Request,
+  account: CollaborationAccount,
+  services: CollaborationServices,
+): Promise<Response> {
+  if (account.role !== "administrator") {
+    return services.jsonResponse(403, { error: "Administrator access is required to delete Board meetings." });
+  }
+  const body = await readJson(request);
+  const ids = Array.isArray(body.ids) ? body.ids : [];
+  if (!ids.length) {
+    return services.jsonResponse(400, { error: "Select at least one Board meeting." });
+  }
+  if (ids.length > 50) {
+    return services.jsonResponse(400, { error: "Delete no more than 50 Board meetings at once." });
+  }
+  const uniqueIds = [...new Set(ids)].filter((id) => typeof id === "string");
+  if (uniqueIds.length !== ids.length || uniqueIds.some((id) => !isUuid(id))) {
+    return services.jsonResponse(400, { error: "Every selected meeting ID must be valid." });
+  }
+
+  const results = [];
+  for (const sessionId of uniqueIds) {
+    try {
+      const response = await permanentlyDeleteBoardMeeting(sessionId, account, services);
+      const body = await response.json();
+      results.push(response.ok
+        ? { sessionId, deleted: true, title: body.title || "" }
+        : { sessionId, deleted: false, reason: body.error || "The meeting could not be deleted." });
+    } catch (error) {
+      services.safeLogFailure("board-meeting-bulk-delete-item", error);
+      results.push({
+        sessionId,
+        deleted: false,
+        reason: "The meeting could not be deleted.",
+      });
+    }
+  }
+  const deletedCount = results.filter((result) => result.deleted).length;
+  return services.jsonResponse(200, {
+    deletedCount,
+    message: deletedCount
+      ? `Deleted ${deletedCount} meeting${deletedCount === 1 ? "" : "s"}.`
+      : "No meetings were deleted.",
+    results,
   });
 }
 
@@ -6728,7 +6914,11 @@ export async function handleCollaborationRequest(
 ): Promise<Response | null> {
   const { pathname } = new URL(request.url);
   const segments = pathname.split("/").filter(Boolean);
-  if (segments[0] !== "api" || segments[1] !== "collaboration") return null;
+  const isBoardMeetingAdminRoute = segments[0] === "api" &&
+    segments[1] === "admin" &&
+    segments[2] === "board-meetings";
+  if (segments[0] !== "api" ||
+      (segments[1] !== "collaboration" && !isBoardMeetingAdminRoute)) return null;
 
   if ((request.method === "POST" || request.method === "PUT") &&
       !services.hasSameOrigin(request)) {
@@ -6867,6 +7057,21 @@ export async function handleCollaborationRequest(
     }
     if (pathname === "/api/collaboration/board-meetings" && request.method === "POST") {
       return await createBoardMeeting(request, account, services);
+    }
+    if (pathname === "/api/admin/board-meetings/bulk-delete" && request.method === "POST") {
+      if (!services.hasSameOrigin(request)) {
+        return services.jsonResponse(403, { error: "This request must come from the TGFVP website." });
+      }
+      return await bulkPermanentlyDeleteBoardMeetings(request, account, services);
+    }
+    if (segments.length === 4 &&
+        segments.slice(0, 3).join("/") === "api/admin/board-meetings" &&
+        request.method === "DELETE") {
+      if (!services.hasSameOrigin(request)) {
+        return services.jsonResponse(403, { error: "This request must come from the TGFVP website." });
+      }
+      if (!isUuid(segments[3])) return services.jsonResponse(404, { error: "This meeting was not found." });
+      return await permanentlyDeleteBoardMeeting(segments[3], account, services);
     }
     if (segments.length === 4 &&
         segments.slice(0, 3).join("/") === "api/collaboration/board-meetings" &&
