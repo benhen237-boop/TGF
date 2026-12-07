@@ -592,6 +592,12 @@ async function loadAdminTrash() {
           "admin-location-subtitle",
           `Permanent deletion: ${dateFormatter.format(new Date(item.permanentDeleteAt))}`,
         ));
+      } else if (item.entityType === "board-meeting") {
+        details.append(makeTag(
+          "p",
+          "admin-location-subtitle",
+          "Class attendance and recording history are kept if this meeting entry is permanently deleted.",
+        ));
       } else {
         details.append(makeTag("p", "admin-location-subtitle", "This record can be restored from trash."));
         if (item.entityType === "programme" &&
@@ -615,6 +621,8 @@ async function loadAdminTrash() {
                 ? `/api/admin/course-timetables/${encodeURIComponent(item.id)}/restore`
                 : item.entityType === "class-recording"
                   ? `/api/admin/trash/recordings/${encodeURIComponent(item.id)}/restore`
+                  : item.entityType === "board-meeting"
+                    ? `/api/admin/trash/${encodeURIComponent(item.id)}/restore?entityType=board-meeting`
                   : `/api/admin/trash/${encodeURIComponent(item.id)}/restore`;
             await requestJson(restoreUrl, { method: "POST" });
             if (item.entityType === "class-recording") {
@@ -624,6 +632,9 @@ async function loadAdminTrash() {
             if (item.entityType === "weekly-timetable") {
               const refreshTimetables = document.querySelector('[data-collab-refresh="timetable"]');
               if (refreshTimetables) refreshTimetables.click();
+            }
+            if (item.entityType === "board-meeting") {
+              document.querySelector('[data-collab-refresh="board-meetings"]')?.click();
             }
             await loadAdminTrash();
             setMessage(trashMessage, `${item.title} was restored.`);
@@ -638,6 +649,8 @@ async function loadAdminTrash() {
       purge.addEventListener("click", async () => {
         const impact = item.entityType === "programme"
           ? ` This course has ${item.learnerCount || 0} learner record(s) and ${item.paymentCount || 0} payment record(s) that must be preserved.`
+          : item.entityType === "board-meeting"
+            ? " The class, attendance, and recording history will be preserved."
           : "";
         if (!(await window.tgfDialogs.confirm(`Permanently delete "${item.title}" from trash? This cannot be undone.${impact}`))) return;
         try {
@@ -651,6 +664,9 @@ async function loadAdminTrash() {
           if (item.entityType === "programme") await loadProgrammes();
           if (item.entityType === "weekly-timetable") {
             document.querySelector('[data-collab-refresh="timetable"]')?.click();
+          }
+          if (item.entityType === "board-meeting") {
+            document.querySelector('[data-collab-refresh="board-meetings"]')?.click();
           }
           await loadAdminTrash();
           setMessage(trashMessage, `${item.title} was permanently deleted.`);

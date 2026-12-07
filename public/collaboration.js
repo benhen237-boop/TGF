@@ -1587,10 +1587,12 @@
         });
         await loadRecordings();
         showRecordingNotice(result.message || "Entry moved to Trash.");
-      } catch {
+      } catch (error) {
         setRecordingCardNotice(
           card,
-          "We couldn't move this entry to Trash right now. Please try again or contact the admin.",
+          error instanceof Error
+            ? error.message
+            : "We couldn't move this entry to Trash right now. Please try again or contact the admin.",
         );
         deleteButton.disabled = false;
       }
@@ -2091,6 +2093,18 @@
     }, 45_000);
   }
 
+  function setBoardMeetingCardStatus(card, message, isError = false) {
+    let status = card.querySelector("[data-board-meeting-status]");
+    if (!status) {
+      status = element("p", "admin-message");
+      status.dataset.boardMeetingStatus = "";
+      status.setAttribute("role", "status");
+      status.setAttribute("aria-live", "polite");
+      card.append(status);
+    }
+    setStatus(status, message, isError);
+  }
+
   async function loadBoardMeetingTeachers() {
     if (state.account?.role !== "administrator" || boardMeetingTeachersLoaded) return;
     const result = await request("/api/collaboration/board-meeting-teachers", { cache: "no-store" });
@@ -2144,11 +2158,37 @@
           });
           await loadBoardMeetings();
         } catch (error) {
-          setStatus(card.querySelector("[data-board-meeting-status]"), error.message, true);
+          setBoardMeetingCardStatus(card, error.message, true);
           cancel.disabled = false;
         }
       });
       card.append(cancel);
+    }
+    if (administrator) {
+      const deleteMeeting = element("button", "small-action small-action-danger", "Move meeting to Trash");
+      deleteMeeting.type = "button";
+      deleteMeeting.addEventListener("click", async () => {
+        const effect = meeting.classStatus === "live"
+          ? " This will end the live meeting and keep its recording."
+          : meeting.classStatus === "scheduled"
+            ? " This will cancel the scheduled meeting and notify invitees."
+            : "";
+        if (!(await window.tgfDialogs.confirm(
+          `Move "${meeting.title}" to Trash?${effect} You can restore it from Admin > Trash.`,
+        ))) return;
+        deleteMeeting.disabled = true;
+        try {
+          await request(`/api/collaboration/board-meetings/${encodeURIComponent(meeting.sessionId)}`, {
+            method: "DELETE",
+            body: JSON.stringify({}),
+          });
+          await loadBoardMeetings();
+        } catch (error) {
+          setBoardMeetingCardStatus(card, error.message, true);
+          deleteMeeting.disabled = false;
+        }
+      });
+      card.append(deleteMeeting);
     }
 
     const invitees = element("p", "admin-location-subtitle",
@@ -2202,7 +2242,7 @@
             });
             await loadBoardMeetings();
           } catch (error) {
-            setStatus(card.querySelector("[data-board-meeting-status]"), error.message, true);
+            setBoardMeetingCardStatus(card, error.message, true);
             rename.disabled = false;
           }
         });
@@ -2218,7 +2258,7 @@
             });
             await loadBoardMeetings();
           } catch (error) {
-            setStatus(card.querySelector("[data-board-meeting-status]"), error.message, true);
+            setBoardMeetingCardStatus(card, error.message, true);
             moveToTrash.disabled = false;
           }
         });
@@ -2277,7 +2317,7 @@
           (input) => input.value,
         );
         if (!inviteeIds.length) {
-          setStatus(card.querySelector("[data-board-meeting-status]"), "Select at least one invited teacher.", true);
+          setBoardMeetingCardStatus(card, "Select at least one invited teacher.", true);
           return;
         }
         save.disabled = true;
@@ -2293,7 +2333,7 @@
           });
           await loadBoardMeetings();
         } catch (error) {
-          setStatus(card.querySelector("[data-board-meeting-status]"), error.message, true);
+          setBoardMeetingCardStatus(card, error.message, true);
           save.disabled = false;
         }
       });
@@ -2318,7 +2358,7 @@
           (input) => input.value,
         );
         if (!inviteeIds.length) {
-          setStatus(card.querySelector("[data-board-meeting-status]"), "Choose at least one new teacher.", true);
+          setBoardMeetingCardStatus(card, "Choose at least one new teacher.", true);
           return;
         }
         addInvitees.disabled = true;
@@ -2328,9 +2368,9 @@
             { method: "POST", body: JSON.stringify({ inviteeIds }) },
           );
           await loadBoardMeetings();
-          setStatus(card.querySelector("[data-board-meeting-status]"), result.message || "Invitations sent.");
+          setBoardMeetingCardStatus(card, result.message || "Invitations sent.");
         } catch (error) {
-          setStatus(card.querySelector("[data-board-meeting-status]"), error.message, true);
+          setBoardMeetingCardStatus(card, error.message, true);
           addInvitees.disabled = false;
         }
       });

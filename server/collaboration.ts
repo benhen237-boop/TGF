@@ -125,6 +125,8 @@ async function isBoardMeetingInvitee(
   const result = await services.pool.query(
     `SELECT 1
      FROM tgf_live_session_invites invite
+     JOIN tgf_board_meetings meeting ON meeting.session_id = invite.session_id
+       AND meeting.deleted_at IS NULL
      JOIN tgf_users teacher ON teacher.id = invite.user_id
        AND teacher.role = 'teacher' AND teacher.account_status = 'active'
        AND teacher.is_frozen = FALSE AND teacher.must_change_password = FALSE
@@ -3099,7 +3101,7 @@ async function listBoardMeetings(
      LEFT JOIN tgf_board_meeting_schedule schedule ON schedule.session_id = session.id
      LEFT JOIN tgf_users host ON host.id = session.host_user_id
      LEFT JOIN tgf_live_recordings recording ON recording.session_id = session.id
-     WHERE session.session_kind = 'board'
+     WHERE session.session_kind = 'board' AND meeting.deleted_at IS NULL
        AND (
          $2::text = 'administrator' OR
          EXISTS (
@@ -3403,6 +3405,7 @@ async function updateBoardMeeting(
       `SELECT session.host_user_id, session.class_status, session.ended_at
        FROM tgf_live_sessions session
        JOIN tgf_board_meetings board ON board.session_id = session.id
+         AND board.deleted_at IS NULL
        WHERE session.id = $1 AND session.session_kind = 'board'
        FOR UPDATE OF session, board`,
       [sessionId],
@@ -3552,6 +3555,51 @@ async function updateBoardMeeting(
   });
 }
 
+async function moveBoardMeetingToTrash(
+  sessionId: string,
+  account: CollaborationAccount,
+  services: CollaborationServices,
+): Promise<Response> {
+  if (account.role !== "administrator") {
+    return services.jsonResponse(403, { error: "Administrator access is required to delete a Board meeting." });
+  }
+  const current = await services.pool.query<{
+    class_status: "scheduled" | "live" | "ended" | "cancelled";
+    deleted_at: Date | null;
+  }>(
+    `SELECT session.class_status, meeting.deleted_at
+     FROM tgf_live_sessions session
+     JOIN tgf_board_meetings meeting ON meeting.session_id = session.id
+     WHERE session.id = $1 AND session.session_kind = 'board'`,
+    [sessionId],
+  );
+  const meeting = current.rows[0];
+  if (!meeting) return services.jsonResponse(404, { error: "This Board meeting could not be found." });
+  if (meeting.deleted_at) {
+    return services.jsonResponse(200, { movedToTrash: true, alreadyInTrash: true });
+  }
+
+  const transition = meeting.class_status === "live"
+    ? await endLiveSession(sessionId, account, services, true)
+    : meeting.class_status === "scheduled"
+      ? await cancelLiveSession(sessionId, account, services, true)
+      : null;
+  if (transition && !transition.ok) return transition;
+
+  const result = await services.pool.query(
+    `UPDATE tgf_board_meetings
+     SET deleted_at = NOW(), deleted_by = $2, updated_at = NOW()
+     WHERE session_id = $1 AND deleted_at IS NULL
+     RETURNING session_id`,
+    [sessionId, isUuid(account.id) ? account.id : null],
+  );
+  return services.jsonResponse(200, {
+    movedToTrash: true,
+    alreadyInTrash: !result.rowCount,
+    message: "Meeting moved to Trash. Class, attendance and recording history are kept.",
+  });
+}
+
 async function addBoardMeetingInvitees(
   request: Request,
   sessionId: string,
@@ -3593,6 +3641,7 @@ async function addBoardMeetingInvitees(
                 AS recording_shared
        FROM tgf_live_sessions session
        JOIN tgf_board_meetings meeting ON meeting.session_id = session.id
+         AND meeting.deleted_at IS NULL
        LEFT JOIN tgf_board_meeting_schedule schedule ON schedule.session_id = session.id
        WHERE session.id = $1 AND session.session_kind = 'board'
        FOR UPDATE OF session, meeting`,
@@ -3725,6 +3774,7 @@ async function shareBoardMeetingRecording(
       `SELECT session.host_user_id, meeting.title, session.recording_status
        FROM tgf_live_sessions session
        JOIN tgf_board_meetings meeting ON meeting.session_id = session.id
+         AND meeting.deleted_at IS NULL
        WHERE session.id = $1 AND session.session_kind = 'board'
        FOR UPDATE OF session, meeting`,
       [sessionId],
@@ -4015,6 +4065,7 @@ async function joinInstantSession(
        AND host.role = 'administrator' AND host.account_status = 'active'
        AND host.is_frozen = FALSE
      LEFT JOIN tgf_board_meetings board ON board.session_id = session.id
+       AND board.deleted_at IS NULL
      WHERE session.id = $1 AND session.timetable_slot_id IS NULL
        AND (
          (session.session_kind = 'course' AND programme.id IS NOT NULL AND teacher.id IS NOT NULL)
@@ -4399,6 +4450,7 @@ async function endLiveSession(
   sessionId: string,
   account: CollaborationAccount,
   services: CollaborationServices,
+  allowAnyAdministrator = false,
 ): Promise<Response> {
   if (account.role !== "teacher" && account.role !== "administrator") {
     return services.jsonResponse(403, { error: "Only the meeting administrator or assigned tutor can end this class." });
@@ -4445,11 +4497,12 @@ async function endLiveSession(
       return services.jsonResponse(404, { error: "This live class is unavailable." });
     }
     const allowedHost = session.session_kind === "board"
-      ? canManageBoardMeeting({
-        role: account.role,
-        userId: account.id,
-        hostUserId: session.host_user_id,
-      })
+      ? account.role === "administrator" &&
+        (allowAnyAdministrator || canManageBoardMeeting({
+          role: account.role,
+          userId: account.id,
+          hostUserId: session.host_user_id,
+        }))
       : account.role === "teacher" && session.teacher_id === account.id &&
         session.teacher_is_assigned;
     if (!allowedHost) {
@@ -4503,7 +4556,7 @@ async function endLiveSession(
        WHERE id = $1 AND class_status = 'live'
          AND (
            (session_kind = 'board' AND $2::text = 'administrator'
-             AND (host_user_id = $3 OR host_user_id IS NULL))
+               AND ($4::boolean OR host_user_id = $3 OR host_user_id IS NULL))
            OR (session_kind = 'course' AND $2::text = 'teacher' AND teacher_id = $3
              AND EXISTS (
                SELECT 1 FROM tgf_programme_teachers assigned
@@ -4511,7 +4564,7 @@ async function endLiveSession(
                  AND assigned.programme_id = tgf_live_sessions.programme_id
              ))
          )`,
-      [sessionId, account.role, isUuid(account.id) ? account.id : null],
+      [sessionId, account.role, isUuid(account.id) ? account.id : null, allowAnyAdministrator],
     );
     await client.query(
       `UPDATE tgf_live_session_attendance
@@ -4554,6 +4607,7 @@ async function cancelLiveSession(
   sessionId: string,
   account: CollaborationAccount,
   services: CollaborationServices,
+  allowAnyAdministrator = false,
 ): Promise<Response> {
   if (account.role !== "teacher" && account.role !== "administrator") {
     return services.jsonResponse(403, { error: "Only the assigned tutor or an administrator can cancel this class." });
@@ -4592,11 +4646,12 @@ async function cancelLiveSession(
       return services.jsonResponse(404, { error: "This live class is unavailable." });
     }
     const canCancel = session.session_kind === "board"
-      ? canManageBoardMeeting({
-        role: account.role,
-        userId: account.id,
-        hostUserId: session.host_user_id,
-      })
+      ? account.role === "administrator" &&
+        (allowAnyAdministrator || canManageBoardMeeting({
+          role: account.role,
+          userId: account.id,
+          hostUserId: session.host_user_id,
+        }))
       : account.role === "administrator" ||
         (account.role === "teacher" && session.teacher_id === account.id &&
           session.teacher_is_assigned);
@@ -4643,7 +4698,7 @@ async function cancelLiveSession(
            updated_at = NOW()
        WHERE id = $1 AND (
          (session_kind = 'board' AND $2::text = 'administrator'
-           AND (host_user_id = $3 OR host_user_id IS NULL)) OR
+           AND ($4::boolean OR host_user_id = $3 OR host_user_id IS NULL)) OR
          (session_kind = 'course' AND $2::text = 'administrator') OR
          (session_kind = 'course' AND $2::text = 'teacher' AND teacher_id = $3
            AND EXISTS (
@@ -4652,7 +4707,7 @@ async function cancelLiveSession(
                AND assigned.programme_id = tgf_live_sessions.programme_id
            ))
        )`,
-      [sessionId, account.role, isUuid(account.id) ? account.id : null],
+      [sessionId, account.role, isUuid(account.id) ? account.id : null, allowAnyAdministrator],
     );
     await client.query(
       `UPDATE tgf_live_session_attendance
@@ -6818,6 +6873,15 @@ export async function handleCollaborationRequest(
         request.method === "PUT") {
       if (!isUuid(segments[3])) return services.jsonResponse(404, { error: "This meeting was not found." });
       return await updateBoardMeeting(request, segments[3], account, services);
+    }
+    if (segments.length === 4 &&
+        segments.slice(0, 3).join("/") === "api/collaboration/board-meetings" &&
+        request.method === "DELETE") {
+      if (!services.hasSameOrigin(request)) {
+        return services.jsonResponse(403, { error: "This request must come from the TGFVP website." });
+      }
+      if (!isUuid(segments[3])) return services.jsonResponse(404, { error: "This meeting was not found." });
+      return await moveBoardMeetingToTrash(segments[3], account, services);
     }
     if (pathname === "/api/collaboration/board-meeting-teachers" && request.method === "GET") {
       return await listBoardMeetingTeachers(account, services);

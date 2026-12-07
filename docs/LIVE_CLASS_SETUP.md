@@ -35,6 +35,10 @@ administrator opens the room during the join window, the meeting and browser
 recording start automatically. Once recording processing finishes, the private
 recording is shared with invitees and the administrator; playback still requires
 an authenticated, authorized account.
+Administrators can move Board meetings to Trash; scheduled meetings are
+cancelled and live meetings are ended first. Restoring a trashed meeting restores
+its history entry, while permanently deleting that entry keeps attendance and
+recording history.
 
 Set `STUN_URL` to a public STUN service to help peers discover reachable
 addresses. For mobile, cellular, and restrictive networks, configure a TURN

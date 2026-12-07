@@ -70,7 +70,7 @@ test("live meeting failures return a friendly reference and log technical detail
 test("admin moves a failed recording without touching its video to Trash", async () => {
   const statements = [];
   const account = {
-    id: "admin-id",
+    id: "super-admin",
     full_name: "Admin",
     email: "admin@example.test",
     role: "administrator",
@@ -79,9 +79,10 @@ test("admin moves a failed recording without touching its video to Trash", async
     account_status: "active",
   };
   const pool = {
-    async query(sql) {
+    async query(sql, values) {
       statements.push(sql);
       if (sql.includes("SET recording_deleted_at = NOW()")) {
+        assert.equal(values[1], null);
         return { rows: [{ id: sessionId, recording_status: "failed" }], rowCount: 1 };
       }
       if (sql.includes("SELECT teacher_id, programme_id")) {

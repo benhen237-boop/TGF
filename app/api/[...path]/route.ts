@@ -821,6 +821,16 @@ async function listAdminTrash(): Promise<Response> {
          WHERE programme.deleted_at IS NOT NULL
          UNION ALL
          SELECT session.id,
+                meeting.title || ' · ' || to_char(session.class_date, 'Mon DD, YYYY'),
+                meeting.deleted_at, session.class_status::text,
+                COALESCE(host.full_name, 'Administrator'), 'board-meeting'::text,
+                NULL::timestamptz, 0::int, 0::int
+         FROM tgf_board_meetings meeting
+         JOIN tgf_live_sessions session ON session.id = meeting.session_id
+         LEFT JOIN tgf_users host ON host.id = session.host_user_id
+         WHERE meeting.deleted_at IS NOT NULL
+         UNION ALL
+         SELECT session.id,
                 COALESCE(meeting.title, programme.title, 'Board meeting') ||
                   ' · ' || to_char(session.class_date, 'Mon DD, YYYY'),
                 session.recording_deleted_at, 'ready'::text,
@@ -847,6 +857,8 @@ async function listAdminTrash(): Promise<Response> {
             ? "Weekly timetable"
             : row.entity_type === "class-recording"
               ? "Class recording video"
+              : row.entity_type === "board-meeting"
+                ? "Board meeting"
               : row.approval_status === "approved" ? "Approved timetable" : "Timetable",
         teacherName: row.teacher_name || "Unknown teacher",
         deletedAt: row.deleted_at,
@@ -916,8 +928,22 @@ async function restoreAdminCourseTimetable(timetableId: string): Promise<Respons
   }
 }
 
-async function restoreAdminTrashItem(itemId: string): Promise<Response> {
+async function restoreAdminTrashItem(
+  itemId: string,
+  entityType = "live-class",
+): Promise<Response> {
   try {
+    if (entityType === "board-meeting") {
+      const restored = await pool.query<{ title: string }>(
+        `UPDATE tgf_board_meetings
+         SET deleted_at = NULL, deleted_by = NULL, updated_at = NOW()
+         WHERE session_id = $1 AND deleted_at IS NOT NULL
+         RETURNING title`,
+        [itemId],
+      );
+      if (!restored.rowCount) return jsonResponse(404, { error: "This meeting is no longer in trash." });
+      return jsonResponse(200, { restored: true, title: restored.rows[0].title });
+    }
     const current = await pool.query<{ id: string; title: string }>(
       `SELECT id, title FROM tgf_live_classes WHERE id = $1 AND deleted_at IS NOT NULL FOR UPDATE`,
       [itemId],
@@ -1025,6 +1051,42 @@ async function deleteAdminTrashItem(
         await purgeRelatedRecordings("programme", itemId, administratorId);
         await client.query("DELETE FROM tgf_programmes WHERE id = $1", [itemId]);
       }
+    } else if (entityType === "board-meeting") {
+      const current = await client.query<{
+        title: string;
+        class_status: string;
+      }>(
+        `SELECT meeting.title, session.class_status
+         FROM tgf_board_meetings meeting
+         JOIN tgf_live_sessions session ON session.id = meeting.session_id
+         WHERE meeting.session_id = $1 AND meeting.deleted_at IS NOT NULL
+         FOR UPDATE OF meeting, session`,
+        [itemId],
+      );
+      const meeting = current.rows[0];
+      if (meeting && !["ended", "cancelled"].includes(meeting.class_status)) {
+        await client.query("ROLLBACK");
+        transactionOpen = false;
+        return jsonResponse(409, { error: "A live or scheduled meeting cannot be permanently deleted." });
+      }
+      title = meeting?.title || null;
+      if (title) {
+        await client.query(
+          `UPDATE tgf_live_sessions
+           SET recording_title = COALESCE(NULLIF(recording_title, ''), $2::text),
+               updated_at = NOW()
+           WHERE id = $1`,
+          [itemId, title],
+        );
+        await client.query(
+          "DELETE FROM tgf_board_meeting_schedule WHERE session_id = $1",
+          [itemId],
+        );
+        await client.query(
+          "DELETE FROM tgf_board_meetings WHERE session_id = $1 AND deleted_at IS NOT NULL",
+          [itemId],
+        );
+      }
     } else {
       await client.query("ROLLBACK");
       transactionOpen = false;
@@ -1070,12 +1132,17 @@ async function emptyAdminTrash(administratorId: string): Promise<Response> {
          SELECT programme.id, 'programme'::text
          FROM tgf_programmes programme
          WHERE programme.deleted_at IS NOT NULL
+         UNION ALL
+         SELECT meeting.session_id, 'board-meeting'::text
+         FROM tgf_board_meetings meeting
+         WHERE meeting.deleted_at IS NOT NULL
        ) trash
        ORDER BY CASE entity_type
          WHEN 'class-recording' THEN 0
-         WHEN 'weekly-timetable' THEN 1
-         WHEN 'live-class' THEN 2
-         ELSE 3
+         WHEN 'board-meeting' THEN 1
+         WHEN 'weekly-timetable' THEN 2
+         WHEN 'live-class' THEN 3
+         ELSE 4
        END, id`,
     );
     const results: Array<{ id: string; entityType: string; deleted: boolean; message?: string }> = [];
@@ -10737,7 +10804,10 @@ async function handleRequest(request: Request): Promise<Response> {
     if (!hasSameOrigin(request)) {
       return jsonResponse(403, { error: "This request must come from the TGFVP website." });
     }
-    return restoreAdminTrashItem(segments[3]);
+    return restoreAdminTrashItem(
+      segments[3],
+      new URL(request.url).searchParams.get("entityType") || "live-class",
+    );
   }
 
   if (segments.length === 4 && segments.slice(0, 3).join("/") === "api/admin/trash") {

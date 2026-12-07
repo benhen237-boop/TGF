@@ -4,6 +4,7 @@ import {
 } from "./recording-storage.js";
 
 const EXPIRED_RECORDING_BATCH_SIZE = 50;
+const UUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
 export function isRecordingCleanupCandidate({
   ended,
@@ -29,6 +30,9 @@ export function isRecordingCleanupCandidate({
 }
 
 export async function moveRecordingToTrash(pool, sessionId, administratorId) {
+  const deletedBy = typeof administratorId === "string" && UUID_PATTERN.test(administratorId)
+    ? administratorId
+    : null;
   const result = await pool.query(
     `UPDATE tgf_live_sessions session
      SET recording_deleted_at = NOW(), recording_deleted_by = $2,
@@ -42,7 +46,7 @@ export async function moveRecordingToTrash(pool, sessionId, administratorId) {
        AND (session.ended_at IS NOT NULL OR session.recording_status = 'failed')
        AND session.recording_status <> 'recording'
      RETURNING session.id, session.recording_status`,
-    [sessionId, administratorId],
+    [sessionId, deletedBy],
   );
   return result.rows[0] || null;
 }

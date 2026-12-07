@@ -118,6 +118,125 @@ test("the super administrator can open a board meeting without binding a non-UUI
   assert.equal(body.isHost, true);
 });
 
+test("the super administrator can move an ended Board meeting to Trash", async () => {
+  const sessionId = "bb77777d-4c1a-4a2d-b0e6-107b686c275d";
+  const statements = [];
+  const account = {
+    id: "super-admin",
+    full_name: "Main administrator",
+    email: "",
+    role: "administrator",
+    is_frozen: false,
+    must_change_password: false,
+    account_status: "active",
+  };
+  const pool = {
+    async query(sql, values) {
+      statements.push({ sql, values });
+      if (sql.includes("SELECT session.class_status, meeting.deleted_at")) {
+        return { rows: [{ class_status: "ended", deleted_at: null }] };
+      }
+      if (sql.includes("UPDATE tgf_board_meetings")) {
+        assert.equal(values[1], null);
+        return { rows: [{ session_id: sessionId }], rowCount: 1 };
+      }
+      throw new Error(`Unexpected pool query: ${sql}`);
+    },
+  };
+  const response = await handleCollaborationRequest(
+    new Request(`https://example.test/api/collaboration/board-meetings/${sessionId}`, {
+      method: "DELETE",
+    }),
+    {
+      pool,
+      getAccountForSession: async () => account,
+      hasSameOrigin: () => true,
+      jsonResponse: (status, value) => Response.json(value, { status }),
+      safeLogFailure: () => {},
+    },
+  );
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.movedToTrash, true);
+  assert.ok(statements.some(({ sql }) => sql.includes("UPDATE tgf_board_meetings")));
+});
+
+test("an administrator ends a live meeting before moving it to Trash", async () => {
+  const sessionId = "bb77777d-4c1a-4a2d-b0e6-107b686c275d";
+  const otherHostId = "33333333-3333-4333-8333-333333333333";
+  const account = {
+    id: "super-admin",
+    full_name: "Main administrator",
+    email: "",
+    role: "administrator",
+    is_frozen: false,
+    must_change_password: false,
+    account_status: "active",
+  };
+  const sessionStatements = [];
+  const pool = {
+    async query(sql, values) {
+      if (sql.includes("SELECT session.class_status, meeting.deleted_at")) {
+        return { rows: [{ class_status: "live", deleted_at: null }] };
+      }
+      if (sql.includes("UPDATE tgf_board_meetings")) {
+        assert.equal(values[1], null);
+        return { rows: [{ session_id: sessionId }], rowCount: 1 };
+      }
+      return { rows: [] };
+    },
+    async connect() {
+      return {
+        async query(sql, values) {
+          sessionStatements.push({ sql, values });
+          if (sql.includes("SELECT session.session_kind, session.teacher_id")) {
+            return {
+              rows: [{
+                session_kind: "board",
+                teacher_id: null,
+                teacher_is_assigned: false,
+                host_user_id: otherHostId,
+                ended_at: null,
+                class_status: "live",
+                programme_id: null,
+                room_name: `board-${sessionId}`,
+                egress_id: "",
+                recording_status: "recording",
+                recording_provider: "browser",
+              }],
+            };
+          }
+          if (sql.includes("SELECT user_id FROM tgf_live_session_invites")) {
+            return { rows: [{ user_id: teacherId }] };
+          }
+          return { rows: [] };
+        },
+        release() {},
+      };
+    },
+  };
+  const response = await handleCollaborationRequest(
+    new Request(`https://example.test/api/collaboration/board-meetings/${sessionId}`, {
+      method: "DELETE",
+    }),
+    {
+      pool,
+      getAccountForSession: async () => account,
+      hasSameOrigin: () => true,
+      jsonResponse: (status, value) => Response.json(value, { status }),
+      safeLogFailure: () => {},
+    },
+  );
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.movedToTrash, true);
+  const endStatement = sessionStatements.find(({ sql }) => sql.includes("SET ended_at = NOW()"));
+  assert.ok(endStatement);
+  assert.equal(endStatement.values[3], true);
+});
+
 test("an invited teacher can send Board meeting chat before the administrator joins", async () => {
   const sessionId = "bb77777d-4c1a-4a2d-b0e6-107b686c275d";
   const serverNow = new Date();
