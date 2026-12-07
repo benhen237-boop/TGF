@@ -264,7 +264,11 @@ function showDashboard() {
   loginPanel.hidden = true;
   dashboardPanel.hidden = false;
   signOutButton.hidden = false;
-  setDashboardView("overview");
+  const requestedView = new URLSearchParams(window.location.search).get("view");
+  const requestedViewButton = [...adminSidebarNav.querySelectorAll("[data-admin-view]")]
+    .find((button) => button.dataset.adminView === requestedView);
+  if (requestedViewButton instanceof HTMLButtonElement) requestedViewButton.click();
+  else setDashboardView("overview");
   window.dispatchEvent(new Event("tgf-account-authenticated"));
 }
 

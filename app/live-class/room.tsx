@@ -25,7 +25,7 @@ type ConnectionStatus =
   | "reconnecting"
   | "failed"
   | "waiting";
-type DashboardRole = "teacher" | "learner";
+type DashboardRole = "teacher" | "learner" | "administrator";
 type DashboardIconName = "home" | "play" | "calendar" | "book" | "wallet" | "check" | "profile" | "message" | "document";
 
 interface DashboardLink {
@@ -60,6 +60,32 @@ const learnerLinks: DashboardLink[] = [
   { label: "Messages", href: "/student#student-messages", icon: "message" },
 ];
 
+const adminLinks: DashboardLink[] = [
+  { label: "Overview", href: "/admin?view=overview", icon: "home" },
+  { label: "Pending Accounts", href: "/admin?view=pending-accounts", icon: "check" },
+  { label: "Enrollment approvals", href: "/admin?view=enrollments", icon: "check" },
+  { label: "Payments & receipts", href: "/admin?view=payments", icon: "wallet" },
+  { label: "Learning materials review", href: "/admin?view=materials", icon: "book" },
+  { label: "Weekly timetable approvals", href: "/admin?view=weekly-timetables", icon: "calendar" },
+  { label: "General Classes", href: "/admin?view=general-classes", icon: "play" },
+  { label: "Board meetings", href: "/admin?view=board-meetings", icon: "calendar" },
+  { label: "Teacher profiles", href: "/admin?view=teacher-profiles", icon: "profile" },
+  { label: "Messages", href: "/admin?view=messages", icon: "message" },
+  { label: "Weekly attendance", href: "/admin?view=attendance", icon: "check" },
+  { label: "Trash", href: "/admin?view=trash", icon: "document" },
+  { label: "Locations", href: "/admin?view=locations", icon: "calendar" },
+  { label: "Board profiles", href: "/admin?view=board", icon: "profile" },
+  { label: "Courses and modules", href: "/admin?view=learning", icon: "book" },
+  { label: "Students", href: "/admin?view=students", icon: "profile" },
+  { label: "All members", href: "/admin?view=accounts", icon: "profile" },
+  { label: "Flyer and intake", href: "/admin?view=website", icon: "document" },
+  { label: "Corporate content", href: "/admin?view=corporate-content", icon: "document" },
+  { label: "Website submissions", href: "/admin?view=public-submissions", icon: "document" },
+  { label: "Team portal", href: "/portal", icon: "profile" },
+  { label: "Teacher studio", href: "/teacher", icon: "profile" },
+  { label: "Public website", href: "/", icon: "home" },
+];
+
 function DashboardIcon({ name }: { name: DashboardIconName }) {
   return (
     <svg className="student-nav-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -78,14 +104,21 @@ function DashboardIcon({ name }: { name: DashboardIconName }) {
 
 function DashboardSidebar({ role }: { role: DashboardRole }) {
   const isTeacher = role === "teacher";
-  const links = isTeacher ? teacherLinks : learnerLinks;
+  const isLearner = role === "learner";
+  const links = isTeacher ? teacherLinks : isLearner ? learnerLinks : adminLinks;
+  const label = isTeacher
+    ? "Teacher studio navigation"
+    : isLearner
+      ? "Student learning space navigation"
+      : "Admin dashboard navigation";
+  const title = isTeacher ? "Teacher studio" : isLearner ? "Learning space" : "Admin dashboard";
 
   return (
     <aside
       className="student-sidebar livekit-dashboard-sidebar"
-      aria-label={isTeacher ? "Teacher studio navigation" : "Student learning space navigation"}
+      aria-label={label}
     >
-      <p className="micro-label">{isTeacher ? "Teacher studio" : "Learning space"}</p>
+      <p className="micro-label">{title}</p>
       <nav>
         {links.map((link) => (
           <a
@@ -1502,10 +1535,8 @@ export default function LiveClassRoom() {
     : info.viewerId || chatSenderIdRef.current;
 
   return (
-    <div className={`livekit-dashboard-shell${info.role === "administrator" ? " is-host" : ""}`}>
-      {(isTeacher || info.role === "learner") && (
-        <DashboardSidebar role={isTeacher ? "teacher" : "learner"} />
-      )}
+    <div className="livekit-dashboard-shell">
+      <DashboardSidebar role={info.role} />
       <section className={`${styles.room} livekit-room`}>
       <header className={`${styles.header} livekit-header`}>
         <div className={styles.headerCopy}>

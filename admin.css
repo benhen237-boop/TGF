@@ -7340,10 +7340,6 @@
   margin: 0 auto;
 }
 
-.livekit-dashboard-shell.is-host {
-  grid-template-columns: minmax(0, 1fr);
-}
-
 .livekit-dashboard-shell .livekit-room {
   width: 100%;
   min-width: 0;
