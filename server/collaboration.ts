@@ -552,7 +552,7 @@ function errorResponse(
     stack: redactSensitiveText(stack),
   });
   return services.jsonResponse(503, {
-    error: `${fallback} Reference: ${referenceCode}.`,
+    error: `${fallback} (Reference: ${referenceCode})`,
     referenceCode,
   });
 }
@@ -2200,7 +2200,7 @@ async function previewRecordingCleanup(
   const missingConfiguration = recordingStorage.getMissingConfiguration();
   if (missingConfiguration.length > 0) {
     return services.jsonResponse(503, {
-      error: "Recording storage is temporarily unavailable.",
+      error: "We couldn't prepare recording cleanup right now. Please try again in a moment.",
       dryRun: true,
       deleted: 0,
     });
@@ -4020,7 +4020,7 @@ async function joinInstantSession(
          (session.session_kind = 'course' AND programme.id IS NOT NULL AND teacher.id IS NOT NULL)
          OR (session.session_kind = 'board' AND board.session_id IS NOT NULL)
        )`,
-    [sessionId, account.id],
+    [sessionId, isUuid(account.id) ? account.id : null],
   );
   const session = result.rows[0];
   if (!session) return services.jsonResponse(404, { error: "This live class is unavailable." });
@@ -6362,7 +6362,9 @@ async function servePeerAttachment(
   const cloudName = process.env.CLOUDINARY_CLOUD_NAME || "";
   const apiKey = process.env.CLOUDINARY_API_KEY || "";
   if (!cloudName || !apiKey || !process.env.CLOUDINARY_API_SECRET) {
-    return services.jsonResponse(503, { error: "Private message storage is not configured." });
+    return services.jsonResponse(503, {
+      error: "File attachments are temporarily unavailable. Please try again in a moment.",
+    });
   }
   const timestamp = String(Math.floor(Date.now() / 1000));
   const parameters = {
@@ -6978,9 +6980,12 @@ export async function handleCollaborationRequest(
     return null;
   } catch (error) {
     const liveClassRequest = segments[2] === "live-sessions" || segments[2] === "sessions";
-    const fallback = liveClassRequest
-      ? "The classroom service is temporarily unavailable. Retry once; if the issue continues, ask an administrator to check database migrations and recording storage configuration."
-      : "The collaboration service is temporarily unavailable. Retry once; if the issue continues, contact an administrator.";
+    const openingLiveMeeting = segments[2] === "live-sessions" && segments[4] === "join";
+    const fallback = openingLiveMeeting
+      ? "We couldn't open this meeting. Please try again in a moment."
+      : liveClassRequest
+        ? "We couldn't complete this live-class request. Please try again in a moment."
+        : "We couldn't complete that request. Please try again in a moment.";
     const isRecordingRoute = segments[2] === "recordings" ||
       (segments[2] === "sessions" &&
         ["recording-signature", "recording-range", "recording-complete", "recording-failed", "recording-parts", "video"]
@@ -6999,8 +7004,8 @@ export async function handleCollaborationRequest(
     if (isRecordingRoute && ["42703", "42P01", "42704"].includes(databaseErrorCode)) {
       logBrowserRecordingFailure(`${request.method} ${segments[4] || "recordings"} schema check`, error);
       return services.jsonResponse(503, {
-        error: "The recording database schema is out of date. Apply the pending database migrations to the production PostgreSQL database, then retry.",
-        code: "recording_schema_out_of_date",
+        error: "We couldn't save the recording right now. Please try again in a moment.",
+        code: "RECORDING_UNAVAILABLE",
       });
     }
     if (segments[2] === "sessions" &&

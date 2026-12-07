@@ -23,11 +23,11 @@ function createCollaborationServices(pool, account) {
   };
 }
 
-test("unexpected collaboration failures return a reference and log server-side details", async () => {
+test("live meeting failures return a friendly reference and log technical details server-side", async () => {
   const originalConsoleError = console.error;
   const logEntries = [];
   const account = {
-    id: "admin-id",
+    id: "super-admin",
     full_name: "Admin",
     email: "admin@example.test",
     role: "administrator",
@@ -45,14 +45,18 @@ test("unexpected collaboration failures return a reference and log server-side d
       },
     }, account);
     const response = await handleCollaborationRequest(
-      new Request("https://example.test/api/collaboration/board-meetings"),
+      new Request(`https://example.test/api/collaboration/live-sessions/${sessionId}/join`, {
+        method: "POST",
+      }),
       services,
     );
     const body = await response.json();
 
     assert.equal(response.status, 503);
     assert.match(body.referenceCode, /^[A-F0-9]{8}$/);
-    assert.match(body.error, new RegExp(body.referenceCode));
+    assert.match(body.error, /^We couldn't open this meeting\. Please try again in a moment\./);
+    assert.match(body.error, new RegExp(`\\(Reference: ${body.referenceCode}\\)`));
+    assert.doesNotMatch(body.error, /database|storage|migration/i);
     assert.doesNotMatch(body.error, /Database unavailable|secret|db\.example/);
     assert.match(logEntries[0][0], new RegExp(body.referenceCode));
     assert.match(logEntries[0][1].message, /Database unavailable/);

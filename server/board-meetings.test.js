@@ -8,6 +8,7 @@ import {
   normalizeBoardMeetingSchedule,
   normalizeBoardMeetingInvitees,
 } from "./board-meetings.js";
+import { handleCollaborationRequest } from "./collaboration.ts";
 
 const hostId = "22222222-2222-4222-8222-222222222222";
 const teacherId = "11111111-1111-4111-8111-111111111111";
@@ -52,6 +53,69 @@ test("only the owning administrator can manage a board meeting", () => {
   assert.equal(canManageBoardMeeting({ role: "administrator", userId: hostId, hostUserId: hostId }), true);
   assert.equal(canManageBoardMeeting({ role: "administrator", userId: teacherId, hostUserId: hostId }), false);
   assert.equal(canManageBoardMeeting({ role: "teacher", userId: teacherId, hostUserId: hostId }), false);
+});
+
+test("the super administrator can open a board meeting without binding a non-UUID attendance ID", async () => {
+  const sessionId = "bb77777d-4c1a-4a2d-b0e6-107b686c275d";
+  const serverNow = new Date();
+  const session = {
+    room_name: `board-${sessionId}`,
+    session_kind: "board",
+    programme_id: null,
+    programme_title: "Board meeting",
+    teacher_id: null,
+    host_user_id: null,
+    teacher_name: "Administrator",
+    started_at: null,
+    ended_at: null,
+    class_status: "scheduled",
+    recording_status: "pending",
+    microphone_allowed: false,
+    max_end_at: null,
+    scheduled_start_at: new Date(serverNow.getTime() - 60_000),
+    duration_minutes: 60,
+    server_now: serverNow,
+  };
+  const account = {
+    id: "super-admin",
+    full_name: "Main administrator",
+    email: "",
+    role: "administrator",
+    is_frozen: false,
+    must_change_password: false,
+    account_status: "active",
+  };
+  const pool = {
+    async query(sql, values) {
+      if (sql.includes("attendance.user_id = $2")) {
+        if (values[1] !== null) {
+          const error = new Error('invalid input syntax for type uuid: "super-admin"');
+          error.code = "22P02";
+          throw error;
+        }
+        return { rows: [session] };
+      }
+      return { rows: [] };
+    },
+  };
+  const services = {
+    pool,
+    getAccountForSession: async () => account,
+    hasSameOrigin: () => true,
+    jsonResponse: (status, value) => Response.json(value, { status }),
+    safeLogFailure: () => {},
+  };
+  const response = await handleCollaborationRequest(
+    new Request(`https://example.test/api/collaboration/live-sessions/${sessionId}/join`, {
+      method: "POST",
+    }),
+    services,
+  );
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.sessionKind, "board");
+  assert.equal(body.isHost, true);
 });
 
 test("normalizes schedule input as Cameroon time and validates future times", () => {
