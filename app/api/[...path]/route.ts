@@ -4,6 +4,7 @@ import { after } from "next/server";
 import { Pool } from "pg";
 import type { PoolClient } from "pg";
 import { normalizePostgresConnectionString } from "../../../server/database-connection.js";
+import { resolvePendingReceiptsForManualInstallment } from "../../../server/admin-payment-recording.js";
 import { validateLocation } from "../../../server/location-validation.js";
 import {
   generateTemporaryPassword,
@@ -4616,9 +4617,8 @@ async function recordAdminPayment(request: Request, enrollmentId: string, admini
       const enrollment = await client.query<{
         total_fee: string;
         plan_version_id: string;
-        enrolled_at: Date;
       }>(
-        `SELECT version.total_fee::text, version.id AS plan_version_id, e.enrolled_at
+        `SELECT version.total_fee::text, version.id AS plan_version_id
          FROM tgf_enrollments e
          JOIN tgf_programme_payment_plan_versions version
            ON version.id = e.payment_plan_version_id
@@ -4631,32 +4631,22 @@ async function recordAdminPayment(request: Request, enrollmentId: string, admini
         return jsonResponse(404, { error: "An approved enrollment was not found." });
       }
 
-      const totals = await client.query<{ approved: string; pending: string }>(
+      const totals = await client.query<{ approved: string }>(
         `SELECT
            (COALESCE(SUM(amount) FILTER (WHERE status = 'approved'), 0) +
             COALESCE((SELECT SUM(amount) FROM tgf_admin_recorded_payments
-              WHERE enrollment_id = $1), 0))::text AS approved,
-           COALESCE(SUM(amount) FILTER (WHERE status = 'pending'), 0)::text AS pending
+              WHERE enrollment_id = $1), 0))::text AS approved
          FROM tgf_payment_submissions
          WHERE enrollment_id = $1`,
         [enrollmentId],
       );
-      if (Number(totals.rows[0].pending) > 0) {
-        await client.query("ROLLBACK");
-        return jsonResponse(409, {
-          error: "Review the pending student payment before recording another installment.",
-        });
-      }
       const schedule = await client.query<{
         sequence_number: number;
         amount: string;
         payment_category: string;
         label: string;
-        due_days_after_enrollment: number | null;
-        window_start_date: string | null;
       }>(
-        `SELECT sequence_number, amount::text, payment_category, label,
-                due_days_after_enrollment, window_start_date::text
+        `SELECT sequence_number, amount::text, payment_category, label
          FROM tgf_programme_payment_plan_version_installments
          WHERE plan_version_id = $1
          ORDER BY sequence_number`,
@@ -4681,19 +4671,15 @@ async function recordAdminPayment(request: Request, enrollmentId: string, admini
           error: "Choose the next unpaid payment category and its exact scheduled amount.",
         });
       }
-      const paymentOpensDate = selectedInstallment.due_days_after_enrollment === null
-        ? selectedInstallment.window_start_date
-        : getEnrollmentDueDate(
-            enrollment.rows[0].enrolled_at,
-            selectedInstallment.due_days_after_enrollment,
-          );
-      if (!paymentOpensDate) {
+      const pendingReceiptResolution = await resolvePendingReceiptsForManualInstallment(
+        client,
+        enrollmentId,
+        sequenceNumber,
+        databaseActorId(administratorId),
+      );
+      if (pendingReceiptResolution.error) {
         await client.query("ROLLBACK");
-        return jsonResponse(503, { error: "The scheduled payment due date could not be calculated." });
-      }
-      if (paymentOpensDate && getCurrentDateInDouala() < paymentOpensDate) {
-        await client.query("ROLLBACK");
-        return jsonResponse(409, { error: `This scheduled payment is not available until ${paymentOpensDate}.` });
+        return jsonResponse(409, { error: pendingReceiptResolution.error });
       }
 
       await client.query(

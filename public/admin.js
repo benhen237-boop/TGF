@@ -2797,7 +2797,13 @@ function renderPaymentManagement() {
       };
     });
     const nextPayment = paymentOptions.find((installment) => installment.amountDue > 0);
-    const paymentPending = Number(record.amountPending) > 0;
+    const hasPendingReceiptForInstallment = (sequenceNumber) =>
+      record.payments.some((payment) =>
+        payment.paymentType !== "manual" &&
+        payment.status === "pending" &&
+        Number(payment.installmentSequenceNumber) === sequenceNumber);
+    const hasPendingReceiptForNextPayment = Boolean(nextPayment) &&
+      hasPendingReceiptForInstallment(nextPayment.sequenceNumber);
     const nextPaymentAvailableDate = nextPayment
       ? getInstallmentAvailableDate(nextPayment)
       : "";
@@ -2841,7 +2847,7 @@ function renderPaymentManagement() {
         const windowExpired = Boolean(windowEnd) && currentDoualaDate() > windowEnd;
         const statusText = installment.amountDue === 0
           ? "Paid"
-          : paymentPending
+          : hasPendingReceiptForInstallment(installment.sequenceNumber)
             ? "Awaiting verification"
             : installment.sequenceNumber === nextPayment?.sequenceNumber
               ? windowNotOpen
@@ -2977,8 +2983,7 @@ function renderPaymentManagement() {
           option.dataset.amount = String(installment.amountDue);
           option.dataset.paymentCategory = installment.paymentCategory || "installment";
           option.dataset.windowStartDate = installment.windowStartDate || "";
-          option.disabled = paymentPending ||
-            installment.amountDue === 0 ||
+          option.disabled = installment.amountDue === 0 ||
             installment.sequenceNumber !== nextPayment.sequenceNumber ||
             (Boolean(availableDate) && currentDoualaDate() < availableDate);
           categoryInput.append(option);
@@ -2993,15 +2998,18 @@ function renderPaymentManagement() {
           amountInput.value = selected?.dataset.amount || "";
         });
         recordForm.append(categoryLabel, amountLabel);
-        if (paymentPending || nextPaymentWindowNotOpen) {
+        if (hasPendingReceiptForNextPayment) {
           recordForm.append(makeTag(
             "p",
             "admin-field-hint",
-            paymentPending
-              ? "Review the pending student receipt before recording another payment."
-              : `This scheduled payment is available from ${formatDoualaPaymentDate(nextPaymentAvailableDate)}.`,
+            "A pending receipt for this installment will be declined automatically when you record the manual payment.",
           ));
-          categoryInput.disabled = paymentPending || nextPaymentWindowNotOpen;
+        } else if (nextPaymentWindowNotOpen) {
+          recordForm.append(makeTag(
+            "p",
+            "admin-field-hint",
+            `Scheduled payments open ${formatDoualaPaymentDate(nextPaymentAvailableDate)}. You can still record a payment received in person.`,
+          ));
         }
         const methodLabel = makeTag("label", "", "Payment method");
         const methodInput = document.createElement("select");
@@ -3026,7 +3034,6 @@ function renderPaymentManagement() {
         referenceLabel.append(referenceInput);
         const submit = makeTag("button", "small-action", "Record payment");
         submit.type = "submit";
-        submit.disabled = paymentPending || nextPaymentWindowNotOpen;
         recordForm.append(methodLabel, referenceLabel, submit);
         recordForm.addEventListener("submit", async (event) => {
           event.preventDefault();
