@@ -96,6 +96,19 @@ const paymentReceiptList = document.querySelector("#payment-receipt-list");
 const paymentReceiptCount = document.querySelector("#payment-receipt-count");
 const paymentReceiptStatusFilter = document.querySelector("#payment-receipt-status-filter");
 const paymentRecordCount = document.querySelector("#payment-record-count");
+const paymentSelectAll = document.querySelector("#payment-select-all");
+const paymentSelectionBar = document.querySelector("#payment-selection-bar");
+const paymentSelectionCount = document.querySelector("#payment-selection-count");
+const paymentDeleteDialog = document.querySelector("#payment-delete-dialog");
+const paymentDeleteForm = document.querySelector("#payment-delete-form");
+const paymentDeleteItems = document.querySelector("#payment-delete-items");
+const mobileMoneyList = document.querySelector("#mobile-money-list");
+const mobileMoneyMessage = document.querySelector("#mobile-money-message");
+const mobileMoneyForm = document.querySelector("#mobile-money-form");
+const mobileMoneyFormMessage = document.querySelector("#mobile-money-form-message");
+const salaryTeacherList = document.querySelector("#teacher-salary-teacher-list");
+const salaryDetail = document.querySelector("#teacher-salary-detail");
+const salaryMessage = document.querySelector("#teacher-salary-message");
 const rejectionReasonDialog = document.querySelector("#rejection-reason-dialog");
 const rejectionReasonForm = document.querySelector("#rejection-reason-form");
 const rejectionReasonTemplate = document.querySelector("#rejection-reason-template");
@@ -178,6 +191,13 @@ let weeklyLessonRepairs = [];
 let adminTimetables = [];
 let adminTeacherProfiles = [];
 let paymentRecords = [];
+const paymentSelection = new Set();
+let pendingPaymentDeletion = [];
+let mobileMoneyAccounts = [];
+let salaryTeachers = [];
+let salaryPayments = [];
+let selectedSalaryTeacherId = "";
+let salaryRefreshTimer = 0;
 const viewedPaymentEvidence = new Set();
 let accountBeingRejected = null;
 let finishRejectionReason = null;
@@ -315,6 +335,17 @@ function setDashboardView(viewName) {
   if (viewName === "overview") void loadAdminOverview();
   if (viewName === "enrollments") void loadEnrollments();
   if (viewName === "payments") void loadPayments();
+  if (viewName === "payments") void loadMobileMoneyAccounts();
+  if (viewName === "teacher-salary") {
+    void loadTeacherSalaries();
+    if (!salaryRefreshTimer) {
+      salaryRefreshTimer = window.setInterval(() => {
+        const active = dashboardPanel.querySelector("[data-admin-view-panel]:not([hidden])");
+        if (active?.dataset.adminViewPanel === "teacher-salary" &&
+            document.visibilityState === "visible") void loadTeacherSalaries();
+      }, 15000);
+    }
+  }
   if (viewName === "materials") void loadLearningMaterials();
   if (viewName === "learning") void loadProgrammes();
   if (viewName === "timetables") void loadAdminTimetables();
@@ -338,6 +369,10 @@ function refreshVisibleAdminView() {
       break;
     case "payments":
       void loadPayments();
+      void loadMobileMoneyAccounts();
+      break;
+    case "teacher-salary":
+      void loadTeacherSalaries();
       break;
     case "materials":
       void loadLearningMaterials();
@@ -377,6 +412,13 @@ function refreshVisibleAdminView() {
 }
 
 window.addEventListener("tgf:refresh-after-idle", refreshVisibleAdminView);
+window.addEventListener("tgf:collaboration-event", (event) => {
+  const active = dashboardPanel.querySelector("[data-admin-view-panel]:not([hidden])");
+  if (event.detail?.type === "notification" &&
+      active?.dataset.adminViewPanel === "teacher-salary") {
+    void loadTeacherSalaries();
+  }
+});
 
 function renderAdminOverview(overview) {
   for (const [key, element] of Object.entries(overviewStats)) {
@@ -2661,6 +2703,114 @@ function getInstallmentAvailableDate(installment) {
   return `${values.year}-${values.month}-${values.day}`;
 }
 
+function getPaymentSelectionKey(id, kind) {
+  return `${kind}:${id}`;
+}
+
+function getPaymentSelectionItems() {
+  return [...paymentSelection].map((key) => {
+    const [kind, id] = key.split(":");
+    for (const record of paymentRecords) {
+      const payment = record.payments.find((entry) =>
+        entry.id === id && (entry.paymentType === "manual" ? "manual" : "receipt") === kind);
+      if (payment) return { id, kind, record, payment };
+    }
+    return { id, kind, record: null, payment: null };
+  });
+}
+
+function updatePaymentSelectionUi() {
+  const allPayments = paymentRecords.flatMap((record) => record.payments);
+  const allKeys = allPayments.map((payment) => getPaymentSelectionKey(
+    payment.id,
+    payment.paymentType === "manual" ? "manual" : "receipt",
+  ));
+  paymentSelectionBar.hidden = paymentSelection.size === 0;
+  paymentSelectionCount.textContent = `${paymentSelection.size} selected`;
+  paymentSelectAll.checked = allKeys.length > 0 && allKeys.every((key) => paymentSelection.has(key));
+  paymentSelectAll.indeterminate = !paymentSelectAll.checked &&
+    allKeys.some((key) => paymentSelection.has(key));
+  for (const checkbox of document.querySelectorAll("[data-payment-selection-key]")) {
+    checkbox.checked = paymentSelection.has(checkbox.dataset.paymentSelectionKey);
+  }
+}
+
+function createPaymentSelectionControl(record, payment) {
+  const kind = payment.paymentType === "manual" ? "manual" : "receipt";
+  const key = getPaymentSelectionKey(payment.id, kind);
+  const label = makeTag("label", "payment-selection-checkbox");
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.checked = paymentSelection.has(key);
+  checkbox.dataset.paymentSelectionKey = key;
+  checkbox.setAttribute("aria-label", `Select ${record.fullName} payment of XAF ${new Intl.NumberFormat("en-CM").format(payment.amount)}`);
+  checkbox.addEventListener("change", () => {
+    if (checkbox.checked) paymentSelection.add(key);
+    else paymentSelection.delete(key);
+    updatePaymentSelectionUi();
+  });
+  label.append(checkbox, document.createTextNode("Select"));
+  return label;
+}
+
+function createPaymentDeleteButton(record, payment) {
+  const remove = makeTag("button", "small-action small-action-danger", "Delete");
+  remove.type = "button";
+  remove.addEventListener("click", () => {
+    const kind = payment.paymentType === "manual" ? "manual" : "receipt";
+    void confirmPaymentDeletion([{
+      id: payment.id,
+      kind,
+      record,
+      payment,
+    }]);
+  });
+  return remove;
+}
+
+async function confirmPaymentDeletion(items) {
+  pendingPaymentDeletion = items;
+  paymentDeleteItems.replaceChildren();
+  for (const item of items) {
+    const label = item.record && item.payment
+      ? `${item.record.fullName} · ${item.record.programmeTitle} · XAF ${new Intl.NumberFormat("en-CM").format(item.payment.amount)}`
+      : `Payment record ${item.id}`;
+    paymentDeleteItems.append(makeTag("li", "", label));
+  }
+  document.querySelector("#payment-delete-count").textContent =
+    `${items.length} record${items.length === 1 ? "" : "s"} selected.`;
+  if (!paymentDeleteDialog.open) paymentDeleteDialog.showModal();
+}
+
+async function deleteSelectedPayments() {
+  const confirmButton = document.querySelector("#confirm-delete-payments");
+  confirmButton.disabled = true;
+  try {
+    const result = await requestJson("/api/admin/payments/delete", {
+      method: "POST",
+      body: JSON.stringify({
+        items: pendingPaymentDeletion.map(({ id, kind }) => ({ id, kind })),
+      }),
+    });
+    for (const item of result.items) {
+      if (item.status === "deleted") {
+        paymentSelection.delete(getPaymentSelectionKey(item.id, item.kind));
+      }
+    }
+    paymentDeleteDialog.close();
+    await loadPayments();
+    const detail = result.failedCount
+      ? `Deleted ${result.deletedCount} payment record${result.deletedCount === 1 ? "" : "s"}; ${result.failedCount} failed and remain selected.`
+      : `Deleted ${result.deletedCount} payment record${result.deletedCount === 1 ? "" : "s"}.`;
+    setMessage(paymentsMessage, detail, result.failedCount > 0);
+    pendingPaymentDeletion = [];
+  } catch (error) {
+    setMessage(paymentsMessage, error.message, true);
+  } finally {
+    confirmButton.disabled = false;
+  }
+}
+
 function renderPaymentManagement() {
   const search = paymentSearch.value.trim().toLowerCase();
   const status = paymentStatusFilter.value;
@@ -2709,6 +2859,7 @@ function renderPaymentManagement() {
         ),
       );
       const actions = makeTag("div", "admin-user-controls");
+      actions.append(createPaymentSelectionControl(record, payment));
       const statusTag = makeTag(
         "span",
         payment.status === "approved" ? "visibility-badge" : "visibility-badge is-hidden",
@@ -2719,6 +2870,7 @@ function renderPaymentManagement() {
       if (payment.status === "pending" && viewedPaymentEvidence.has(payment.id)) {
         appendPaymentReviewButtons(actions, record, payment);
       }
+      actions.append(createPaymentDeleteButton(record, payment));
       card.append(details, actions);
       paymentReceiptList.append(card);
     }
@@ -2930,7 +3082,9 @@ function renderPaymentManagement() {
             (payment.rejectionReason ? ` · Reference: ${payment.rejectionReason}` : ""),
         ));
       }
-      entry.append(paymentDetails);
+      entry.append(createPaymentSelectionControl(record, payment), paymentDetails);
+      const deleteButton = createPaymentDeleteButton(record, payment);
+      entry.append(deleteButton);
       if (!manualPayment) {
         const actions = makeTag("div", "admin-user-controls");
         addPaymentEvidenceLink(entry, record, payment, actions);
@@ -3070,6 +3224,7 @@ function renderPaymentManagement() {
     card.append(detailSections);
     paymentsList.append(card);
   }
+  updatePaymentSelectionUi();
 }
 
 function addPaymentEvidenceLink(parent, record, payment, actions) {
@@ -3199,6 +3354,314 @@ async function loadPayments() {
   } catch (error) {
     setMessage(paymentsMessage, error.message, true);
     paymentsList.replaceChildren(makeTag("p", "admin-empty", "Payment records could not be loaded."));
+  }
+}
+
+function resetMobileMoneyForm() {
+  mobileMoneyForm.reset();
+  mobileMoneyForm.elements.id.value = "";
+  mobileMoneyForm.elements.providerChoice.value = "Orange Money";
+  mobileMoneyForm.elements.providerName.required = false;
+  mobileMoneyForm.elements.providerName.hidden = true;
+  mobileMoneyForm.elements.isActive.checked = true;
+  mobileMoneyForm.elements.sortOrder.value = "0";
+  mobileMoneyForm.hidden = true;
+  setMessage(mobileMoneyFormMessage, "");
+}
+
+function openMobileMoneyForm(account = null) {
+  mobileMoneyForm.reset();
+  mobileMoneyForm.hidden = false;
+  mobileMoneyForm.elements.id.value = account?.id || "";
+  const knownProvider = ["Orange Money", "MTN Mobile Money"].includes(account?.providerName);
+  mobileMoneyForm.elements.providerChoice.value = knownProvider
+    ? account.providerName
+    : account
+      ? "custom"
+      : "Orange Money";
+  mobileMoneyForm.elements.providerName.value = knownProvider ? "" : account?.providerName || "";
+  mobileMoneyForm.elements.providerName.hidden = knownProvider || !account;
+  mobileMoneyForm.elements.providerName.required = !knownProvider && Boolean(account);
+  mobileMoneyForm.elements.accountHolderName.value = account?.accountHolderName || "";
+  mobileMoneyForm.elements.phone.value = account?.phone || "";
+  mobileMoneyForm.elements.sortOrder.value = String(account?.sortOrder ?? 0);
+  mobileMoneyForm.elements.isActive.checked = account?.isActive ?? true;
+  setMessage(mobileMoneyFormMessage, "");
+  mobileMoneyForm.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function renderMobileMoneyAccounts() {
+  mobileMoneyList.replaceChildren();
+  if (!mobileMoneyAccounts.length) {
+    mobileMoneyList.append(makeTag("p", "admin-empty", "No mobile money numbers have been added."));
+    return;
+  }
+  for (const account of mobileMoneyAccounts) {
+    const row = makeTag("article", "mobile-money-admin-card");
+    const details = makeTag("div", "mobile-money-admin-details");
+    details.append(
+      makeTag("h4", "", account.providerName),
+      makeTag("p", "admin-location-subtitle", account.accountHolderName),
+      makeTag("p", "admin-location-subtitle", account.phone),
+      makeTag("span", account.isActive ? "visibility-badge" : "visibility-badge is-hidden",
+        account.isActive ? "Active" : "Inactive"),
+    );
+    const controls = makeTag("div", "admin-user-controls");
+    const edit = makeTag("button", "small-action", "Edit");
+    edit.type = "button";
+    edit.addEventListener("click", () => openMobileMoneyForm(account));
+    const toggle = makeTag("button", "small-action", account.isActive ? "Deactivate" : "Activate");
+    toggle.type = "button";
+    toggle.addEventListener("click", async () => {
+      toggle.disabled = true;
+      try {
+        await requestJson(`/api/admin/mobile-money/${encodeURIComponent(account.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ ...account, isActive: !account.isActive }),
+        });
+        await loadMobileMoneyAccounts();
+      } catch (error) {
+        setMessage(mobileMoneyMessage, error.message, true);
+        toggle.disabled = false;
+      }
+    });
+    const remove = makeTag("button", "small-action small-action-danger", "Delete");
+    remove.type = "button";
+    remove.addEventListener("click", async () => {
+      if (!(await window.tgfDialogs.confirm(
+        `Delete the ${account.providerName} payment number ending ${account.phone.slice(-4)}? Students will no longer see it.`,
+      ))) return;
+      remove.disabled = true;
+      try {
+        await requestJson(`/api/admin/mobile-money/${encodeURIComponent(account.id)}`, {
+          method: "DELETE",
+        });
+        await loadMobileMoneyAccounts();
+      } catch (error) {
+        setMessage(mobileMoneyMessage, error.message, true);
+        remove.disabled = false;
+      }
+    });
+    controls.append(edit, toggle, remove);
+    row.append(details, controls);
+    mobileMoneyList.append(row);
+  }
+}
+
+async function loadMobileMoneyAccounts() {
+  try {
+    const result = await requestJson("/api/admin/mobile-money");
+    mobileMoneyAccounts = result.items;
+    renderMobileMoneyAccounts();
+    setMessage(mobileMoneyMessage, "");
+  } catch (error) {
+    setMessage(mobileMoneyMessage, error.message, true);
+    mobileMoneyList.replaceChildren(makeTag("p", "admin-empty", "Payment numbers could not be loaded."));
+  }
+}
+
+function formatSalaryPeriod(value) {
+  const date = new Date(`${String(value).slice(0, 7)}-01T12:00:00+01:00`);
+  return new Intl.DateTimeFormat("en-CM", {
+    month: "long",
+    year: "numeric",
+    timeZone: "Africa/Douala",
+  }).format(date);
+}
+
+function renderTeacherSalaryManagement() {
+  salaryTeacherList.replaceChildren();
+  if (!salaryTeachers.length) {
+    salaryTeacherList.append(makeTag("p", "admin-empty", "No teachers are available."));
+    salaryDetail.replaceChildren();
+    return;
+  }
+  if (!salaryTeachers.some((teacher) => teacher.id === selectedSalaryTeacherId)) {
+    selectedSalaryTeacherId = salaryTeachers[0].id;
+  }
+  for (const teacher of salaryTeachers) {
+    const button = makeTag("button", "teacher-salary-teacher");
+    button.type = "button";
+    button.classList.toggle("is-selected", teacher.id === selectedSalaryTeacherId);
+    button.setAttribute("aria-pressed", String(teacher.id === selectedSalaryTeacherId));
+    const latest = teacher.lastPaymentDate
+      ? `Last payment: XAF ${new Intl.NumberFormat("en-CM").format(teacher.lastPaymentAmount)} · ${new Intl.DateTimeFormat("en-CM", { dateStyle: "medium" }).format(new Date(teacher.lastPaymentDate))}`
+      : "No salary payment recorded";
+    button.append(
+      makeTag("strong", "", teacher.fullName),
+      makeTag("span", "", teacher.email),
+      makeTag("small", "", `Status: ${teacher.isFrozen ? "Suspended" : teacher.accountStatus || "Unknown"}`),
+      makeTag("small", "", latest),
+    );
+    button.addEventListener("click", () => {
+      selectedSalaryTeacherId = teacher.id;
+      renderTeacherSalaryManagement();
+    });
+    salaryTeacherList.append(button);
+  }
+  const teacher = salaryTeachers.find((item) => item.id === selectedSalaryTeacherId);
+  const history = salaryPayments.filter((payment) => payment.teacherId === selectedSalaryTeacherId);
+  salaryDetail.replaceChildren();
+  salaryDetail.append(makeTag("h3", "", `${teacher.fullName} · Salary history`));
+  const form = makeTag("form", "admin-form teacher-salary-form");
+  const amountLabel = makeTag("label", "", "Amount (XAF)");
+  const amount = document.createElement("input");
+  amount.type = "text";
+  amount.name = "amount";
+  amount.inputMode = "numeric";
+  amount.autocomplete = "off";
+  amount.placeholder = "50,000";
+  amount.required = true;
+  amountLabel.append(amount);
+  const periodLabel = makeTag("label", "", "Pay period / month");
+  const period = document.createElement("input");
+  period.type = "month";
+  period.name = "period";
+  period.required = true;
+  period.value = currentDoualaDate().slice(0, 7);
+  periodLabel.append(period);
+  const noteLabel = makeTag("label", "", "Note (optional)");
+  const note = document.createElement("textarea");
+  note.name = "note";
+  note.maxLength = 1000;
+  note.rows = 2;
+  noteLabel.append(note);
+  const methodLabel = makeTag("label", "", "Payment method");
+  const method = document.createElement("input");
+  method.name = "paymentMethod";
+  method.maxLength = 80;
+  method.placeholder = "Mobile Money, cash, bank transfer";
+  methodLabel.append(method);
+  const referenceLabel = makeTag("label", "", "Payment reference (optional)");
+  const reference = document.createElement("input");
+  reference.name = "paymentReference";
+  reference.maxLength = 250;
+  reference.placeholder = "Transaction ID or mobile money number";
+  referenceLabel.append(reference);
+  const submit = makeTag("button", "small-action", "Pay");
+  submit.type = "submit";
+  form.append(
+    makeTag("p", "admin-field-hint", "The administrator sends money outside this app. Pay only records the payment for confirmation."),
+    amountLabel, periodLabel, noteLabel, methodLabel, referenceLabel, submit,
+  );
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void submitTeacherSalaryPayment({
+      teacher,
+      amount: amount.value,
+      period: period.value,
+      note: note.value,
+      paymentMethod: method.value,
+      paymentReference: reference.value,
+      submit,
+    });
+  });
+  salaryDetail.append(form);
+
+  const historyList = makeTag("div", "teacher-salary-history");
+  if (!history.length) {
+    historyList.append(makeTag("p", "admin-empty", "No salary payments have been recorded for this teacher."));
+  }
+  for (const payment of history) {
+    const card = makeTag("article", "teacher-salary-payment-card");
+    const status = payment.resolvedAt && payment.status === "not_received"
+      ? "Dispute resolved"
+      : payment.status === "awaiting_confirmation"
+        ? "Awaiting confirmation"
+        : payment.status === "received"
+          ? "Received"
+          : "Not received";
+    card.append(
+      makeTag("h4", "", `XAF ${new Intl.NumberFormat("en-CM").format(payment.amount)} · ${formatSalaryPeriod(payment.period)}`),
+      makeTag("p", "", `${status} · Recorded ${new Intl.DateTimeFormat("en-CM", { dateStyle: "medium" }).format(new Date(payment.createdAt))}`),
+    );
+    if (payment.note) card.append(makeTag("p", "admin-location-subtitle", payment.note));
+    if (payment.paymentMethod || payment.paymentReference) {
+      card.append(makeTag(
+        "p",
+        "admin-location-subtitle",
+        [payment.paymentMethod, payment.paymentReference].filter(Boolean).join(" · "),
+      ));
+    }
+    if (payment.status === "not_received" && payment.disputeNote) {
+      card.append(makeTag("p", "admin-message is-error", `Teacher's note: ${payment.disputeNote}`));
+    }
+    if (payment.status === "not_received" && !payment.resolvedAt) {
+      const resolve = makeTag("button", "small-action", "Mark dispute resolved");
+      resolve.type = "button";
+      resolve.addEventListener("click", async () => {
+        resolve.disabled = true;
+        try {
+          await requestJson(`/api/admin/teacher-salaries/${encodeURIComponent(payment.id)}/resolve`, {
+            method: "PATCH",
+            body: JSON.stringify({}),
+          });
+          await loadTeacherSalaries();
+        } catch (error) {
+          setMessage(salaryMessage, error.message, true);
+          resolve.disabled = false;
+        }
+      });
+      card.append(resolve);
+    }
+    historyList.append(card);
+  }
+  salaryDetail.append(makeTag("h4", "", "Payment history"), historyList);
+}
+
+async function submitTeacherSalaryPayment(details) {
+  const { teacher, amount, period, note, paymentMethod, paymentReference, submit } = details;
+  const matching = salaryPayments.filter((payment) =>
+    payment.teacherId === teacher.id && String(payment.period).slice(0, 7) === period);
+  const duplicateNotice = matching.length
+    ? ` A payment for this teacher and period already exists (${matching.length} record${matching.length === 1 ? "" : "s"}).`
+    : "";
+  if (!(await window.tgfDialogs.confirm(
+    `Record XAF ${amount} for ${teacher.fullName} for ${formatSalaryPeriod(`${period}-01`)}? The payment will await teacher confirmation.${duplicateNotice}`,
+  ))) return;
+  submit.disabled = true;
+  try {
+    const body = {
+      teacherId: teacher.id,
+      amount,
+      period,
+      note,
+      paymentMethod,
+      paymentReference,
+    };
+    try {
+      await requestJson("/api/admin/teacher-salaries", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+    } catch (error) {
+      if (!error.message.includes("already exists.")) throw error;
+      if (!(await window.tgfDialogs.confirm(
+        `${error.message} Record another payment anyway?`,
+      ))) return;
+      await requestJson("/api/admin/teacher-salaries", {
+        method: "POST",
+        body: JSON.stringify({ ...body, allowDuplicate: true }),
+      });
+    }
+    await loadTeacherSalaries();
+    setMessage(salaryMessage, `Salary payment recorded for ${teacher.fullName}.`);
+  } catch (error) {
+    setMessage(salaryMessage, error.message, true);
+  } finally {
+    submit.disabled = false;
+  }
+}
+
+async function loadTeacherSalaries() {
+  try {
+    const result = await requestJson("/api/admin/teacher-salaries");
+    salaryTeachers = result.teachers;
+    salaryPayments = result.payments;
+    renderTeacherSalaryManagement();
+    setMessage(salaryMessage, "");
+  } catch (error) {
+    setMessage(salaryMessage, error.message, true);
   }
 }
 
@@ -4714,6 +5177,81 @@ document.querySelector("#refresh-course-submissions").addEventListener("click", 
   else void loadAdminCourseUploads();
 });
 document.querySelector("#refresh-payments").addEventListener("click", () => void loadPayments());
+document.querySelector("#refresh-teacher-salaries").addEventListener("click", () => void loadTeacherSalaries());
+document.querySelector("#add-mobile-money").addEventListener("click", () => {
+  openMobileMoneyForm();
+  mobileMoneyForm.elements.accountHolderName.focus();
+});
+document.querySelector("#cancel-mobile-money").addEventListener("click", resetMobileMoneyForm);
+mobileMoneyForm.elements.providerChoice.addEventListener("change", () => {
+  const isCustom = mobileMoneyForm.elements.providerChoice.value === "custom";
+  mobileMoneyForm.elements.providerName.hidden = !isCustom;
+  mobileMoneyForm.elements.providerName.required = isCustom;
+  if (!isCustom) mobileMoneyForm.elements.providerName.value = "";
+});
+mobileMoneyForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const providerChoice = mobileMoneyForm.elements.providerChoice.value;
+  const providerName = providerChoice === "custom"
+    ? mobileMoneyForm.elements.providerName.value.trim()
+    : providerChoice;
+  const id = mobileMoneyForm.elements.id.value;
+  const save = mobileMoneyForm.querySelector('button[type="submit"]');
+  save.disabled = true;
+  setMessage(mobileMoneyFormMessage, "");
+  try {
+    await requestJson(id
+      ? `/api/admin/mobile-money/${encodeURIComponent(id)}`
+      : "/api/admin/mobile-money", {
+      method: id ? "PATCH" : "POST",
+      body: JSON.stringify({
+        providerName,
+        accountHolderName: mobileMoneyForm.elements.accountHolderName.value.trim(),
+        phone: mobileMoneyForm.elements.phone.value.trim(),
+        sortOrder: mobileMoneyForm.elements.sortOrder.value,
+        isActive: mobileMoneyForm.elements.isActive.checked,
+      }),
+    });
+    resetMobileMoneyForm();
+    await loadMobileMoneyAccounts();
+    setMessage(mobileMoneyMessage, "Mobile money number saved.");
+  } catch (error) {
+    setMessage(mobileMoneyFormMessage, error.message, true);
+  } finally {
+    save.disabled = false;
+  }
+});
+paymentSelectAll.addEventListener("change", () => {
+  if (paymentSelectAll.checked) {
+    for (const record of paymentRecords) {
+      for (const payment of record.payments) {
+        const kind = payment.paymentType === "manual" ? "manual" : "receipt";
+        paymentSelection.add(getPaymentSelectionKey(payment.id, kind));
+      }
+    }
+  } else {
+    paymentSelection.clear();
+  }
+  updatePaymentSelectionUi();
+});
+document.querySelector("#clear-payment-selection").addEventListener("click", () => {
+  paymentSelection.clear();
+  updatePaymentSelectionUi();
+});
+document.querySelector("#delete-selected-payments").addEventListener("click", () => {
+  if (paymentSelection.size) void confirmPaymentDeletion(getPaymentSelectionItems());
+});
+paymentDeleteForm.addEventListener("submit", (event) => {
+  if (event.submitter?.value !== "confirm") {
+    pendingPaymentDeletion = [];
+    return;
+  }
+  event.preventDefault();
+  void deleteSelectedPayments();
+});
+paymentDeleteDialog.addEventListener("close", () => {
+  pendingPaymentDeletion = [];
+});
 document.querySelector("#refresh-timetables").addEventListener("click", () => void loadAdminTimetables());
 document.querySelector("#refresh-teacher-profiles").addEventListener("click", () => void loadAdminTeacherProfiles());
 document.querySelector("#refresh-attendance").addEventListener("click", () => void loadAdminActivity());

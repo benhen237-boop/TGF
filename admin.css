@@ -4443,6 +4443,221 @@
     flex-wrap: wrap;
   }
 
+  .admin-checkbox-label,
+  .payment-selection-checkbox {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    width: fit-content;
+  }
+
+  .admin-checkbox-label input,
+  .payment-selection-checkbox input {
+    width: 18px;
+    height: 18px;
+    accent-color: var(--admin-accent, #c46b32);
+  }
+
+  .payment-selection-bar {
+    position: sticky;
+    z-index: 20;
+    bottom: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    margin-top: 12px;
+    border: 1px solid var(--admin-border);
+    border-radius: 12px;
+    padding: 12px;
+    background: var(--admin-surface);
+    box-shadow: 0 8px 26px rgb(0 0 0 / 14%);
+  }
+
+  .payment-selection-bar strong {
+    margin-right: auto;
+  }
+
+  .payment-selection-checkbox {
+    flex: 0 0 auto;
+    color: var(--admin-muted);
+    font-size: 0.8rem;
+  }
+
+  .payment-history-entry {
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    align-items: center;
+  }
+
+  .mobile-money-admin-card,
+  .teacher-salary-payment-card,
+  .student-mobile-money-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    border: 1px solid var(--admin-border);
+    border-radius: 12px;
+    padding: 14px;
+    background: var(--admin-surface);
+  }
+
+  .mobile-money-admin-details,
+  .student-mobile-money-details {
+    display: grid;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .mobile-money-admin-details h4,
+  .mobile-money-admin-details p,
+  .student-mobile-money-details h4,
+  .student-mobile-money-details p,
+  .teacher-salary-payment-card h3,
+  .teacher-salary-payment-card p {
+    margin: 0;
+  }
+
+  .mobile-money-form {
+    max-width: 620px;
+    margin: 16px 0;
+    border: 1px solid var(--admin-border);
+    border-radius: 12px;
+    padding: 16px;
+  }
+
+  .student-mobile-money-section {
+    display: grid;
+    gap: 12px;
+    margin: 18px 0;
+  }
+
+  .student-mobile-money-section h3 {
+    margin: 0;
+  }
+
+  .student-mobile-money-list,
+  .teacher-salary-list,
+  .teacher-salary-history {
+    display: grid;
+    gap: 10px;
+  }
+
+  .student-mobile-money-number {
+    font-size: 1.15rem;
+    letter-spacing: 0.03em;
+  }
+
+  .teacher-salary-layout {
+    display: grid;
+    grid-template-columns: minmax(220px, 0.8fr) minmax(0, 1.6fr);
+    align-items: start;
+    gap: 20px;
+    margin-top: 16px;
+  }
+
+  .teacher-salary-teacher {
+    display: grid;
+    gap: 5px;
+    width: 100%;
+    border: 1px solid var(--admin-border);
+    border-radius: 10px;
+    padding: 12px;
+    background: var(--admin-surface);
+    color: var(--admin-ink);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .teacher-salary-teacher.is-selected {
+    border-color: var(--admin-accent, #c46b32);
+    box-shadow: inset 3px 0 var(--admin-accent, #c46b32);
+  }
+
+  .teacher-salary-teacher span,
+  .teacher-salary-teacher small {
+    color: var(--admin-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .teacher-salary-detail {
+    display: grid;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  .teacher-salary-detail > h3,
+  .teacher-salary-detail > h4 {
+    margin: 0;
+  }
+
+  .teacher-salary-form {
+    display: grid;
+    gap: 10px;
+    border: 1px solid var(--admin-border);
+    border-radius: 12px;
+    padding: 16px;
+  }
+
+  .teacher-salary-payment-card {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .payment-delete-dialog {
+    max-width: min(620px, calc(100vw - 28px));
+  }
+
+  .payment-delete-dialog form {
+    display: grid;
+    gap: 10px;
+  }
+
+  .payment-delete-dialog h2,
+  .payment-delete-dialog p {
+    margin: 0;
+  }
+
+  .payment-delete-dialog ul {
+    display: grid;
+    gap: 5px;
+    max-height: 32vh;
+    margin: 0;
+    padding-left: 22px;
+    overflow: auto;
+  }
+
+  .student-payment-history {
+    border-top: 1px solid var(--admin-border);
+    padding-top: 12px;
+  }
+
+  .student-payment-history summary {
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  @media (max-width: 760px) {
+    .teacher-salary-layout {
+      grid-template-columns: 1fr;
+    }
+
+    .payment-selection-bar {
+      align-items: stretch;
+      flex-wrap: wrap;
+    }
+
+    .mobile-money-admin-card,
+    .student-mobile-money-card {
+      align-items: flex-start;
+      flex-direction: column;
+    }
+
+    .payment-history-entry {
+      grid-template-columns: auto minmax(0, 1fr);
+    }
+  }
+
   .student-dashboard-shell {
     grid-template-columns: minmax(0, 1fr);
     gap: 16px;

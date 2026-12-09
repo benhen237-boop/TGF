@@ -5,6 +5,9 @@ const studentCourseList = document.querySelector("#student-course-list");
 const studentPathwayList = document.querySelector("#student-pathway-list");
 const studentDashboardViews = [...document.querySelectorAll("#student-dashboard .student-dashboard-view")];
 const studentFeeList = document.querySelector("#student-fees-list");
+const studentMobileMoneyList = document.querySelector("#student-mobile-money-list");
+const teacherSalaryList = document.querySelector("#teacher-salary-list");
+const teacherSalaryMessage = document.querySelector("#teacher-salary-message");
 const studentEnrollmentPanel = document.querySelector("#student-enrollment-panel");
 const studentEnrollmentList = document.querySelector("#student-enrollment-list");
 const studentEnrollmentMessage = document.querySelector("#student-enrollment-message");
@@ -107,6 +110,8 @@ let activeStudentLiveClassId;
 let studentPresenceTimer;
 let studentPaymentStatusSnapshot = "";
 let studentPaymentRefreshInProgress = false;
+let studentMobileMoneyLoadInProgress = false;
+let teacherSalaryRefreshTimer = 0;
 let teacherAccountRole = "";
 let teacherAccountId = "";
 let assignedTeacherProgrammes = [];
@@ -146,6 +151,10 @@ function syncStudentNavigation() {
       window.requestAnimationFrame(() => view.scrollIntoView({ block: "start" }));
     }
   }
+  if (activeHref === "#student-fees" && !studentDashboard.hidden) {
+    void loadStudentMobileMoneyAccounts();
+    void refreshStudentPaymentStatus();
+  }
 }
 
 if (studentNavigationLinks.length) {
@@ -177,6 +186,9 @@ function syncTeacherNavigation() {
     if (active && !teacherDashboard.hidden && hash) {
       window.requestAnimationFrame(() => view.scrollIntoView({ block: "start" }));
     }
+  }
+  if (activeViewId === "teacher-salary" && teacherAccountRole === "teacher") {
+    void loadTeacherSalaryPayments();
   }
 }
 
@@ -414,7 +426,141 @@ function getStudentPaymentStatusSnapshot(programmes) {
     Number(programme.amountPending) || 0,
     Number(programme.outstandingBalance) || 0,
     programme.paymentRejectionReason || "",
+    (programme.paymentHistory || []).map((payment) => [
+      payment.id,
+      payment.status,
+      payment.amount,
+    ]),
   ]));
+}
+
+async function loadStudentMobileMoneyAccounts() {
+  if (!studentMobileMoneyList || studentMobileMoneyLoadInProgress) return;
+  studentMobileMoneyLoadInProgress = true;
+  try {
+    const result = await requestJson("/api/public/mobile-money", { cache: "no-store" });
+    studentMobileMoneyList.replaceChildren();
+    if (!result.items.length) {
+      studentMobileMoneyList.append(node("p", "admin-empty", "Payment numbers will be announced soon."));
+      return;
+    }
+    for (const account of result.items) {
+      const card = node("article", "student-mobile-money-card");
+      const details = node("div", "student-mobile-money-details");
+      details.append(
+        node("p", "micro-label", account.providerName),
+        node("h4", "", account.accountHolderName),
+        node("strong", "student-mobile-money-number", account.phone),
+      );
+      const copy = node("button", "small-action", "Copy number");
+      copy.type = "button";
+      copy.addEventListener("click", async () => {
+        copy.disabled = true;
+        try {
+          await navigator.clipboard.writeText(account.phone);
+          copy.textContent = "Copied";
+        } catch {
+          showMessage(document.querySelector("#student-course-message"), "The number could not be copied. Select and copy it manually.", true);
+        } finally {
+          copy.disabled = false;
+        }
+      });
+      card.append(details, copy);
+      studentMobileMoneyList.append(card);
+    }
+  } catch {
+    studentMobileMoneyList.replaceChildren(
+      node("p", "admin-empty", "Payment numbers could not be loaded. Try again when you return to this page."),
+    );
+  } finally {
+    studentMobileMoneyLoadInProgress = false;
+  }
+}
+
+function renderTeacherSalaryPayments(payments) {
+  teacherSalaryList.replaceChildren();
+  if (!payments.length) {
+    teacherSalaryList.append(node("p", "admin-empty", "No salary payments have been recorded yet."));
+    return;
+  }
+  for (const payment of payments) {
+    const card = node("article", "teacher-salary-payment-card");
+    const status = payment.resolvedAt && payment.status === "not_received"
+      ? "Dispute resolved"
+      : payment.status === "awaiting_confirmation"
+        ? "Awaiting confirmation"
+        : payment.status === "received"
+          ? "Received"
+          : "Not received";
+    const period = new Intl.DateTimeFormat("en-CM", {
+      month: "long",
+      year: "numeric",
+      timeZone: "Africa/Douala",
+    }).format(new Date(`${String(payment.period).slice(0, 7)}-01T12:00:00+01:00`));
+    const amount = `XAF ${new Intl.NumberFormat("en-CM").format(payment.amount)}`;
+    card.append(
+      node("h3", "", amount),
+      node("p", "", `${period} · Recorded ${new Intl.DateTimeFormat("en-CM", { dateStyle: "medium" }).format(new Date(payment.createdAt))}`),
+      node("span", `student-fee-status${payment.status === "awaiting_confirmation" ? " is-pending" : payment.status === "received" ? " is-paid" : " is-rejected"}`, status),
+    );
+    if (payment.note) card.append(node("p", "admin-location-subtitle", payment.note));
+    if (payment.paymentMethod || payment.paymentReference) {
+      card.append(node("p", "admin-location-subtitle",
+        [payment.paymentMethod, payment.paymentReference].filter(Boolean).join(" · ")));
+    }
+    if (payment.status === "not_received" && payment.disputeNote) {
+      card.append(node("p", "admin-message is-error", `Your note: ${payment.disputeNote}`));
+    }
+    if (payment.status === "awaiting_confirmation") {
+      const actions = node("div", "admin-user-controls");
+      const confirm = node("button", "small-action", "Confirm received");
+      confirm.type = "button";
+      confirm.addEventListener("click", () => void respondToSalaryPayment(payment.id, "received"));
+      const dispute = node("button", "small-action small-action-danger", "I haven't received it");
+      dispute.type = "button";
+      dispute.addEventListener("click", () => void respondToSalaryPayment(payment.id, "not_received"));
+      actions.append(confirm, dispute);
+      card.append(actions);
+    }
+    teacherSalaryList.append(card);
+  }
+}
+
+async function loadTeacherSalaryPayments() {
+  if (!teacherSalaryList || teacherAccountRole !== "teacher") return;
+  try {
+    const result = await requestJson("/api/teacher/salary", { cache: "no-store" });
+    renderTeacherSalaryPayments(result.items);
+    showMessage(teacherSalaryMessage, "");
+  } catch (error) {
+    showMessage(teacherSalaryMessage, error.message, true);
+  }
+}
+
+async function respondToSalaryPayment(paymentId, action) {
+  let note = "";
+  if (action === "not_received") {
+    const entered = await window.tgfDialogs.prompt(
+      "I haven't received this payment. Add an optional note for the administrator:",
+    );
+    if (entered === null) return;
+    note = entered.trim();
+  }
+  try {
+    await requestJson(`/api/teacher/salary/${encodeURIComponent(paymentId)}/respond`, {
+      method: "POST",
+      body: JSON.stringify({ action, note }),
+    });
+    await loadTeacherSalaryPayments();
+    showMessage(
+      teacherSalaryMessage,
+      action === "received"
+        ? "Your confirmation was sent to the administrator."
+        : "Your report was sent to the administrator.",
+    );
+  } catch (error) {
+    showMessage(teacherSalaryMessage, error.message, true);
+  }
 }
 
 function showMessage(element, message, error = false) {
@@ -544,6 +690,7 @@ async function loadStudentCourses(programmesSnapshot) {
     studentPendingPanel.setAttribute("aria-busy", "false");
     showMessage(studentCourseRefreshMessage, "");
     studentPaymentStatusSnapshot = getStudentPaymentStatusSnapshot(programmes);
+    void loadStudentMobileMoneyAccounts();
     const approvedProgrammes = programmes.filter((programme) => programme.enrollmentStatus === "approved");
     const pendingProgrammes = programmes.filter((programme) => programme.enrollmentStatus === "pending");
     renderStudentLearningProgress(approvedProgrammes);
@@ -848,6 +995,34 @@ async function loadStudentCourses(programmesSnapshot) {
           ),
         );
         paymentInfo.append(instructions);
+        const paymentHistory = Array.isArray(programme.paymentHistory)
+          ? programme.paymentHistory
+          : [];
+        const historySection = node("details", "student-payment-history");
+        const historyHeading = node("summary", "", `Payment history · ${paymentHistory.length}`);
+        const historyList = node("div", "payment-history");
+        historySection.append(historyHeading);
+        for (const payment of paymentHistory) {
+          const entry = node("div", "payment-history-entry");
+          const label = payment.paymentLabel ||
+            (payment.paymentType === "manual" ? "School-recorded payment" : "Receipt submitted");
+          const date = new Intl.DateTimeFormat("en-CM", {
+            dateStyle: "medium",
+            timeStyle: "short",
+          }).format(new Date(payment.occurredAt));
+          const status = payment.status === "approved"
+            ? "Approved"
+            : payment.status === "rejected"
+              ? "Declined"
+              : "Awaiting review";
+          entry.append(
+            node("strong", "", label),
+            node("span", "", `${formatXaf(payment.amount)} · ${status} · ${date}`),
+          );
+          historyList.append(entry);
+        }
+        historySection.append(historyList);
+        paymentInfo.append(historySection);
         const installments = Array.isArray(programme.installments)
           ? [...programme.installments].sort((left, right) => left.sequenceNumber - right.sequenceNumber)
           : [];
@@ -4519,6 +4694,19 @@ async function showClassroom(account, isRefresh = false) {
       window.dispatchEvent(new Event("tgf-account-authenticated"));
     }
     await loadTeacherStudio();
+    if (account.role === "teacher") {
+      await loadTeacherSalaryPayments();
+      if (!teacherSalaryRefreshTimer) {
+        teacherSalaryRefreshTimer = window.setInterval(() => {
+          if (teacherAccountRole === "teacher" &&
+              document.querySelector("#teacher-salary") &&
+              !document.querySelector("#teacher-salary").hidden &&
+              document.visibilityState === "visible") {
+            void loadTeacherSalaryPayments();
+          }
+        }, 15000);
+      }
+    }
     if (account.role === "teacher") await restoreCourseUploadDraft();
   }
 }
@@ -4554,6 +4742,20 @@ async function refreshAccountStatus() {
     showMessage(message, "Your dashboard could not be refreshed. Use a refresh button to try again.", true);
   }
 }
+
+window.addEventListener("tgf:collaboration-event", (event) => {
+  const type = event.detail?.type;
+  if (type === "mobile-money-updated" && isStudentPage && !studentDashboard.hidden) {
+    void loadStudentMobileMoneyAccounts();
+  }
+  if (type === "student-payment-updated" && isStudentPage && !studentDashboard.hidden) {
+    void refreshStudentPaymentStatus();
+  }
+  if (type === "notification" && isTeacherPage && teacherAccountRole === "teacher" &&
+      !document.querySelector("#teacher-salary")?.hidden) {
+    void loadTeacherSalaryPayments();
+  }
+});
 
 window.addEventListener("tgf:refresh-after-idle", () => {
   const dashboardVisible = isStudentPage
@@ -4674,7 +4876,17 @@ if (isStudentPage) {
   });
   document.querySelector("#student-refresh-payments").addEventListener("click", () => {
     void refreshStudentPaymentStatus();
+    void loadStudentMobileMoneyAccounts();
   });
+  const refreshVisibleStudentFees = () => {
+    if (studentDashboard.hidden || document.visibilityState !== "visible" ||
+        document.querySelector("#student-fees")?.hidden) return;
+    void refreshStudentPaymentStatus();
+    void loadStudentMobileMoneyAccounts();
+  };
+  window.addEventListener("focus", refreshVisibleStudentFees);
+  document.addEventListener("visibilitychange", refreshVisibleStudentFees);
+  window.setInterval(refreshVisibleStudentFees, 15000);
   document.querySelector("[data-student-progress-refresh]")?.addEventListener("click", () => {
     void refreshStudentLearningProgress();
   });
@@ -4685,6 +4897,16 @@ if (isStudentPage) {
 
 const studentLiveRoom = document.querySelector("#live-room");
 if (isTeacherPage) {
+  document.querySelector("#teacher-salary-refresh").addEventListener("click", () => {
+    void loadTeacherSalaryPayments();
+  });
+  const refreshVisibleTeacherSalary = () => {
+    if (teacherAccountRole === "teacher" &&
+        !document.querySelector("#teacher-salary")?.hidden &&
+        document.visibilityState === "visible") void loadTeacherSalaryPayments();
+  };
+  window.addEventListener("focus", refreshVisibleTeacherSalary);
+  document.addEventListener("visibilitychange", refreshVisibleTeacherSalary);
   document.querySelector("#teacher-refresh-course-data").addEventListener("click", () => {
     void refreshTeacherAssignments(true);
   });

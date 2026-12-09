@@ -5,6 +5,18 @@ import { Pool } from "pg";
 import type { PoolClient } from "pg";
 import { normalizePostgresConnectionString } from "../../../server/database-connection.js";
 import { resolvePendingReceiptsForManualInstallment } from "../../../server/admin-payment-recording.js";
+import {
+  createTeacherSalaryPayment,
+  deleteMobileMoneyAccount,
+  deleteStudentPayments,
+  listAdminMobileMoneyAccounts,
+  listAdminTeacherSalaries,
+  listPublicMobileMoneyAccounts,
+  listTeacherSalaryPayments,
+  resolveTeacherSalaryDispute,
+  respondToTeacherSalaryPayment,
+  saveMobileMoneyAccount,
+} from "../../../server/payment-features";
 import { validateLocation } from "../../../server/location-validation.js";
 import {
   generateTemporaryPassword,
@@ -305,6 +317,16 @@ if (process.env.NODE_ENV !== "production") globalForPg.tgfPool = pool;
 pool.on("error", (error: Error & { code?: string }) => {
   console.error(`An idle database connection failed (error code: ${error.code ?? "unexpected"}).`);
 });
+
+const paymentFeatureServices = {
+  pool,
+  jsonResponse,
+  isUuid,
+  databaseActorId,
+  destroyPrivateCloudinaryAsset,
+  safeLogFailure,
+  publishCollaborationEvent,
+};
 
 const sessionLifetimeSeconds = 12 * 60 * 60;
 const bodyLimitBytes = 32 * 1024;
@@ -2923,6 +2945,14 @@ async function listStudentCourses(userId: string): Promise<Response> {
       rejection_reason: string;
       payment_status: string | null;
       payment_rejection_reason: string;
+      payment_history: Array<{
+        id: string;
+        amount: string;
+        status: string;
+        payment_type: string;
+        payment_label: string;
+        occurred_at: string;
+      }>;
       curriculum_module_count: number | null;
       course_content_id: string | null;
       course_content_title: string | null;
@@ -2970,7 +3000,33 @@ async function listStudentCourses(userId: string): Promise<Response> {
                   SELECT SUM(submission.amount)
                   FROM tgf_payment_submissions submission
                   WHERE submission.enrollment_id = e.id AND submission.status = 'pending'
-                ), 0)::text AS amount_pending
+                ), 0)::text AS amount_pending,
+                COALESCE((
+                  SELECT json_agg(history.entry ORDER BY history.occurred_at DESC)
+                  FROM (
+                    SELECT json_build_object(
+                      'id', submission.id,
+                      'amount', submission.amount::text,
+                      'status', submission.status,
+                      'payment_type', submission.payment_type,
+                      'payment_label', submission.payment_label,
+                      'occurred_at', submission.submitted_at
+                    ) AS entry, submission.submitted_at AS occurred_at
+                    FROM tgf_payment_submissions submission
+                    WHERE submission.enrollment_id = e.id
+                    UNION ALL
+                    SELECT json_build_object(
+                      'id', manual.id,
+                      'amount', manual.amount::text,
+                      'status', 'approved',
+                      'payment_type', 'manual',
+                      'payment_label', manual.payment_label,
+                      'occurred_at', manual.recorded_at
+                    ) AS entry, manual.recorded_at AS occurred_at
+                    FROM tgf_admin_recorded_payments manual
+                    WHERE manual.enrollment_id = e.id
+                  ) history
+                ), '[]'::json) AS payment_history
          FROM tgf_programmes p
          LEFT JOIN tgf_enrollments e ON e.programme_id = p.id AND e.user_id = $1
          LEFT JOIN tgf_programme_payment_plan_versions payment_plan
@@ -3137,6 +3193,14 @@ async function listStudentCourses(userId: string): Promise<Response> {
           outstandingBalance: Math.max(Number(programme.total_fee) - Number(programme.amount_paid), 0),
           paymentStatus: programme.payment_status,
           paymentRejectionReason: programme.payment_rejection_reason,
+          paymentHistory: programme.payment_history.map((payment) => ({
+            id: payment.id,
+            amount: Number(payment.amount),
+            status: payment.status,
+            paymentType: payment.payment_type,
+            paymentLabel: payment.payment_label,
+            occurredAt: payment.occurred_at,
+          })),
           courseContent: programme.course_content_id
             ? {
                 title: programme.course_content_title,
@@ -9672,6 +9736,119 @@ async function handleRequest(request: Request): Promise<Response> {
 
   if (pathname === "/api/programmes" && request.method === "GET") {
     return listProgrammes();
+  }
+
+  if (pathname === "/api/public/mobile-money") {
+    if (request.method !== "GET") return jsonResponse(405, { error: "Method not allowed." });
+    return listPublicMobileMoneyAccounts(paymentFeatureServices);
+  }
+
+  const isMobileMoneyAdminRoute =
+    segments.length === 3 && segments.slice(0, 3).join("/") === "api/admin/mobile-money";
+  const isMobileMoneyAdminItemRoute =
+    segments.length === 4 && segments.slice(0, 3).join("/") === "api/admin/mobile-money";
+  const isTeacherSalaryAdminRoute =
+    segments.length === 3 && segments.slice(0, 3).join("/") === "api/admin/teacher-salaries";
+  const isTeacherSalaryAdminItemRoute =
+    segments.length === 5 && segments.slice(0, 3).join("/") === "api/admin/teacher-salaries";
+  const isStudentPaymentDeletionRoute =
+    pathname === "/api/admin/payments/delete";
+  if (
+    isMobileMoneyAdminRoute ||
+    isMobileMoneyAdminItemRoute ||
+    isTeacherSalaryAdminRoute ||
+    isTeacherSalaryAdminItemRoute ||
+    isStudentPaymentDeletionRoute
+  ) {
+    let administrator: UserSessionRow | null;
+    try {
+      administrator = await requireAdministrator(request);
+    } catch (error) {
+      safeLogFailure("Payment feature administrator access check", error);
+      return jsonResponse(503, { error: "Admin access could not be verified." });
+    }
+    if (!administrator) {
+      return jsonResponse(403, { error: "An administrator account is required to continue." });
+    }
+    if (request.method !== "GET" && !hasSameOrigin(request)) {
+      return jsonResponse(403, { error: "This request must come from the TGFVP website." });
+    }
+    if (isMobileMoneyAdminRoute) {
+      if (request.method === "GET") return listAdminMobileMoneyAccounts(paymentFeatureServices);
+      if (request.method === "POST") {
+        return saveMobileMoneyAccount(paymentFeatureServices, request, null);
+      }
+    }
+    if (isMobileMoneyAdminItemRoute) {
+      if (!isUuid(segments[3])) return jsonResponse(404, { error: "This payment number was not found." });
+      if (request.method === "PATCH" || request.method === "PUT") {
+        return saveMobileMoneyAccount(paymentFeatureServices, request, segments[3]);
+      }
+      if (request.method === "DELETE") {
+        return deleteMobileMoneyAccount(paymentFeatureServices, segments[3]);
+      }
+    }
+    if (isTeacherSalaryAdminRoute) {
+      if (request.method === "GET") return listAdminTeacherSalaries(paymentFeatureServices);
+      if (request.method === "POST") {
+        return createTeacherSalaryPayment(paymentFeatureServices, request, administrator.id);
+      }
+    }
+    if (isTeacherSalaryAdminItemRoute) {
+      if (!isUuid(segments[3]) || segments[4] !== "resolve") {
+        return jsonResponse(404, { error: "This salary payment was not found." });
+      }
+      if (request.method === "PATCH") {
+        return resolveTeacherSalaryDispute(paymentFeatureServices, administrator.id, segments[3]);
+      }
+    }
+    if (isStudentPaymentDeletionRoute && request.method === "POST") {
+      return deleteStudentPayments(paymentFeatureServices, request, administrator.id);
+    }
+    return jsonResponse(405, { error: "Method not allowed." });
+  }
+
+  if (pathname === "/api/teacher/salary") {
+    if (request.method !== "GET") return jsonResponse(405, { error: "Method not allowed." });
+    try {
+      const teacher = await getAccountForSession(request);
+      if (!teacher || teacher.role !== "teacher" || teacher.account_status !== "active" ||
+          teacher.is_frozen || teacher.must_change_password) {
+        return jsonResponse(401, { error: "Sign in with an active teacher account to continue." });
+      }
+      return listTeacherSalaryPayments(paymentFeatureServices, teacher.id);
+    } catch (error) {
+      safeLogFailure("Teacher salary access check", error);
+      return jsonResponse(503, { error: "Your salary payments could not be accessed." });
+    }
+  }
+
+  if (
+    segments.length === 5 &&
+    segments.slice(0, 3).join("/") === "api/teacher/salary" &&
+    segments[4] === "respond"
+  ) {
+    if (request.method !== "POST") return jsonResponse(405, { error: "Method not allowed." });
+    if (!hasSameOrigin(request)) {
+      return jsonResponse(403, { error: "This request must come from the TGFVP website." });
+    }
+    if (!isUuid(segments[3])) return jsonResponse(404, { error: "This salary payment was not found." });
+    try {
+      const teacher = await getAccountForSession(request);
+      if (!teacher || teacher.role !== "teacher" || teacher.account_status !== "active" ||
+          teacher.is_frozen || teacher.must_change_password) {
+        return jsonResponse(401, { error: "Sign in with an active teacher account to continue." });
+      }
+      return respondToTeacherSalaryPayment(
+        paymentFeatureServices,
+        request,
+        teacher.id,
+        segments[3],
+      );
+    } catch (error) {
+      safeLogFailure("Teacher salary response access check", error);
+      return jsonResponse(503, { error: "Your salary response could not be saved." });
+    }
   }
 
   if (pathname === "/api/student/courses" && request.method === "GET") {

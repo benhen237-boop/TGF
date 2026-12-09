@@ -13,6 +13,7 @@
   const MAX_CHAT_FILE_BYTES = 25 * 1024 * 1024;
   const MAX_CHAT_TOTAL_BYTES = 100 * 1024 * 1024;
   let notificationLoadRevision = 0;
+  let collaborationEventSource = null;
   const state = {
     account: null,
     teacherCourseRevision: 0,
@@ -2742,6 +2743,24 @@
     document.querySelectorAll("[data-collaboration-root]").forEach((root) => void loadChatContacts(root));
   }
 
+  function startCollaborationEventStream() {
+    collaborationEventSource?.close();
+    collaborationEventSource = new EventSource("/api/collaboration/events");
+    collaborationEventSource.addEventListener("message", (event) => {
+      try {
+        const detail = JSON.parse(event.data);
+        window.dispatchEvent(new CustomEvent("tgf:collaboration-event", { detail }));
+        if (detail.type === "notification") void loadNotifications();
+      } catch {
+        setStatus(
+          document.querySelector("[data-collab-admin-timetable-status]"),
+          "A live update could not be read. Other dashboard data will continue to work.",
+          true,
+        );
+      }
+    });
+  }
+
   const idleRefreshThreshold = 5 * 60 * 1000;
   let hiddenSince = 0;
 
@@ -2771,6 +2790,7 @@
       void loadGoLiveCourses();
     }
     refreshAll();
+    startCollaborationEventStream();
   }
 
   function initialize() {
@@ -2902,6 +2922,8 @@
       });
     });
     window.addEventListener("tgf-account-signed-out", () => {
+      collaborationEventSource?.close();
+      collaborationEventSource = null;
       state.account = null;
       state.attendanceWeeks = null;
       state.attendanceLoadFailed = false;

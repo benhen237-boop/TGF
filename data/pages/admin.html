@@ -75,6 +75,7 @@
               <button type="button" data-admin-view="pending-accounts">Pending Accounts <span id="pending-accounts-nav-count" hidden></span></button>
               <button type="button" data-admin-view="enrollments">Enrollment approvals <span id="enrollment-nav-count" hidden></span></button>
               <button type="button" data-admin-view="payments">Payments &amp; receipts <span id="payment-nav-count" hidden></span></button>
+              <button type="button" data-admin-view="teacher-salary">Teacher salary</button>
               <button type="button" data-admin-view="materials">Learning materials review</button>
               <button type="button" data-admin-view="weekly-timetables">Weekly timetable approvals</button>
               <button type="button" data-admin-view="general-classes">General Classes</button>
@@ -191,6 +192,46 @@
                 <button class="small-action" id="refresh-payments" type="button">Refresh</button>
               </div>
               <p class="admin-intro">Open each receipt before reviewing it. Approved payments update the learner’s balance. If you decline one, your reason will show on the learner dashboard.</p>
+              <section class="payment-enrollments-panel" aria-labelledby="mobile-money-heading">
+                <div class="admin-panel-heading">
+                  <div><p class="micro-label">Student payment instructions</p><h3 id="mobile-money-heading">Mobile money numbers</h3></div>
+                  <button class="small-action" id="add-mobile-money" type="button">Add mobile money number</button>
+                </div>
+                <p class="admin-intro">These saved numbers are shown to students on their Fees page.</p>
+                <form class="admin-form mobile-money-form" id="mobile-money-form" hidden>
+                  <input type="hidden" name="id">
+                  <label for="mobile-money-provider-choice">Mobile money name</label>
+                  <select id="mobile-money-provider-choice" name="providerChoice" required>
+                    <option value="Orange Money">Orange Money</option>
+                    <option value="MTN Mobile Money">MTN Mobile Money</option>
+                    <option value="custom">Other provider</option>
+                  </select>
+                  <label for="mobile-money-provider">Custom provider name</label>
+                  <input id="mobile-money-provider" name="providerName" maxlength="80">
+                  <label for="mobile-money-holder">Account holder name</label>
+                  <input id="mobile-money-holder" name="accountHolderName" maxlength="120" required>
+                  <label for="mobile-money-phone">Mobile money number</label>
+                  <input id="mobile-money-phone" name="phone" type="tel" autocomplete="tel" placeholder="+237 6XX XXX XXX" required>
+                  <label for="mobile-money-order">Display order</label>
+                  <input id="mobile-money-order" name="sortOrder" type="number" min="0" max="10000" value="0">
+                  <label class="admin-checkbox-label"><input name="isActive" type="checkbox" checked> Active</label>
+                  <p class="admin-message" id="mobile-money-form-message" role="status" aria-live="polite"></p>
+                  <div class="admin-user-controls">
+                    <button class="small-action" type="submit">Save number</button>
+                    <button class="small-action" id="cancel-mobile-money" type="button">Cancel</button>
+                  </div>
+                </form>
+                <p class="admin-message" id="mobile-money-message" role="status" aria-live="polite"></p>
+                <div class="admin-user-list" id="mobile-money-list" aria-live="polite"></div>
+              </section>
+              <section class="payment-enrollments-panel" aria-label="Select student payment records">
+                <label class="admin-checkbox-label"><input id="payment-select-all" type="checkbox"> Select all payment records</label>
+                <div class="payment-selection-bar" id="payment-selection-bar" hidden>
+                  <strong id="payment-selection-count">0 selected</strong>
+                  <button class="small-action small-action-danger" id="delete-selected-payments" type="button">Delete selected</button>
+                  <button class="small-action" id="clear-payment-selection" type="button">Clear selection</button>
+                </div>
+              </section>
               <div class="admin-overview-stats payment-summary" aria-label="Payment summary">
                 <article class="admin-stat"><span>Fully paid</span><strong id="payment-full-count">—</strong><small>Enrollments with no balance</small></article>
                 <article class="admin-stat"><span>Owing</span><strong id="payment-owing-count">—</strong><small>Outstanding balances</small></article>
@@ -230,6 +271,21 @@
                 <p class="admin-message" id="payments-message" role="status" aria-live="polite"></p>
                 <div class="admin-user-list" id="payment-management-list" aria-live="polite"></div>
               </section>
+            </section>
+
+            <section class="admin-panel enrollment-panel" data-admin-view-panel="teacher-salary" aria-labelledby="teacher-salary-heading" hidden>
+              <div class="admin-panel-heading">
+                <div><p class="micro-label">Staff payments</p><h2 id="teacher-salary-heading">Teacher salary</h2></div>
+                <button class="small-action" id="refresh-teacher-salaries" type="button">Refresh</button>
+              </div>
+              <p class="admin-intro">Record salaries after sending them outside this app. No money is transferred by pressing Pay.</p>
+              <p class="admin-message" id="teacher-salary-message" role="status" aria-live="polite"></p>
+              <div class="teacher-salary-layout">
+                <div class="admin-user-list" id="teacher-salary-teacher-list" aria-live="polite"></div>
+                <section class="teacher-salary-detail" id="teacher-salary-detail" aria-live="polite">
+                  <p class="admin-empty">Choose a teacher to view history or record a payment.</p>
+                </section>
+              </div>
             </section>
 
             <section class="admin-panel enrollment-panel" id="admin-materials" data-admin-view-panel="materials" aria-labelledby="materials-heading" hidden>
@@ -947,6 +1003,19 @@
           </p>
           <div class="receipt-viewer-content" id="receipt-viewer-content"></div>
         </div>
+      </dialog>
+      <dialog class="admin-dialog payment-delete-dialog" id="payment-delete-dialog" aria-labelledby="payment-delete-title">
+        <form id="payment-delete-form" method="dialog">
+          <h2 id="payment-delete-title">Delete payment records</h2>
+          <p>Do you really want to delete this payment history / school fee record? This cannot be undone.</p>
+          <p id="payment-delete-count"></p>
+          <ul id="payment-delete-items"></ul>
+          <p class="admin-message is-error">Deleting an approved payment increases the student's outstanding balance. Enrollment approval will not change.</p>
+          <div class="admin-user-controls">
+            <button class="small-action" value="cancel" formnovalidate>Cancel</button>
+            <button class="small-action small-action-danger" id="confirm-delete-payments" value="confirm">Yes, delete</button>
+          </div>
+        </form>
       </dialog>
     </main>
 
