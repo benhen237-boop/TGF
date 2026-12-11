@@ -198,6 +198,7 @@ let salaryTeachers = [];
 let salaryPayments = [];
 let selectedSalaryTeacherId = "";
 let selectedSalaryPeriod = "";
+const salaryFormDrafts = new Map();
 let salaryRefreshTimer = 0;
 const viewedPaymentEvidence = new Set();
 let accountBeingRejected = null;
@@ -342,8 +343,10 @@ function setDashboardView(viewName) {
     if (!salaryRefreshTimer) {
       salaryRefreshTimer = window.setInterval(() => {
         const active = dashboardPanel.querySelector("[data-admin-view-panel]:not([hidden])");
+        const formBeingEdited = salaryDetail.querySelector(".teacher-salary-form");
         if (active?.dataset.adminViewPanel === "teacher-salary" &&
-            document.visibilityState === "visible") void loadTeacherSalaries();
+            document.visibilityState === "visible" &&
+            formBeingEdited?.dataset.dirty !== "true") void loadTeacherSalaries();
       }, 15000);
     }
   }
@@ -3490,7 +3493,52 @@ function getTeacherSalaryMonthState(teacherId, period) {
   return { category: "unpaid", payment: null, status: "No payment recorded" };
 }
 
+function saveTeacherSalaryFormDraft(form) {
+  const teacherId = form.dataset.teacherId;
+  if (!teacherId || form.dataset.paymentSaved === "true") return;
+  const value = (name) => form.querySelector(`[name="${name}"]`)?.value || "";
+  const draft = {
+    amount: value("amount"),
+    period: value("period"),
+    note: value("note"),
+    paymentMethod: value("paymentMethod"),
+    paymentReference: value("paymentReference"),
+  };
+  const isDirty = Boolean(
+    draft.amount.trim() ||
+    draft.note.trim() ||
+    draft.paymentMethod.trim() ||
+    draft.paymentReference.trim() ||
+    draft.period !== selectedSalaryPeriod
+  );
+  form.dataset.dirty = String(isDirty);
+  if (isDirty) salaryFormDrafts.set(teacherId, draft);
+  else salaryFormDrafts.delete(teacherId);
+}
+
 function renderTeacherSalaryManagement() {
+  const previousForm = salaryDetail.querySelector(".teacher-salary-form");
+  let salaryFocus = null;
+  if (previousForm) {
+    saveTeacherSalaryFormDraft(previousForm);
+    const activeElement = document.activeElement;
+    if (activeElement instanceof HTMLElement && previousForm.contains(activeElement)) {
+      let selectionStart = null;
+      let selectionEnd = null;
+      if (
+        (activeElement instanceof HTMLInputElement && activeElement.type === "text") ||
+        activeElement instanceof HTMLTextAreaElement
+      ) {
+        selectionStart = activeElement.selectionStart;
+        selectionEnd = activeElement.selectionEnd;
+      }
+      salaryFocus = {
+        name: activeElement.getAttribute("name"),
+        selectionStart,
+        selectionEnd,
+      };
+    }
+  }
   salaryTeacherList.replaceChildren();
   if (!salaryTeachers.length) {
     salaryTeacherList.append(makeTag("p", "admin-empty", "No teachers are available."));
@@ -3581,7 +3629,10 @@ function renderTeacherSalaryManagement() {
     selectedSalaryPeriod = periodInput.value;
     renderGroups();
     const paymentPeriod = salaryDetail.querySelector('input[name="period"]');
-    if (paymentPeriod) paymentPeriod.value = selectedSalaryPeriod;
+    if (paymentPeriod) {
+      paymentPeriod.value = selectedSalaryPeriod;
+      paymentPeriod.dispatchEvent(new Event("input", { bubbles: true }));
+    }
   });
   renderGroups();
 
@@ -3590,6 +3641,7 @@ function renderTeacherSalaryManagement() {
   salaryDetail.replaceChildren();
   salaryDetail.append(makeTag("h3", "", `${teacher.fullName} · Salary history`));
   const form = makeTag("form", "admin-form teacher-salary-form");
+  form.dataset.teacherId = teacher.id;
   const formHeading = makeTag("div", "teacher-salary-form-heading");
   const formTitle = makeTag("div", "teacher-salary-form-title");
   formTitle.append(
@@ -3656,6 +3708,15 @@ function renderTeacherSalaryManagement() {
   const referenceField = makeTag("div", "teacher-salary-field");
   referenceField.append(referenceLabel);
 
+  const savedDraft = salaryFormDrafts.get(teacher.id);
+  if (savedDraft) {
+    amount.value = savedDraft.amount;
+    period.value = savedDraft.period || selectedSalaryPeriod;
+    note.value = savedDraft.note;
+    method.value = savedDraft.paymentMethod;
+    reference.value = savedDraft.paymentReference;
+  }
+
   fields.append(amountField, periodField, methodField, referenceField, noteField);
 
   const submit = makeTag("button", "small-action", "Pay");
@@ -3667,6 +3728,9 @@ function renderTeacherSalaryManagement() {
     submit,
   );
   form.append(formHeading, fields, formFooter);
+  saveTeacherSalaryFormDraft(form);
+  form.addEventListener("input", () => saveTeacherSalaryFormDraft(form));
+  form.addEventListener("change", () => saveTeacherSalaryFormDraft(form));
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     void submitTeacherSalaryPayment({
@@ -3678,9 +3742,22 @@ function renderTeacherSalaryManagement() {
       paymentReference: reference.value,
       submit,
       formMessage,
+      form,
     });
   });
   salaryDetail.append(form);
+  if (salaryFocus?.name) {
+    const restoredFocus = form.elements.namedItem(salaryFocus.name);
+    if (restoredFocus instanceof HTMLElement) {
+      restoredFocus.focus({ preventScroll: true });
+      if (
+        salaryFocus.selectionStart !== null &&
+        typeof restoredFocus.setSelectionRange === "function"
+      ) {
+        restoredFocus.setSelectionRange(salaryFocus.selectionStart, salaryFocus.selectionEnd);
+      }
+    }
+  }
 
   const historyList = makeTag("div", "teacher-salary-history");
   if (!history.length) {
@@ -3734,7 +3811,7 @@ function renderTeacherSalaryManagement() {
 }
 
 async function submitTeacherSalaryPayment(details) {
-  const { teacher, amount, period, note, paymentMethod, paymentReference, submit, formMessage } = details;
+  const { teacher, amount, period, note, paymentMethod, paymentReference, submit, formMessage, form } = details;
   const matching = salaryPayments.filter((payment) =>
     payment.teacherId === teacher.id && String(payment.period).slice(0, 7) === period);
   const duplicateNotice = matching.length
@@ -3769,6 +3846,9 @@ async function submitTeacherSalaryPayment(details) {
         body: JSON.stringify({ ...body, allowDuplicate: true }),
       });
     }
+    salaryFormDrafts.delete(teacher.id);
+    form.dataset.paymentSaved = "true";
+    form.dataset.dirty = "false";
     await loadTeacherSalaries();
     setMessage(salaryMessage, `Salary payment recorded for ${teacher.fullName}.`);
   } catch (error) {
