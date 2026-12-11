@@ -3504,6 +3504,15 @@ function renderTeacherSalaryManagement() {
   salaryDetail.replaceChildren();
   salaryDetail.append(makeTag("h3", "", `${teacher.fullName} · Salary history`));
   const form = makeTag("form", "admin-form teacher-salary-form");
+  const formHeading = makeTag("div", "teacher-salary-form-heading");
+  const formTitle = makeTag("div", "teacher-salary-form-title");
+  formTitle.append(
+    makeTag("p", "micro-label", "Salary payment"),
+    makeTag("h4", "", "Record a payment"),
+  );
+  formHeading.append(formTitle, makeTag("span", "teacher-salary-manual-badge", "Manual transfer"));
+
+  const fields = makeTag("div", "teacher-salary-fields");
   const amountLabel = makeTag("label", "", "Amount (XAF)");
   const amount = document.createElement("input");
   amount.type = "text";
@@ -3511,6 +3520,7 @@ function renderTeacherSalaryManagement() {
   amount.inputMode = "numeric";
   amount.autocomplete = "off";
   amount.placeholder = "Enter amount, e.g. 50,000";
+  amount.className = "teacher-salary-amount-input";
   amount.required = true;
   amountLabel.append(amount);
   const formMessage = makeTag("p", "admin-message");
@@ -3520,6 +3530,9 @@ function renderTeacherSalaryManagement() {
     setMessage(formMessage, "Enter the salary amount before paying.", true);
   });
   amount.addEventListener("input", () => setMessage(formMessage, ""));
+  const amountField = makeTag("div", "teacher-salary-field");
+  amountField.append(amountLabel, formMessage);
+
   const periodLabel = makeTag("label", "", "Pay period / month");
   const period = document.createElement("input");
   period.type = "month";
@@ -3527,30 +3540,47 @@ function renderTeacherSalaryManagement() {
   period.required = true;
   period.value = currentDoualaDate().slice(0, 7);
   periodLabel.append(period);
+  const periodField = makeTag("div", "teacher-salary-field");
+  periodField.append(periodLabel);
+
   const noteLabel = makeTag("label", "", "Note (optional)");
   const note = document.createElement("textarea");
   note.name = "note";
   note.maxLength = 1000;
   note.rows = 2;
   noteLabel.append(note);
+  const noteField = makeTag("div", "teacher-salary-field teacher-salary-field-wide");
+  noteField.append(noteLabel);
+
   const methodLabel = makeTag("label", "", "Payment method");
   const method = document.createElement("input");
   method.name = "paymentMethod";
   method.maxLength = 80;
   method.placeholder = "Mobile Money, cash, bank transfer";
   methodLabel.append(method);
+  const methodField = makeTag("div", "teacher-salary-field");
+  methodField.append(methodLabel);
+
   const referenceLabel = makeTag("label", "", "Payment reference (optional)");
   const reference = document.createElement("input");
   reference.name = "paymentReference";
   reference.maxLength = 250;
   reference.placeholder = "Transaction ID or mobile money number";
   referenceLabel.append(reference);
+  const referenceField = makeTag("div", "teacher-salary-field");
+  referenceField.append(referenceLabel);
+
+  fields.append(amountField, periodField, methodField, referenceField, noteField);
+
   const submit = makeTag("button", "small-action", "Pay");
+  submit.classList.add("teacher-salary-submit");
   submit.type = "submit";
-  form.append(
-    makeTag("p", "admin-field-hint", "The administrator sends money outside this app. Pay only records the payment for confirmation."),
-    amountLabel, formMessage, periodLabel, noteLabel, methodLabel, referenceLabel, submit,
+  const formFooter = makeTag("div", "teacher-salary-form-footer");
+  formFooter.append(
+    makeTag("p", "teacher-salary-transfer-note", "The administrator sends money outside this app. Pay only records the payment for confirmation."),
+    submit,
   );
+  form.append(formHeading, fields, formFooter);
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     void submitTeacherSalaryPayment({

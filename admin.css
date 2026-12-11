@@ -4779,6 +4779,179 @@
   }
 }
 
+.teacher-salary-form {
+  display: grid;
+  gap: 0;
+  overflow: hidden;
+  border: 1px solid var(--admin-border);
+  border-radius: 16px;
+  padding: 0;
+  background: var(--admin-surface);
+  box-shadow: 0 12px 30px rgb(23 21 19 / 7%);
+}
+
+.teacher-salary-form-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  border-bottom: 1px solid var(--admin-border);
+  padding: 16px 20px;
+  background: linear-gradient(120deg, var(--admin-surface), var(--admin-surface-alt));
+}
+
+.teacher-salary-form-title .micro-label {
+  margin: 0 0 3px;
+  color: var(--admin-ink-soft);
+}
+
+.teacher-salary-form-title h4 {
+  margin: 0;
+  color: var(--admin-ink);
+  font-family: var(--font-display);
+  font-size: 1.05rem;
+}
+
+.teacher-salary-manual-badge {
+  flex: 0 0 auto;
+  border: 1px solid var(--admin-border);
+  border-radius: 999px;
+  padding: 6px 10px;
+  background: var(--admin-surface);
+  color: var(--admin-ink-soft);
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.teacher-salary-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  padding: 20px;
+}
+
+.teacher-salary-field {
+  min-width: 0;
+}
+
+.teacher-salary-field-wide {
+  grid-column: 1 / -1;
+}
+
+.teacher-salary-field label {
+  display: grid;
+  gap: 7px;
+  margin: 0;
+  color: var(--admin-ink);
+  font-size: 0.84rem;
+  font-weight: 700;
+}
+
+.teacher-salary-field input,
+.teacher-salary-field textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 46px;
+  margin: 0;
+  border: 1px solid var(--admin-border);
+  border-radius: 9px;
+  padding: 10px 12px;
+  background: var(--admin-surface);
+  color: var(--admin-ink);
+  font: inherit;
+  font-size: 0.9rem;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.teacher-salary-field textarea {
+  min-height: 76px;
+  resize: vertical;
+}
+
+.teacher-salary-field .teacher-salary-amount-input {
+  min-height: 54px;
+  font-size: 1.18rem;
+  font-weight: 750;
+  letter-spacing: 0.02em;
+}
+
+.teacher-salary-field input:focus-visible,
+.teacher-salary-field textarea:focus-visible {
+  border-color: var(--admin-accent);
+  outline: 3px solid rgb(196 107 50 / 20%);
+  outline-offset: 1px;
+}
+
+.teacher-salary-form-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  border-top: 1px solid var(--admin-border);
+  padding: 14px 20px;
+  background: var(--admin-surface-alt);
+}
+
+.teacher-salary-transfer-note {
+  max-width: 48ch;
+  margin: 0;
+  color: var(--admin-ink-soft);
+  font-size: 0.78rem;
+  line-height: 1.5;
+}
+
+.teacher-salary-submit {
+  min-width: 112px;
+  min-height: 44px;
+  flex: 0 0 auto;
+  border-color: var(--admin-accent);
+  border-radius: 9px;
+  padding: 10px 20px;
+  background: var(--admin-accent);
+  color: #241f1b;
+  font-size: 0.9rem;
+  font-weight: 750;
+}
+
+.teacher-salary-submit:hover {
+  border-color: var(--admin-accent-deep);
+  background: var(--admin-accent-deep);
+  color: #fff;
+}
+
+.teacher-salary-submit:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.admin-page.is-dark .teacher-salary-field input::placeholder,
+.admin-page.is-dark .teacher-salary-field textarea::placeholder {
+  color: #b0a69a;
+}
+
+@media (max-width: 760px) {
+  .teacher-salary-fields {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+    padding: 16px;
+  }
+
+  .teacher-salary-field-wide {
+    grid-column: auto;
+  }
+
+  .teacher-salary-form-footer {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 12px;
+    padding: 14px 16px;
+  }
+
+  .teacher-salary-submit {
+    width: 100%;
+  }
+}
+
 .message-composer [data-message-send]:disabled {
   cursor: not-allowed;
   opacity: 0.58;
