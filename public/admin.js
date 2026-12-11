@@ -3510,9 +3510,16 @@ function renderTeacherSalaryManagement() {
   amount.name = "amount";
   amount.inputMode = "numeric";
   amount.autocomplete = "off";
-  amount.placeholder = "50,000";
+  amount.placeholder = "Enter amount, e.g. 50,000";
   amount.required = true;
   amountLabel.append(amount);
+  const formMessage = makeTag("p", "admin-message");
+  formMessage.setAttribute("role", "status");
+  formMessage.setAttribute("aria-live", "polite");
+  amount.addEventListener("invalid", () => {
+    setMessage(formMessage, "Enter the salary amount before paying.", true);
+  });
+  amount.addEventListener("input", () => setMessage(formMessage, ""));
   const periodLabel = makeTag("label", "", "Pay period / month");
   const period = document.createElement("input");
   period.type = "month";
@@ -3542,7 +3549,7 @@ function renderTeacherSalaryManagement() {
   submit.type = "submit";
   form.append(
     makeTag("p", "admin-field-hint", "The administrator sends money outside this app. Pay only records the payment for confirmation."),
-    amountLabel, periodLabel, noteLabel, methodLabel, referenceLabel, submit,
+    amountLabel, formMessage, periodLabel, noteLabel, methodLabel, referenceLabel, submit,
   );
   form.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -3554,6 +3561,7 @@ function renderTeacherSalaryManagement() {
       paymentMethod: method.value,
       paymentReference: reference.value,
       submit,
+      formMessage,
     });
   });
   salaryDetail.append(form);
@@ -3610,17 +3618,18 @@ function renderTeacherSalaryManagement() {
 }
 
 async function submitTeacherSalaryPayment(details) {
-  const { teacher, amount, period, note, paymentMethod, paymentReference, submit } = details;
+  const { teacher, amount, period, note, paymentMethod, paymentReference, submit, formMessage } = details;
   const matching = salaryPayments.filter((payment) =>
     payment.teacherId === teacher.id && String(payment.period).slice(0, 7) === period);
   const duplicateNotice = matching.length
     ? ` A payment for this teacher and period already exists (${matching.length} record${matching.length === 1 ? "" : "s"}).`
     : "";
-  if (!(await window.tgfDialogs.confirm(
-    `Record XAF ${amount} for ${teacher.fullName} for ${formatSalaryPeriod(`${period}-01`)}? The payment will await teacher confirmation.${duplicateNotice}`,
-  ))) return;
-  submit.disabled = true;
   try {
+    setMessage(formMessage, "");
+    if (!(await window.tgfDialogs.confirm(
+      `Record XAF ${amount} for ${teacher.fullName} for ${formatSalaryPeriod(`${period}-01`)}? The payment will await teacher confirmation.${duplicateNotice}`,
+    ))) return;
+    submit.disabled = true;
     const body = {
       teacherId: teacher.id,
       amount,
@@ -3647,7 +3656,7 @@ async function submitTeacherSalaryPayment(details) {
     await loadTeacherSalaries();
     setMessage(salaryMessage, `Salary payment recorded for ${teacher.fullName}.`);
   } catch (error) {
-    setMessage(salaryMessage, error.message, true);
+    setMessage(formMessage, error.message, true);
   } finally {
     submit.disabled = false;
   }
