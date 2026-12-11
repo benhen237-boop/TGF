@@ -41,60 +41,6 @@
       savedTheme = "light";
     }
 
-    function renderDeletedLiveGroups(form, deletedGroups) {
-      const list = form.querySelector("[data-live-group-trash]");
-      if (!list) return;
-      list.replaceChildren();
-      if (!deletedGroups.length) {
-        list.append(element("p", "admin-empty", "No deleted groups."));
-        return;
-      }
-      for (const group of deletedGroups) {
-        const row = element("article", "live-group-trash-item");
-        const copy = element("div", "live-group-trash-copy");
-        copy.append(
-          element("strong", "", group.name),
-          element("small", "", `${group.memberCount} saved learner${group.memberCount === 1 ? "" : "s"}`),
-        );
-        const restore = element("button", "small-action", "Restore");
-        restore.type = "button";
-        restore.addEventListener("click", async () => {
-          restore.disabled = true;
-          try {
-            await request(`/api/collaboration/live-groups/${encodeURIComponent(group.id)}/restore`, {
-              method: "POST",
-              body: JSON.stringify({}),
-            });
-            await loadLiveGroupEditor(form, group.id);
-            setStatus(form.querySelector("[data-go-live-status]"), "Group restored.");
-          } catch (error) {
-            setStatus(form.querySelector("[data-go-live-status]"), error.message, true);
-            restore.disabled = false;
-          }
-        });
-        const purge = element("button", "small-action small-action-danger", "Delete permanently");
-        purge.type = "button";
-        purge.addEventListener("click", async () => {
-          if (!(await window.tgfDialogs.confirm(
-            `Permanently delete "${group.name}" and its saved member list? Past class history will be kept.`,
-          ))) return;
-          purge.disabled = true;
-          try {
-            await request(`/api/collaboration/live-groups/${encodeURIComponent(group.id)}/permanent`, {
-              method: "DELETE",
-              body: JSON.stringify({}),
-            });
-            await loadLiveGroupEditor(form);
-            setStatus(form.querySelector("[data-go-live-status]"), "Group and saved members permanently deleted. Past class history was kept.");
-          } catch (error) {
-            setStatus(form.querySelector("[data-go-live-status]"), error.message, true);
-            purge.disabled = false;
-          }
-        });
-        row.append(copy, restore, purge);
-        list.append(row);
-      }
-    }
     if (!["light", "dark"].includes(savedTheme)) savedTheme = "light";
     page.classList.toggle("is-dark", savedTheme === "dark");
     document.body.classList.toggle("is-dark", savedTheme === "dark");
@@ -102,6 +48,61 @@
   }
 
   bootstrapDashboardTheme();
+
+  function renderDeletedLiveGroups(form, deletedGroups) {
+    const list = form.querySelector("[data-live-group-trash]");
+    if (!list) return;
+    list.replaceChildren();
+    if (!deletedGroups.length) {
+      list.append(element("p", "admin-empty", "No deleted groups."));
+      return;
+    }
+    for (const group of deletedGroups) {
+      const row = element("article", "live-group-trash-item");
+      const copy = element("div", "live-group-trash-copy");
+      copy.append(
+        element("strong", "", group.name),
+        element("small", "", `${group.memberCount} saved learner${group.memberCount === 1 ? "" : "s"}`),
+      );
+      const restore = element("button", "small-action", "Restore");
+      restore.type = "button";
+      restore.addEventListener("click", async () => {
+        restore.disabled = true;
+        try {
+          await request(`/api/collaboration/live-groups/${encodeURIComponent(group.id)}/restore`, {
+            method: "POST",
+            body: JSON.stringify({}),
+          });
+          await loadLiveGroupEditor(form, group.id);
+          setStatus(form.querySelector("[data-go-live-status]"), "Group restored.");
+        } catch (error) {
+          setStatus(form.querySelector("[data-go-live-status]"), error.message, true);
+          restore.disabled = false;
+        }
+      });
+      const purge = element("button", "small-action small-action-danger", "Delete permanently");
+      purge.type = "button";
+      purge.addEventListener("click", async () => {
+        if (!(await window.tgfDialogs.confirm(
+          `Permanently delete "${group.name}" and its saved member list? Past class history will be kept.`,
+        ))) return;
+        purge.disabled = true;
+        try {
+          await request(`/api/collaboration/live-groups/${encodeURIComponent(group.id)}/permanent`, {
+            method: "DELETE",
+            body: JSON.stringify({}),
+          });
+          await loadLiveGroupEditor(form);
+          setStatus(form.querySelector("[data-go-live-status]"), "Group and saved members permanently deleted. Past class history was kept.");
+        } catch (error) {
+          setStatus(form.querySelector("[data-go-live-status]"), error.message, true);
+          purge.disabled = false;
+        }
+      });
+      row.append(copy, restore, purge);
+      list.append(row);
+    }
+  }
 
   function element(tag, className = "", text = "") {
     const item = document.createElement(tag);
