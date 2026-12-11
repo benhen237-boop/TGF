@@ -197,6 +197,7 @@ let mobileMoneyAccounts = [];
 let salaryTeachers = [];
 let salaryPayments = [];
 let selectedSalaryTeacherId = "";
+let selectedSalaryPeriod = "";
 let salaryRefreshTimer = 0;
 const viewedPaymentEvidence = new Set();
 let accountBeingRejected = null;
@@ -3469,6 +3470,26 @@ function formatSalaryPeriod(value) {
   }).format(date);
 }
 
+function getTeacherSalaryMonthState(teacherId, period) {
+  const payments = salaryPayments.filter((payment) =>
+    payment.teacherId === teacherId && String(payment.period).slice(0, 7) === period);
+  const disputed = payments.find((payment) =>
+    payment.status === "not_received" && !payment.resolvedAt);
+  if (disputed) return { category: "disputed", payment: disputed, status: "Not received" };
+
+  const received = payments.find((payment) => payment.status === "received");
+  if (received) return { category: "paid", payment: received, status: "Received" };
+
+  const awaiting = payments.find((payment) => payment.status === "awaiting_confirmation");
+  if (awaiting) return { category: "paid", payment: awaiting, status: "Awaiting confirmation" };
+
+  const resolved = payments.find((payment) =>
+    payment.status === "not_received" && payment.resolvedAt);
+  if (resolved) return { category: "paid", payment: resolved, status: "Dispute resolved" };
+
+  return { category: "unpaid", payment: null, status: "No payment recorded" };
+}
+
 function renderTeacherSalaryManagement() {
   salaryTeacherList.replaceChildren();
   if (!salaryTeachers.length) {
@@ -3479,26 +3500,91 @@ function renderTeacherSalaryManagement() {
   if (!salaryTeachers.some((teacher) => teacher.id === selectedSalaryTeacherId)) {
     selectedSalaryTeacherId = salaryTeachers[0].id;
   }
-  for (const teacher of salaryTeachers) {
-    const button = makeTag("button", "teacher-salary-teacher");
-    button.type = "button";
-    button.classList.toggle("is-selected", teacher.id === selectedSalaryTeacherId);
-    button.setAttribute("aria-pressed", String(teacher.id === selectedSalaryTeacherId));
-    const latest = teacher.lastPaymentDate
-      ? `Last payment: XAF ${new Intl.NumberFormat("en-CM").format(teacher.lastPaymentAmount)} · ${new Intl.DateTimeFormat("en-CM", { dateStyle: "medium" }).format(new Date(teacher.lastPaymentDate))}`
-      : "No salary payment recorded";
-    button.append(
-      makeTag("strong", "", teacher.fullName),
-      makeTag("span", "", teacher.email),
-      makeTag("small", "", `Status: ${teacher.isFrozen ? "Suspended" : teacher.accountStatus || "Unknown"}`),
-      makeTag("small", "", latest),
-    );
-    button.addEventListener("click", () => {
-      selectedSalaryTeacherId = teacher.id;
-      renderTeacherSalaryManagement();
-    });
-    salaryTeacherList.append(button);
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(selectedSalaryPeriod)) {
+    selectedSalaryPeriod = currentDoualaDate().slice(0, 7);
   }
+  const periodFilter = makeTag("div", "teacher-salary-period-filter");
+  const filterPeriodLabel = makeTag("label", "", "Month / year");
+  const periodInput = document.createElement("input");
+  periodInput.type = "month";
+  periodInput.value = selectedSalaryPeriod;
+  periodInput.setAttribute("aria-label", "Filter salary status by month and year");
+  filterPeriodLabel.append(periodInput);
+  periodFilter.append(
+    filterPeriodLabel,
+    makeTag("p", "", "Paid means a payment was recorded after sending money outside the app."),
+  );
+  const groups = makeTag("div", "teacher-salary-groups");
+  salaryTeacherList.append(periodFilter, groups);
+
+  const renderGroups = () => {
+    groups.replaceChildren();
+    const categories = [
+      ["paid", "Paid elsewhere"],
+      ["unpaid", "Unpaid"],
+      ["disputed", "Disputed"],
+    ];
+    const periodTitle = formatSalaryPeriod(`${selectedSalaryPeriod}-01`);
+    const teachersByCategory = new Map(categories.map(([category]) => [category, []]));
+    for (const teacher of salaryTeachers) {
+      const state = getTeacherSalaryMonthState(teacher.id, selectedSalaryPeriod);
+      teachersByCategory.get(state.category).push({ teacher, state });
+    }
+
+    for (const [category, title] of categories) {
+      const entries = teachersByCategory.get(category);
+      const section = makeTag("section", `teacher-salary-group is-${category}`);
+      const heading = makeTag("div", "teacher-salary-group-heading");
+      heading.append(
+        makeTag("h4", "", title),
+        makeTag("span", "teacher-salary-group-count", String(entries.length)),
+      );
+      section.append(heading);
+      const list = makeTag("div", "teacher-salary-group-list");
+      if (!entries.length) {
+        const emptyText = category === "paid"
+          ? `No teachers paid for ${periodTitle}.`
+          : category === "unpaid"
+            ? `No unpaid teachers for ${periodTitle}.`
+            : `No disputed payments for ${periodTitle}.`;
+        list.append(makeTag("p", "admin-empty", emptyText));
+      }
+      for (const { teacher, state } of entries) {
+        const button = makeTag("button", "teacher-salary-teacher");
+        button.type = "button";
+        button.classList.toggle("is-selected", teacher.id === selectedSalaryTeacherId);
+        button.setAttribute("aria-pressed", String(teacher.id === selectedSalaryTeacherId));
+        const paymentSummary = state.payment
+          ? `XAF ${new Intl.NumberFormat("en-CM").format(state.payment.amount)} · ${state.status}`
+          : `No payment recorded for ${periodTitle}`;
+        button.append(
+          makeTag("strong", "", teacher.fullName),
+          makeTag("span", "", teacher.email),
+          makeTag("small", "", `Account: ${teacher.isFrozen ? "Suspended" : teacher.accountStatus || "Unknown"}`),
+          makeTag("small", "", paymentSummary),
+        );
+        button.addEventListener("click", () => {
+          selectedSalaryTeacherId = teacher.id;
+          renderTeacherSalaryManagement();
+        });
+        list.append(button);
+      }
+      section.append(list);
+      groups.append(section);
+    }
+  };
+  periodInput.addEventListener("change", () => {
+    if (!periodInput.value) {
+      periodInput.value = selectedSalaryPeriod;
+      return;
+    }
+    selectedSalaryPeriod = periodInput.value;
+    renderGroups();
+    const paymentPeriod = salaryDetail.querySelector('input[name="period"]');
+    if (paymentPeriod) paymentPeriod.value = selectedSalaryPeriod;
+  });
+  renderGroups();
+
   const teacher = salaryTeachers.find((item) => item.id === selectedSalaryTeacherId);
   const history = salaryPayments.filter((payment) => payment.teacherId === selectedSalaryTeacherId);
   salaryDetail.replaceChildren();
@@ -3538,7 +3624,7 @@ function renderTeacherSalaryManagement() {
   period.type = "month";
   period.name = "period";
   period.required = true;
-  period.value = currentDoualaDate().slice(0, 7);
+  period.value = selectedSalaryPeriod;
   periodLabel.append(period);
   const periodField = makeTag("div", "teacher-salary-field");
   periodField.append(periodLabel);

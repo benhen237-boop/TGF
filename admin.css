@@ -4952,6 +4952,175 @@
   }
 }
 
+.teacher-salary-period-filter {
+  display: grid;
+  gap: 7px;
+  border: 1px solid var(--admin-border);
+  border-radius: 12px;
+  padding: 12px;
+  background: var(--admin-surface);
+}
+
+.teacher-salary-period-filter label {
+  display: grid;
+  gap: 6px;
+  color: var(--admin-ink);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.teacher-salary-period-filter input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 40px;
+  border: 1px solid var(--admin-border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--admin-surface);
+  color: var(--admin-ink);
+  font: inherit;
+}
+
+.teacher-salary-period-filter p {
+  margin: 0;
+  color: var(--admin-ink-soft);
+  font-size: 0.74rem;
+  line-height: 1.45;
+}
+
+.teacher-salary-groups,
+.teacher-salary-group-list {
+  display: grid;
+  gap: 8px;
+}
+
+.teacher-salary-groups {
+  gap: 14px;
+}
+
+.teacher-salary-group {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  border: 1px solid var(--admin-border);
+  border-radius: 12px;
+  padding: 12px;
+  background: var(--admin-surface);
+}
+
+.teacher-salary-group-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.teacher-salary-group-heading h4 {
+  margin: 0;
+  color: var(--admin-ink);
+  font-size: 0.88rem;
+}
+
+.teacher-salary-group-count {
+  display: grid;
+  min-width: 24px;
+  height: 24px;
+  place-items: center;
+  border: 1px solid var(--admin-border);
+  border-radius: 999px;
+  padding: 0 6px;
+  color: var(--admin-ink-soft);
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.teacher-salary-group.is-paid .teacher-salary-group-count {
+  border-color: #b6d6bf;
+  background: #edf7ef;
+  color: #285535;
+}
+
+.teacher-salary-group.is-unpaid .teacher-salary-group-count {
+  border-color: #e8d1b8;
+  background: #fff5eb;
+  color: #8a4b16;
+}
+
+.teacher-salary-group.is-disputed .teacher-salary-group-count {
+  border-color: #e5c1bd;
+  background: #fff1ef;
+  color: #a12e21;
+}
+
+.teacher-salary-group-list > .admin-empty {
+  padding: 6px 2px;
+  color: var(--admin-ink-soft);
+  font-size: 0.76rem;
+  text-align: left;
+}
+
+.teacher-salary-teacher {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--admin-border);
+  border-radius: 9px;
+  padding: 10px;
+  background: var(--admin-surface);
+  color: var(--admin-ink);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.teacher-salary-teacher:hover,
+.teacher-salary-teacher.is-selected {
+  border-color: var(--admin-accent);
+  background: var(--admin-surface-alt);
+}
+
+.teacher-salary-teacher.is-selected {
+  box-shadow: inset 3px 0 var(--admin-accent);
+}
+
+.teacher-salary-teacher strong,
+.teacher-salary-teacher span,
+.teacher-salary-teacher small {
+  overflow-wrap: anywhere;
+}
+
+.teacher-salary-teacher span,
+.teacher-salary-teacher small {
+  color: var(--admin-ink-soft);
+  font-size: 0.72rem;
+  line-height: 1.4;
+}
+
+.teacher-salary-teacher:focus-visible,
+.teacher-salary-period-filter input:focus-visible {
+  outline: 3px solid rgb(196 107 50 / 20%);
+  outline-offset: 2px;
+}
+
+.admin-page.is-dark .teacher-salary-group.is-paid .teacher-salary-group-count {
+  border-color: #416448;
+  background: #293d2d;
+  color: #b6dfbf;
+}
+
+.admin-page.is-dark .teacher-salary-group.is-unpaid .teacher-salary-group-count {
+  border-color: #735134;
+  background: #3d3024;
+  color: #f0bf8c;
+}
+
+.admin-page.is-dark .teacher-salary-group.is-disputed .teacher-salary-group-count {
+  border-color: #754541;
+  background: #412b29;
+  color: #ffaaa1;
+}
+
 .message-composer [data-message-send]:disabled {
   cursor: not-allowed;
   opacity: 0.58;
